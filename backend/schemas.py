@@ -1,0 +1,164 @@
+"""Pydantic 请求/响应模型。"""
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------- #
+# 项目
+# ---------------------------------------------------------------------- #
+class ProjectCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = None
+    source_folder: Optional[str] = None
+    labels: Optional[List[str]] = None
+    tools: Optional[List[str]] = None
+    settings: Optional[Dict[str, Any]] = None
+
+
+class ProjectResponse(BaseModel):
+    id: int
+    name: str
+    created_at: str
+    updated_at: str
+    source_folder: str
+    labels: List[str] = []
+    tool_ids: List[str] = []
+    settings: Dict[str, Any] = {}
+    sample_count: int = 0
+
+    model_config = {"from_attributes": True}
+
+
+# ---------------------------------------------------------------------- #
+# 样本
+# ---------------------------------------------------------------------- #
+class SampleCreate(BaseModel):
+    path: str
+    width: int = 0
+    height: int = 0
+    parent_id: str = ""
+    status: str = "pending"
+    meta: Dict[str, Any] = {}
+
+
+class SampleUpdate(BaseModel):
+    width: Optional[int] = None
+    height: Optional[int] = None
+    status: Optional[str] = None
+    parent_id: Optional[str] = None
+    meta: Optional[Dict[str, Any]] = None
+
+
+class AnnotationData(BaseModel):
+    ann_id: str
+    type: str = "rect"
+    label: str = "object"
+    coords: List[float] = []
+    producer: str = "manual"
+    confidence: Optional[float] = None
+    locked: bool = False
+    meta: Dict[str, Any] = {}
+
+
+class SampleResponse(BaseModel):
+    id: int
+    sample_id: str
+    path: str
+    width: int
+    height: int
+    parent_id: str
+    status: str
+    meta: Dict[str, Any] = {}
+    project_id: int
+    annotations: List[AnnotationData] = []
+
+    model_config = {"from_attributes": True}
+
+
+class SampleBatchCreate(BaseModel):
+    paths: List[str]
+    widths: Optional[List[int]] = None
+    heights: Optional[List[int]] = None
+
+
+# ---------------------------------------------------------------------- #
+# 标注
+# ---------------------------------------------------------------------- #
+class AnnotationCreate(BaseModel):
+    label: str = "object"
+    coords: List[float] = []
+    ann_type: str = "rect"
+    producer: str = "manual"
+    confidence: Optional[float] = None
+    locked: bool = False
+    meta: Dict[str, Any] = {}
+
+
+class AnnotationBatchCreate(BaseModel):
+    annotations: List[AnnotationCreate]
+
+
+# ---------------------------------------------------------------------- #
+# 检测
+# ---------------------------------------------------------------------- #
+class DetectionRequest(BaseModel):
+    tool_id: str = "yolo_detect"
+    model: str = "yolov8n"
+    conf: float = 0.45
+    sample_ids: Optional[List[int]] = None
+
+
+class DetectionResult(BaseModel):
+    label: str
+    bbox: List[float]
+    confidence: float
+
+
+class DetectionResponse(BaseModel):
+    sample_id: int
+    results: List[DetectionResult]
+    count: int
+
+
+# ---------------------------------------------------------------------- #
+# 导出
+# ---------------------------------------------------------------------- #
+class ExportRequest(BaseModel):
+    project_id: int
+    output_dir: str = ""
+    include_auto: bool = False
+    copy_images: bool = True
+
+
+class ExportStats(BaseModel):
+    images: int = 0
+    boxes: int = 0
+    classes: int = 0
+    no_size: int = 0
+    empty: int = 0
+
+
+class ExportResponse(BaseModel):
+    output_dir: str
+    classes: List[str] = []
+    exported_images: int = 0
+    total_boxes: int = 0
+    copied_images: int = 0
+    skipped_empty: int = 0
+    skipped_no_size: int = 0
+    summary: str = ""
+
+
+# ---------------------------------------------------------------------- #
+# 通用
+# ---------------------------------------------------------------------- #
+class MessageResponse(BaseModel):
+    message: str
+    detail: Optional[str] = None

@@ -1,0 +1,178 @@
+"""前端 API 客户端 —— 通过 HTTP 与后端 FastAPI 通信。"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8100"
+
+
+class ApiClient:
+    """后端 API 的 Python 客户端封装。"""
+
+    def __init__(self, base_url: str = DEFAULT_BASE_URL) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._client = httpx.Client(timeout=30.0)
+
+    def _url(self, path: str) -> str:
+        return f"{self.base_url}{path}"
+
+    def _get(self, path: str, **params) -> Any:
+        r = self._client.get(self._url(path), params=params)
+        r.raise_for_status()
+        return r.json()
+
+    def _post(self, path: str, json_data: Any = None, **params) -> Any:
+        r = self._client.post(self._url(path), json=json_data, params=params)
+        r.raise_for_status()
+        return r.json()
+
+    def _put(self, path: str, json_data: Any = None) -> Any:
+        r = self._client.put(self._url(path), json=json_data)
+        r.raise_for_status()
+        return r.json()
+
+    def _delete(self, path: str, **params) -> Any:
+        r = self._client.delete(self._url(path), params=params)
+        r.raise_for_status()
+        return r.json()
+
+    # ================================================================== #
+    # 项目
+    # ================================================================== #
+    def list_projects(self) -> list:
+        return self._get("/api/projects")
+
+    def create_project(self, name: str) -> dict:
+        return self._post("/api/projects", {"name": name})
+
+    def get_project(self, project_id: int) -> dict:
+        return self._get(f"/api/projects/{project_id}")
+
+    def update_project(self, project_id: int, **fields) -> dict:
+        return self._put(f"/api/projects/{project_id}", fields)
+
+    def delete_project(self, project_id: int) -> dict:
+        return self._delete(f"/api/projects/{project_id}")
+
+    def get_project_labels(self, project_id: int) -> list:
+        return self._get(f"/api/projects/{project_id}/labels")
+
+    # ================================================================== #
+    # 样本
+    # ================================================================== #
+    def list_samples(self, project_id: int, status: Optional[str] = None) -> list:
+        params = {}
+        if status:
+            params["status"] = status
+        return self._get(f"/api/projects/{project_id}/samples", **params)
+
+    def get_sample(self, sample_id: int) -> dict:
+        return self._get(f"/api/samples/{sample_id}")
+
+    def update_sample(self, sample_id: int, **fields) -> dict:
+        return self._put(f"/api/samples/{sample_id}", fields)
+
+    def delete_sample(self, sample_id: int) -> dict:
+        return self._delete(f"/api/samples/{sample_id}")
+
+    def scan_folder(self, project_id: int, folder: str, recursive: bool = True) -> list:
+        return self._post(
+            f"/api/projects/{project_id}/samples/scan",
+            params={"folder": folder, "recursive": recursive},
+        )
+
+    # ================================================================== #
+    # 标注
+    # ================================================================== #
+    def list_annotations(self, sample_id: int) -> list:
+        return self._get(f"/api/samples/{sample_id}/annotations")
+
+    def create_annotation(self, sample_id: int, **fields) -> dict:
+        return self._post(f"/api/samples/{sample_id}/annotations", fields)
+
+    def delete_annotation(self, ann_id: str) -> dict:
+        return self._delete(f"/api/annotations/{ann_id}")
+
+    def clear_annotations(self, sample_id: int, producer: Optional[str] = None) -> dict:
+        params = {}
+        if producer:
+            params["producer"] = producer
+        return self._delete(f"/api/samples/{sample_id}/annotations/clear", **params)
+
+    # ================================================================== #
+    # 检测
+    # ================================================================== #
+    def run_detection(
+        self,
+        tool_id: str,
+        model: str,
+        conf: float,
+        sample_ids: List[int],
+    ) -> list:
+        return self._post("/api/detection/run", {
+            "tool_id": tool_id,
+            "model": model,
+            "conf": conf,
+            "sample_ids": sample_ids,
+        })
+
+    def clear_detection(self, sample_id: int, producer: str = "auto:yolo_detect") -> dict:
+        return self._post("/api/detection/clear", params={
+            "sample_id": sample_id,
+            "producer": producer,
+        })
+
+    # ================================================================== #
+    # 导出
+    # ================================================================== #
+    def preview_export(self, project_id: int, include_auto: bool = False) -> dict:
+        return self._get(f"/api/export/preview/{project_id}", include_auto=include_auto)
+
+    def export_yolo(
+        self,
+        project_id: int,
+        output_dir: str = "",
+        include_auto: bool = False,
+        copy_images: bool = True,
+    ) -> dict:
+        return self._post("/api/export/yolo", {
+            "project_id": project_id,
+            "output_dir": output_dir,
+            "include_auto": include_auto,
+            "copy_images": copy_images,
+        })
+
+    # ================================================================== #
+    # 工具注册表
+    # ================================================================== #
+    def list_tool_groups(self) -> list:
+        return self._get("/api/tools/groups")
+
+    def list_tool_registry(self) -> dict:
+        return self._get("/api/tools/registry")
+
+    def get_tool(self, tool_id: str) -> dict:
+        return self._get(f"/api/tools/{tool_id}")
+
+    # ================================================================== #
+    # 健康检查
+    # ================================================================== #
+    def health_check(self) -> dict:
+        return self._get("/api/health")
+
+
+_api_client: Optional[ApiClient] = None
+
+
+def get_api_client() -> ApiClient:
+    global _api_client
+    if _api_client is None:
+        _api_client = ApiClient()
+    return _api_client
+
+
+def set_api_client(client: ApiClient) -> None:
+    global _api_client
+    _api_client = client
