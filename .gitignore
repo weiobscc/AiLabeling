@@ -1,2 +1,2 @@
-# 仅忽略 envmanger 各环境独立安装的依赖目录
 envmanger/**/site-packages/
+__pycache__/
