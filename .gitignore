@@ -1,11 +1,2 @@
-# Python 缓存
-__pycache__/
-*.py[cod]
-.pytest_cache/
-
-# 虚拟环境（依赖统一由 envmanger 管理）
-.venv/
-venv/
-
-# envmanger 各环境独立安装的依赖目录
+# 仅忽略 envmanger 各环境独立安装的依赖目录
 envmanger/**/site-packages/
