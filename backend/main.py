@@ -1,12 +1,18 @@
 """AiLabeling Backend —— FastAPI + SQLite 后端入口。
 
-启动方式：
-    uvicorn backend.main:app --host 127.0.0.1 --port 8100 --reload
+启动方式（在项目根目录）：
+    python -m backend.main --host 127.0.0.1 --port 8100 --reload
 """
 from __future__ import annotations
 
+import argparse
 from contextlib import asynccontextmanager
 
+from envmanger.envmanger import ensure_environment
+
+ensure_environment("common")
+
+import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -45,3 +51,12 @@ app.include_router(tools.router)
 @app.get("/api/health")
 def health_check():
     return {"status": "ok", "service": "AiLabeling Backend"}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="AiLabeling 后端服务")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8100)
+    parser.add_argument("--reload", action="store_true")
+    args = parser.parse_args()
+    uvicorn.run("backend.main:app", host=args.host, port=args.port, reload=args.reload)

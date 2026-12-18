@@ -1,0 +1,3 @@
+# PaddleOCR 工具依赖（除公共环境外的部分；GPU 推理需配合 cuda 环境）
+paddlepaddle>=3.0
+paddleocr>=3.0

@@ -8,6 +8,10 @@
 import sys
 import traceback
 
+from envmanger.envmanger import ensure_environment
+
+ensure_environment(["common", "ui"])
+
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from frontend.ui.main.main_window import MainWindow

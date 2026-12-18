@@ -13,7 +13,7 @@ class ApiClient:
 
     def __init__(self, base_url: str = DEFAULT_BASE_URL) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(timeout=30.0)
+        self._client = httpx.Client(timeout=30.0, trust_env=False)
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"

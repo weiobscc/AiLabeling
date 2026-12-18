@@ -1,0 +1,4 @@
+# YOLO 工具依赖（除公共环境外的部分；GPU 推理需配合 cuda 环境）
+ultralytics>=8.3
+opencv-python>=4.8
+numpy>=1.24

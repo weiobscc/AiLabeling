@@ -1,0 +1,4 @@
+# CUDA 环境依赖（GPU 推理运行时；按本机 CUDA 版本替换索引地址）
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch>=2.1
+torchvision>=0.16
