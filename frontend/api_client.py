@@ -23,7 +23,7 @@ class ApiClient:
         r.raise_for_status()
         return r.json()
 
-    def _post(self, path: str, json_data: Any = None, **params) -> Any:
+    def _post(self, path: str, json_data: Any = None, params: Optional[dict] = None) -> Any:
         r = self._client.post(self._url(path), json=json_data, params=params)
         r.raise_for_status()
         return r.json()
@@ -58,6 +58,15 @@ class ApiClient:
 
     def get_project_labels(self, project_id: int) -> list:
         return self._get(f"/api/projects/{project_id}/labels")
+
+    def add_project_label(self, project_id: int, name: str) -> dict:
+        return self._post(f"/api/projects/{project_id}/labels", {"name": name})
+
+    def delete_project_label(self, project_id: int, name: str, purge: bool = True) -> dict:
+        return self._delete(f"/api/projects/{project_id}/labels/{name}", purge=purge)
+
+    def update_pipeline(self, project_id: int, pipeline: dict) -> dict:
+        return self._put(f"/api/projects/{project_id}/pipeline", pipeline)
 
     # ================================================================== #
     # 样本
@@ -101,6 +110,17 @@ class ApiClient:
             params["producer"] = producer
         return self._delete(f"/api/samples/{sample_id}/annotations/clear", **params)
 
+    def batch_annotations(
+        self,
+        sample_id: int,
+        upsert: Optional[List[dict]] = None,
+        delete: Optional[List[str]] = None,
+    ) -> list:
+        return self._post(
+            f"/api/samples/{sample_id}/annotations/batch",
+            {"upsert": upsert or [], "delete": delete or []},
+        )
+
     # ================================================================== #
     # 检测
     # ================================================================== #
@@ -125,6 +145,23 @@ class ApiClient:
         })
 
     # ================================================================== #
+    # 预处理
+    # ================================================================== #
+    def preprocess_run(
+        self,
+        project_id: int,
+        tool_id: str,
+        params: dict,
+        sample_ids: Optional[List[int]] = None,
+    ) -> dict:
+        return self._post("/api/preprocess/run", {
+            "project_id": project_id,
+            "tool_id": tool_id,
+            "params": params or {},
+            "sample_ids": sample_ids,
+        })
+
+    # ================================================================== #
     # 导出
     # ================================================================== #
     def preview_export(self, project_id: int, include_auto: bool = False) -> dict:
@@ -143,6 +180,49 @@ class ApiClient:
             "include_auto": include_auto,
             "copy_images": copy_images,
         })
+
+    def export_paddleocr(
+        self,
+        project_id: int,
+        output_dir: str = "",
+        mode: str = "det",
+        include_auto: bool = False,
+        copy_images: bool = True,
+    ) -> dict:
+        return self._post("/api/export/paddleocr", {
+            "project_id": project_id,
+            "output_dir": output_dir,
+            "mode": mode,
+            "include_auto": include_auto,
+            "copy_images": copy_images,
+        })
+
+    def list_datasets(self, project_id: int) -> list:
+        return self._get(f"/api/export/datasets/{project_id}")
+
+    # ================================================================== #
+    # 训练任务（训练池）
+    # ================================================================== #
+    def list_jobs(self, project_id: int) -> list:
+        return self._get(f"/api/projects/{project_id}/jobs")
+
+    def create_job(
+        self,
+        project_id: int,
+        job_type: str,
+        dataset_path: str,
+        params: Optional[dict] = None,
+        name: str = "",
+    ) -> dict:
+        return self._post(f"/api/projects/{project_id}/jobs", {
+            "name": name,
+            "job_type": job_type,
+            "dataset_path": dataset_path,
+            "params": params or {},
+        })
+
+    def cancel_job(self, job_id: int) -> dict:
+        return self._post(f"/api/jobs/{job_id}/cancel")
 
     # ================================================================== #
     # 工具注册表

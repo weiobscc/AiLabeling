@@ -17,19 +17,22 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.database import init_db
-from backend.routers import detection, export, projects, samples, tools
+from backend.routers import detection, export, jobs, preprocess, projects, samples, tools
+from backend.services.job_service import worker as job_worker
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    job_worker.start()
     yield
+    job_worker.stop()
 
 
 app = FastAPI(
     title="AiLabeling API",
     description="AI 标注训练软件后端服务",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -46,6 +49,8 @@ app.include_router(samples.router)
 app.include_router(detection.router)
 app.include_router(export.router)
 app.include_router(tools.router)
+app.include_router(preprocess.router)
+app.include_router(jobs.router)
 
 
 @app.get("/api/health")

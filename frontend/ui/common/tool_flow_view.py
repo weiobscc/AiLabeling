@@ -309,18 +309,24 @@ class ArrowItem(QGraphicsItem):
 # 依赖流程图视图
 # ---------------------------------------------------------------------- #
 class ToolFlowView(QGraphicsView):
-    """工具依赖流程图视图。"""
+    """工具依赖流程图视图（节点实例化：同一工具可添加多个实例）。"""
 
-    # 工具节点被单击时发射 (tool_id, tool_name)
-    tool_clicked = pyqtSignal(str, str)
-    # 工具被添加到流程中时发射 (tool_id, tool_name)
-    tool_added = pyqtSignal(str, str)
+    # 工具节点被单击时发射 (instance_id, tool_id, tool_name)
+    tool_clicked = pyqtSignal(str, str, str)
+    # 工具被添加到流程中时发射 (instance_id, tool_id, tool_name)
+    tool_added = pyqtSignal(str, str, str)
+    # 流程结构或节点参数变化时发射（用于自动同步后端）
+    pipeline_changed = pyqtSignal()
+    # 节点被移除时发射 instance_id
+    node_removed = pyqtSignal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self._nodes: Dict[str, FlowNodeItem] = {}
+        self._node_params: Dict[str, dict] = {}
+        self._next_seq: int = 1
         self._group_node: Dict[str, FlowNodeItem] = {}
         # 工具节点按“层级”组织：外层为先后顺序，内层为并行工具
         self._level_nodes: List[List[FlowNodeItem]] = []
@@ -358,8 +364,8 @@ class ToolFlowView(QGraphicsView):
         subtitle: str,
         node_type: str,
         accent: Optional[QColor] = None,
+        tool_id: Optional[str] = None,
     ) -> FlowNodeItem:
-        tool_id = node_id if node_type in ("base", "tool") else None
         node = FlowNodeItem(
             node_id=node_id,
             title=title,
@@ -428,6 +434,8 @@ class ToolFlowView(QGraphicsView):
     def reset_flow(self) -> None:
         self._scene.clear()
         self._nodes = {}
+        self._node_params = {}
+        self._next_seq = 1
         self._group_node = {}
         self._level_nodes = []
         self._hint_item = None
@@ -435,22 +443,126 @@ class ToolFlowView(QGraphicsView):
         self._build_graph()
 
     # ------------------------------------------------------------------ #
-    # 外部接口：项目切换时批量设置 / 获取流程工具 ID
+    # 外部接口：项目切换时加载 / 保存流程节点（含参数）
     # ------------------------------------------------------------------ #
-    def set_tool_ids(self, tool_ids: List[str]) -> None:
+    @staticmethod
+    def _default_params(tool_id: str) -> dict:
+        try:
+            meta = get_tool(tool_id)
+        except KeyError:
+            return {}
+        return {p["key"]: p.get("default") for p in meta.get("params", [])}
+
+    def set_pipeline(self, pipeline: dict) -> None:
+        """从后端的 pipeline 结构加载节点与参数。"""
+        self.blockSignals(True)
         self.reset_flow()
-        for tid in tool_ids:
+        nodes = []
+        if isinstance(pipeline, dict):
+            nodes = list(pipeline.get("nodes") or [])
+        # 兼容旧版仅 tool_ids 的情况
+        if nodes and isinstance(nodes[0], str):
+            nodes = [{"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
+                     for i, tid in enumerate(nodes)]
+        sorted_nodes = sorted(
+            nodes,
+            key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
+        )
+        levels: Dict[int, list] = {}
+        max_seq = 0
+        for raw in sorted_nodes:
+            if not isinstance(raw, dict):
+                continue
+            tool_id = raw.get("tool_id", "")
             try:
-                self.add_tool_to_flow(tid)
-            except Exception:
-                pass
+                meta = get_tool(tool_id)
+            except KeyError:
+                continue
+            inst_id = str(raw.get("id") or f"n{len(self._nodes) + 1}")
+            if inst_id in self._nodes:
+                continue
+            suffix = "".join(ch for ch in inst_id if ch.isdigit())
+            if suffix:
+                max_seq = max(max_seq, int(suffix))
+            self._ensure_group_node()
+            node = self._create_node(
+                inst_id, meta["name"], meta.get("category", ""),
+                node_type="tool", accent=DEFAULT_ACCENT, tool_id=tool_id,
+            )
+            params = self._default_params(tool_id)
+            if isinstance(raw.get("params"), dict):
+                params.update(raw["params"])
+            self._node_params[inst_id] = params
+            level_idx = int(raw.get("level", 0) or 0)
+            levels.setdefault(level_idx, []).append(node)
+        self._next_seq = max_seq + 1
+        self._level_nodes = [levels[k] for k in sorted(levels.keys())]
+        self._relayout(emit=False)
+        self.blockSignals(False)
+
+    def set_tool_ids(self, tool_ids: List[str]) -> None:
+        """兼容旧调用：按 tool_ids 顺序建立流程。"""
+        nodes = [{"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
+                 for i, tid in enumerate(tool_ids)]
+        self.set_pipeline({"schema_version": 1, "nodes": nodes})
+
+    def pipeline(self) -> dict:
+        """导出当前流程为后端可保存的 pipeline 结构。"""
+        nodes = []
+        level_index = 0
+        for level in self._level_nodes:
+            if not level:
+                continue
+            for order, node in enumerate(level):
+                if node.node_type != "tool" or not node.tool_id:
+                    continue
+                nodes.append({
+                    "id": node.node_id,
+                    "tool_id": node.tool_id,
+                    "params": dict(self._node_params.get(node.node_id, {})),
+                    "level": level_index,
+                    "order": order,
+                })
+            level_index += 1
+        return {"schema_version": 1, "nodes": nodes}
+
+    def pipeline_nodes(self) -> List[dict]:
+        return self.pipeline()["nodes"]
+
+    def node_params(self, instance_id: str) -> dict:
+        return dict(self._node_params.get(instance_id, {}))
+
+    def node_meta(self, instance_id: str) -> Optional[dict]:
+        node = self._nodes.get(instance_id)
+        if node is None or not node.tool_id:
+            return None
+        try:
+            return get_tool(node.tool_id)
+        except KeyError:
+            return None
+
+    def update_node_params(self, instance_id: str, params: dict, emit: bool = True) -> None:
+        if instance_id not in self._nodes:
+            return
+        merged = dict(self._node_params.get(instance_id, {}))
+        merged.update(params or {})
+        self._node_params[instance_id] = merged
+        if emit:
+            self.pipeline_changed.emit()
 
     def tool_ids(self) -> List[str]:
         return [node.tool_id for level in self._level_nodes
-                for node in level if node.node_type == "tool"]
+                for node in level if node.node_type == "tool" and node.tool_id]
 
-    def add_tool_node(self, tool_id: str) -> bool:
+    def add_tool_node(self, tool_id: str) -> str:
         return self.add_tool_to_flow(tool_id)
+
+    def _new_instance_id(self) -> str:
+        while f"n{self._next_seq}" in self._nodes:
+            self._next_seq += 1
+        inst_id = f"n{self._next_seq}"
+        self._next_seq += 1
+        return inst_id
 
     # ------------------------------------------------------------------ #
     # 工具节点增删（右键菜单）
@@ -469,56 +581,68 @@ class ToolFlowView(QGraphicsView):
         self._group_node[DEFAULT_GROUP] = gnode
         return gnode
 
-    def add_tool_to_flow(self, tool_id: str) -> bool:
-        """把工具作为新层级追加到流程末尾（「＋ 添加工具」按钮 / 右键分组菜单）。
-
-        分组节点不存在时自动创建。已在流程中或工具不存在时返回 False。
-        """
-        if tool_id in self._nodes:
-            return False
+    def _create_tool_node(
+        self, tool_id: str, params: Optional[dict] = None
+    ) -> Optional[FlowNodeItem]:
         try:
             meta = get_tool(tool_id)
         except KeyError:
-            return False
+            return None
         self._ensure_group_node()
+        inst_id = self._new_instance_id()
         node = self._create_node(
-            meta["id"], meta["name"], meta["category"],
-            node_type="tool", accent=DEFAULT_ACCENT,
+            inst_id, meta["name"], meta.get("category", ""),
+            node_type="tool", accent=DEFAULT_ACCENT, tool_id=tool_id,
         )
-        self._level_nodes.append([node])
-        self._relayout()
-        return True
+        merged = self._default_params(tool_id)
+        if isinstance(params, dict):
+            merged.update(params)
+        self._node_params[inst_id] = merged
+        return node
 
-    def _add_after_tool(self, after: FlowNodeItem, meta: dict) -> FlowNodeItem:
+    def add_tool_to_flow(
+        self, tool_id: str, params: Optional[dict] = None, emit: bool = True
+    ) -> str:
+        """把工具作为新层级追加到流程末尾，返回节点实例 id（失败返回空串）。"""
+        node = self._create_tool_node(tool_id, params)
+        if node is None:
+            return ""
+        self._level_nodes.append([node])
+        self._relayout(emit=False)
+        if emit:
+            self.pipeline_changed.emit()
+        return node.node_id
+
+    def _add_after_tool(
+        self, after: FlowNodeItem, tool_id: str, params: Optional[dict] = None
+    ) -> Optional[FlowNodeItem]:
         """顺序添加：在 after 所在层级之后插入一个新层级。"""
-        node = self._create_node(
-            meta["id"], meta["name"], meta["category"],
-            node_type="tool", accent=DEFAULT_ACCENT,
-        )
+        node = self._create_tool_node(tool_id, params)
+        if node is None:
+            return None
         for li, level in enumerate(self._level_nodes):
             if after in level:
                 self._level_nodes.insert(li + 1, [node])
                 break
         else:
             self._level_nodes.append([node])
-        self._relayout()
+        self._relayout(emit=False)
         return node
 
     def _add_parallel_tool(
-        self, anchor: FlowNodeItem, meta: dict
-    ) -> FlowNodeItem:
+        self, anchor: FlowNodeItem, tool_id: str, params: Optional[dict] = None
+    ) -> Optional[FlowNodeItem]:
         """并行添加：与 anchor 处于同一层级，左右并排。"""
-        node = self._create_node(
-            meta["id"], meta["name"], meta["category"],
-            node_type="tool", accent=DEFAULT_ACCENT,
-        )
+        node = self._create_tool_node(tool_id, params)
+        if node is None:
+            return None
         for level in self._level_nodes:
             if anchor in level:
                 level.append(node)
                 break
         else:
             self._level_nodes.append([node])
-        self._relayout()
+        self._relayout(emit=False)
         return node
 
     def _remove_tool_node(self, node: FlowNodeItem) -> None:
@@ -528,6 +652,7 @@ class ToolFlowView(QGraphicsView):
                 level.remove(node)
                 break
         self._nodes.pop(node.node_id, None)
+        self._node_params.pop(node.node_id, None)
         # 先删除与节点相关的连线，再删除节点本身
         for item in list(self._scene.items()):
             if isinstance(item, ArrowItem) and (
@@ -535,12 +660,14 @@ class ToolFlowView(QGraphicsView):
             ):
                 self._scene.removeItem(item)
         self._scene.removeItem(node)
-        self._relayout()
+        self._relayout(emit=False)
+        self.node_removed.emit(node.node_id)
+        self.pipeline_changed.emit()
 
     # ------------------------------------------------------------------ #
     # 层级布局与连线
     # ------------------------------------------------------------------ #
-    def _relayout(self, compact: bool = True) -> None:
+    def _relayout(self, compact: bool = True, emit: bool = False) -> None:
         """按层级重新排列所有工具节点并重建连线。
 
         compact=False 时保留空层级（拖拽归层使用，避免中间空档塌缩）。
@@ -558,6 +685,8 @@ class ToolFlowView(QGraphicsView):
         gnode = self._group_node.get(DEFAULT_GROUP)
         if gnode is None:
             self._update_scene_rect()
+            if emit:
+                self.pipeline_changed.emit()
             return
         levels = [lv for lv in self._level_nodes if lv]
         if levels:
@@ -570,6 +699,8 @@ class ToolFlowView(QGraphicsView):
                     for dst in levels[li + 1]:
                         self._connect(src, dst)
         self._update_scene_rect()
+        if emit:
+            self.pipeline_changed.emit()
 
     def _snap_node_to_level(self, node: FlowNodeItem) -> None:
         """拖拽松手后，按节点当前位置重新计算所属层级与层内顺序。"""
@@ -611,7 +742,7 @@ class ToolFlowView(QGraphicsView):
         if node.node_type != "tool":
             return
         self._snap_node_to_level(node)
-        self._relayout()
+        self._relayout(emit=True)
 
     # -- 添加工具：弹出展开的工具选择列表 -- #
     def _pick_and_add_tool(
@@ -642,27 +773,25 @@ class ToolFlowView(QGraphicsView):
         self, after, tool_id: str, panel: ToolPanel, parallel: bool = False
     ) -> None:
         panel.close()
-        if tool_id == "tool_base":
-            # 工具基类：流程视图中定位并高亮基类节点，同时打开工具基类界面
-            base = self._nodes.get("tool_base")
-            if base is not None:
-                base.setSelected(True)
-                self.centerOn(base)
-            self.tool_clicked.emit("tool_base", "工具基类")
-            return
-        if tool_id in self._nodes:
-            QMessageBox.information(
-                self, "添加工具", f"「{get_tool(tool_id)['name']}」已在流程中。"
-            )
+        try:
+            meta = get_tool(tool_id)
+        except KeyError:
             return
         if after is None or after.node_type == "group":
             # 空白处/分组节点右键：追加到流程末尾
-            self.add_tool_to_flow(tool_id)
+            new_id = self.add_tool_to_flow(tool_id)
         elif parallel:
-            self._add_parallel_tool(after, get_tool(tool_id))
+            node = self._add_parallel_tool(after, tool_id)
+            new_id = node.node_id if node else ""
+            if new_id:
+                self.pipeline_changed.emit()
         else:
-            self._add_after_tool(after, get_tool(tool_id))
-        self.tool_added.emit(tool_id, get_tool(tool_id)["name"])
+            node = self._add_after_tool(after, tool_id)
+            new_id = node.node_id if node else ""
+            if new_id:
+                self.pipeline_changed.emit()
+        if new_id:
+            self.tool_added.emit(new_id, tool_id, meta["name"])
 
     # ------------------------------------------------------------------ #
     # 交互
@@ -716,8 +845,8 @@ class ToolFlowView(QGraphicsView):
             self._press_node = None
             if node is not None and not self._press_moved:
                 # 未拖动 → 视为单击，跳转工具基类界面
-                if node.node_type in ("base", "tool"):
-                    self.tool_clicked.emit(node.tool_id, node.title)
+                if node.node_type in ("base", "tool") and node.tool_id:
+                    self.tool_clicked.emit(node.node_id, node.tool_id, node.title)
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:

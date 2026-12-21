@@ -12,13 +12,18 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------- #
 class ProjectCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
+    root_dir: str = ""
+    task_type: str = "yolo_detect"
 
 
 class ProjectUpdate(BaseModel):
     name: Optional[str] = None
     source_folder: Optional[str] = None
+    root_dir: Optional[str] = None
+    task_type: Optional[str] = None
     labels: Optional[List[str]] = None
     tools: Optional[List[str]] = None
+    pipeline: Optional[Dict[str, Any]] = None
     settings: Optional[Dict[str, Any]] = None
 
 
@@ -28,12 +33,24 @@ class ProjectResponse(BaseModel):
     created_at: str
     updated_at: str
     source_folder: str
+    root_dir: str = ""
+    task_type: str = "yolo_detect"
     labels: List[str] = []
     tool_ids: List[str] = []
+    pipeline: Dict[str, Any] = {"nodes": []}
     settings: Dict[str, Any] = {}
     sample_count: int = 0
 
     model_config = {"from_attributes": True}
+
+
+class LabelCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class LabelDeleteResponse(BaseModel):
+    message: str
+    removed_annotations: int = 0
 
 
 # ---------------------------------------------------------------------- #
@@ -60,7 +77,8 @@ class AnnotationData(BaseModel):
     ann_id: str
     type: str = "rect"
     label: str = "object"
-    coords: List[float] = []
+    coords: List[Any] = []
+    text: str = ""
     producer: str = "manual"
     confidence: Optional[float] = None
     locked: bool = False
@@ -93,8 +111,9 @@ class SampleBatchCreate(BaseModel):
 # ---------------------------------------------------------------------- #
 class AnnotationCreate(BaseModel):
     label: str = "object"
-    coords: List[float] = []
+    coords: List[Any] = []
     ann_type: str = "rect"
+    text: str = ""
     producer: str = "manual"
     confidence: Optional[float] = None
     locked: bool = False
@@ -103,6 +122,48 @@ class AnnotationCreate(BaseModel):
 
 class AnnotationBatchCreate(BaseModel):
     annotations: List[AnnotationCreate]
+
+
+class AnnotationUpsert(BaseModel):
+    ann_id: Optional[str] = None
+    type: str = "rect"
+    label: str = "object"
+    coords: List[Any] = []
+    text: str = ""
+    producer: str = "manual"
+    confidence: Optional[float] = None
+    locked: bool = False
+    meta: Dict[str, Any] = {}
+
+
+class AnnotationBatchSync(BaseModel):
+    upsert: List[AnnotationUpsert] = []
+    delete: List[str] = []
+
+
+# ---------------------------------------------------------------------- #
+# 预处理
+# ---------------------------------------------------------------------- #
+class PreprocessRequest(BaseModel):
+    project_id: int
+    tool_id: str
+    params: Dict[str, Any] = {}
+    sample_ids: Optional[List[int]] = None
+
+
+class PreprocessResult(BaseModel):
+    sample_id: int
+    source_path: str
+    derived_path: str
+    width: int = 0
+    height: int = 0
+    transform: Dict[str, Any] = {}
+
+
+class PreprocessResponse(BaseModel):
+    results: List[PreprocessResult] = []
+    tool_id: str = ""
+    params: Dict[str, Any] = {}
 
 
 # ---------------------------------------------------------------------- #
@@ -119,12 +180,15 @@ class DetectionResult(BaseModel):
     label: str
     bbox: List[float]
     confidence: float
+    coords: Optional[List[Any]] = None
+    ann_type: str = "rect"
+    text: str = ""
 
 
 class DetectionResponse(BaseModel):
     sample_id: int
-    results: List[DetectionResult]
-    count: int
+    results: List[DetectionResult] = []
+    count: int = 0
 
 
 # ---------------------------------------------------------------------- #
@@ -133,6 +197,14 @@ class DetectionResponse(BaseModel):
 class ExportRequest(BaseModel):
     project_id: int
     output_dir: str = ""
+    include_auto: bool = False
+    copy_images: bool = True
+
+
+class ExportPaddleOCRRequest(BaseModel):
+    project_id: int
+    output_dir: str = ""
+    mode: str = "det"
     include_auto: bool = False
     copy_images: bool = True
 
@@ -147,6 +219,7 @@ class ExportStats(BaseModel):
 
 class ExportResponse(BaseModel):
     output_dir: str
+    task_type: str = ""
     classes: List[str] = []
     exported_images: int = 0
     total_boxes: int = 0
@@ -154,6 +227,42 @@ class ExportResponse(BaseModel):
     skipped_empty: int = 0
     skipped_no_size: int = 0
     summary: str = ""
+
+
+# ---------------------------------------------------------------------- #
+# 数据集与任务（训练池）
+# ---------------------------------------------------------------------- #
+class DatasetInfo(BaseModel):
+    name: str
+    path: str
+    task_type: str = ""
+    classes: List[str] = []
+    images: int = 0
+    boxes: int = 0
+    created_at: str = ""
+    manifest: Dict[str, Any] = {}
+
+
+class JobCreate(BaseModel):
+    name: str = ""
+    job_type: str = "train_yolo"
+    dataset_path: str = ""
+    params: Dict[str, Any] = {}
+
+
+class JobResponse(BaseModel):
+    id: int
+    project_id: int
+    name: str
+    job_type: str
+    dataset_path: str
+    params: Dict[str, Any]
+    status: str
+    progress: float
+    message: str
+    output_dir: str
+    created_at: str
+    updated_at: str
 
 
 # ---------------------------------------------------------------------- #

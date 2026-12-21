@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
@@ -25,25 +25,30 @@ _MAX_SCALE = 64.0
 
 @dataclass
 class Overlay:
-    """画布上叠加显示的一个框（图像像素坐标系）。"""
+    """画布上叠加显示的一个标注（图像像素坐标系）。"""
 
     rect: QRectF
     color: QColor
     label: str
     locked: bool = False
     annotation: Any = None  # 关联的 Annotation（供删除/编辑回写）
+    points: List[QPointF] = field(default_factory=list)
+    text: str = ""
 
 
 class ImageCanvas(QWidget):
     """可缩放平移的标注画布。"""
 
     sig_new_box = pyqtSignal(str, object)  # label(页面后填), QRectF
+    sig_new_quad = pyqtSignal(str, object)  # label, [[x,y],...] (4 点)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
 
-    # 工具模式："select"（仅选择） / "rect"（拖拽画框）
+    # 工具模式："select"（仅选择） / "rect"（拖拽画框） / "quad"（四点 OCR 框） / "eraser"
     TOOL_SELECT = "select"
     TOOL_RECT = "rect"
+    TOOL_QUAD = "quad"
+    TOOL_ERASER = "eraser"
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -64,6 +69,7 @@ class ImageCanvas(QWidget):
         self._last_pos = QPointF()
         self._draw_start: Optional[QPointF] = None  # 图像坐标
         self._draw_rect: Optional[QRectF] = None
+        self._quad_points: List[QPointF] = []
 
         self._label_provider = lambda: ""  # 供页面注入，决定新框的默认标签
         self.setMouseTracking(True)
@@ -76,12 +82,13 @@ class ImageCanvas(QWidget):
         self._label_provider = provider
 
     def set_tool(self, tool: str) -> None:
-        """设置交互工具模式：'select' 仅选择，'rect' 拖拽画框。"""
-        if tool not in (self.TOOL_SELECT, self.TOOL_RECT):
+        """设置交互工具模式：'select' 仅选择，'rect' 拖拽画框，'quad' 四点框。"""
+        if tool not in (self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD, self.TOOL_ERASER):
             return
         self._tool = tool
         self._draw_start = None
         self._draw_rect = None
+        self._quad_points = []
         self.update()
 
     # ------------------------------------------------------------------ #
@@ -93,6 +100,7 @@ class ImageCanvas(QWidget):
             self._pixmap = None
             self._overlays = []
             self._selected = None
+            self._quad_points = []
             self._auto_fit = True
             self.update()
             return False
@@ -190,7 +198,14 @@ class ImageCanvas(QWidget):
             return None
         img = self._w2i(pos)
         for ov in reversed(self._overlays):
-            if ov.rect.contains(img):
+            if ov.points:
+                path_inside = False
+                # 简单用外接矩形命中
+                if ov.rect.contains(img):
+                    path_inside = True
+                if path_inside:
+                    return ov
+            elif ov.rect.contains(img):
                 return ov
         return None
 
@@ -203,6 +218,30 @@ class ImageCanvas(QWidget):
             self._panning = True
             self._last_pos = event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton and self._tool == self.TOOL_QUAD:
+            self._quad_points = []
+            self.update()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_ERASER:
+            ov = self._overlay_at(event.position())
+            if ov is not None and not ov.locked and ov.annotation is not None:
+                self.sig_delete_annotation.emit(ov.annotation)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_QUAD:
+            img = self._w2i(event.position())
+            self._quad_points.append(img)
+            self.update()
+            if len(self._quad_points) >= 4:
+                pts = [
+                    [round(max(0.0, p.x()), 1), round(max(0.0, p.y()), 1)]
+                    for p in self._quad_points[:4]
+                ]
+                self._quad_points = []
+                self.sig_new_quad.emit(self._label_provider() or "", pts)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
@@ -288,6 +327,13 @@ class ImageCanvas(QWidget):
             self.sig_delete_annotation.emit(ann)
             event.accept()
             return
+        if event.key() == Qt.Key.Key_Escape:
+            self._quad_points = []
+            self._draw_rect = None
+            self._draw_start = None
+            self.update()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_F:
             self.fit_image()
             event.accept()
@@ -355,16 +401,29 @@ class ImageCanvas(QWidget):
             painter.setPen(pen)
             painter.setBrush(QColor(37, 99, 235, 46))
             painter.drawRect(self._draw_rect)
+        if self._quad_points:
+            pen = QPen(QColor("#0D9488"), 2.0 / self._scale, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            pts = self._quad_points
+            for i in range(len(pts) - 1):
+                painter.drawLine(pts[i], pts[i + 1])
+            for p in pts:
+                painter.setBrush(QColor("#0D9488"))
+                r = 4.0 / self._scale
+                painter.drawEllipse(p, r, r)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.restore()
 
         # 提示栏
         painter.setPen(QColor("#94A3B8"))
         font = QFont("Microsoft YaHei", 8)
         painter.setFont(font)
-        painter.drawText(
-            10, self.height() - 8,
-            "拖拽画框 · 双击/Del 删除 · 滚轮缩放 · 中键平移 · F 适应",
-        )
+        if self._tool == self.TOOL_QUAD:
+            hint = "依次点击 4 个点绘制 OCR 文本框 · 右键/Esc 取消 · 滚轮缩放 · 中键平移"
+        else:
+            hint = "拖拽画框 · 双击/Del 删除 · 滚轮缩放 · 中键平移 · F 适应"
+        painter.drawText(10, self.height() - 8, hint)
 
     def _paint_overlay(self, painter: QPainter, ov: Overlay) -> None:
         selected = ov is self._selected
@@ -375,12 +434,17 @@ class ImageCanvas(QWidget):
             pen = QPen(color, 2.0 / self._scale)
         painter.setPen(pen)
         painter.setBrush(QColor(color.red(), color.green(), color.blue(), 34))
-        painter.drawRect(ov.rect)
+        if ov.points:
+            painter.drawPolygon(ov.points)
+        else:
+            painter.drawRect(ov.rect)
 
         # 标签角标
         font = QFont("Microsoft YaHei", 11)
         painter.setFont(font)
         text = ov.label or "?"
+        if ov.text:
+            text = f"{text}: {ov.text}"
         tw = painter.fontMetrics().horizontalAdvance(text) + 16.0 / self._scale
         th = painter.fontMetrics().height()
         label_rect = QRectF(

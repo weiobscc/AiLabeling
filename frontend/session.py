@@ -21,6 +21,7 @@ class RuntimeSession:
         self.api = get_api_client()
         self.folder: Optional[str] = None
         self.project_id: Optional[int] = None
+        self.root_dir: str = ""
         self.samples: List[Sample] = []
         self._index_by_path: Dict[str, int] = {}
         self._db_id_to_index: Dict[int, int] = {}
@@ -30,14 +31,29 @@ class RuntimeSession:
     # ------------------------------------------------------------------ #
     # 初始化
     # ------------------------------------------------------------------ #
-    def bind_project(self, project_id: int, source_folder: str = "") -> None:
+    def bind_project(self, project_id: int, source_folder: str = "", root_dir: str = "") -> None:
         self.project_id = project_id
         self.folder = source_folder or None
+        self.root_dir = root_dir or ""
+        self._load_labels_from_api()
         self._load_samples_from_api()
+
+    def _load_labels_from_api(self) -> None:
+        if not self.project_id:
+            return
+        try:
+            labels = self.api.get_project_labels(self.project_id)
+            if labels:
+                self.labels = list(labels)
+        except Exception:  # noqa: BLE001
+            pass
+        if not self.labels:
+            self.labels = ["object"]
 
     def reset(self) -> None:
         self.folder = None
         self.project_id = None
+        self.root_dir = ""
         self.samples = []
         self._index_by_path = {}
         self._db_id_to_index = {}
@@ -73,7 +89,8 @@ class RuntimeSession:
                 ann_id=a["ann_id"],
                 type=a.get("type", "rect"),
                 label=a.get("label", "object"),
-                coords=[float(v) for v in a.get("coords", [])],
+                coords=list(a.get("coords", [])),
+                text=a.get("text", "") or "",
                 producer=a.get("producer", PRODUCER_MANUAL),
                 confidence=a.get("confidence"),
                 locked=a.get("locked", False),
@@ -178,19 +195,34 @@ class RuntimeSession:
         if not name or name in self.labels:
             return False
         self.labels.append(name)
+        if self.project_id:
+            try:
+                self.api.add_project_label(self.project_id, name)
+            except Exception:  # noqa: BLE001
+                pass
         return True
+
+    def _ensure_label_persisted(self, name: str) -> None:
+        name = str(name).strip()
+        if not name:
+            return
+        if name not in self.labels:
+            self.add_label(name)
 
     def remove_label(self, name: str, purge: bool = True) -> int:
         name = str(name).strip()
         if name in self.labels:
             self.labels.remove(name)
+        if self.project_id:
+            try:
+                self.api.delete_project_label(self.project_id, name, purge=purge)
+            except Exception:  # noqa: BLE001
+                pass
         removed = 0
         if purge:
             for s in self.samples:
                 to_remove = [a for a in s.annotations if a.label == name]
                 for a in to_remove:
-                    if a.producer == PRODUCER_MANUAL:
-                        self.api.delete_annotation(a.ann_id)
                     s.remove_annotation(a)
                     removed += 1
         return removed
@@ -199,18 +231,35 @@ class RuntimeSession:
     # 标注操作（本地缓存 + API 同步）
     # ------------------------------------------------------------------ #
     def add_manual(self, sample: Sample, label: str, rect: tuple) -> Annotation:
-        ann = Annotation.new(label=label, coords=list(rect), producer=PRODUCER_MANUAL)
+        return self.add_manual_annotation(
+            sample, label=label, coords=[float(v) for v in rect], ann_type="rect"
+        )
+
+    def add_manual_annotation(
+        self,
+        sample: Sample,
+        label: str,
+        coords: list,
+        ann_type: str = "rect",
+        text: str = "",
+    ) -> Annotation:
+        ann = Annotation.new(
+            label=label, coords=list(coords), producer=PRODUCER_MANUAL,
+            ann_type=ann_type, text=text or "",
+        )
         data = self.api.create_annotation(
             sample.db_id,
             label=label,
-            coords=list(rect),
-            ann_type="rect",
+            coords=list(coords),
+            ann_type=ann_type,
+            text=text or "",
             producer=PRODUCER_MANUAL,
         )
         ann.ann_id = data.get("ann_id", ann.ann_id)
         sample.add_annotation(ann)
         sample.status = "labeled"
         self.api.update_sample(sample.db_id, status="labeled")
+        self._ensure_label_persisted(label)
         return ann
 
     def add_auto(

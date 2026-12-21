@@ -18,6 +18,9 @@ class ProjectModel(Base):
     created_at: Mapped[str] = Column(String(30), default="")
     updated_at: Mapped[str] = Column(String(30), default="")
     source_folder: Mapped[str] = Column(String(1024), default="")
+    root_dir: Mapped[str] = Column(String(1024), default="")
+    task_type: Mapped[str] = Column(String(50), default="yolo_detect")
+    pipeline_json: Mapped[str] = Column(Text, default='{"nodes": []}')
     settings_json: Mapped[str] = Column(Text, default="{}")
 
     labels: Mapped[List["LabelModel"]] = relationship(
@@ -28,6 +31,9 @@ class ProjectModel(Base):
     )
     samples: Mapped[List["SampleModel"]] = relationship(
         "SampleModel", back_populates="project", cascade="all, delete-orphan"
+    )
+    jobs: Mapped[List["JobModel"]] = relationship(
+        "JobModel", back_populates="project", cascade="all, delete-orphan"
     )
 
 
@@ -79,6 +85,7 @@ class AnnotationModel(Base):
     type: Mapped[str] = Column(String(50), default="rect")
     label: Mapped[str] = Column(String(255), default="object")
     coords_json: Mapped[str] = Column(Text, default="[]")
+    text: Mapped[str] = Column(String(4096), default="")
     producer: Mapped[str] = Column(String(255), default="manual")
     confidence: Mapped[Optional[float]] = Column(Float, nullable=True)
     locked: Mapped[bool] = Column(Integer, default=False)
@@ -86,3 +93,22 @@ class AnnotationModel(Base):
     sample_id: Mapped[int] = Column(Integer, ForeignKey("samples.id"), nullable=False, index=True)
 
     sample: Mapped[SampleModel] = relationship("SampleModel", back_populates="annotations")
+
+
+class JobModel(Base):
+    __tablename__ = "jobs"
+
+    id: Mapped[int] = Column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    name: Mapped[str] = Column(String(255), default="")
+    job_type: Mapped[str] = Column(String(100), default="train_yolo")
+    dataset_path: Mapped[str] = Column(String(1024), default="")
+    params_json: Mapped[str] = Column(Text, default="{}")
+    status: Mapped[str] = Column(String(30), default="pending")
+    progress: Mapped[float] = Column(Float, default=0.0)
+    message: Mapped[str] = Column(Text, default="")
+    output_dir: Mapped[str] = Column(String(1024), default="")
+    created_at: Mapped[str] = Column(String(30), default="")
+    updated_at: Mapped[str] = Column(String(30), default="")
+
+    project: Mapped[ProjectModel] = relationship("ProjectModel", back_populates="jobs")

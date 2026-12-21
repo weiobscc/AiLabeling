@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from PyQt6.QtCore import QRectF
+from PyQt6.QtCore import QPointF, QRectF
 from PyQt6.QtGui import QColor
 
 from frontend.schema import Annotation, Sample
@@ -34,9 +34,6 @@ def build_overlays(
         return []
     overlays: List[Overlay] = []
     for ann in sample.annotations:
-        if len(ann.coords) < 4:
-            continue
-        x1, y1, x2, y2 = ann.coords[:4]
         is_auto = ann.is_auto
         if is_auto and not show_auto:
             continue
@@ -44,13 +41,36 @@ def build_overlays(
             continue
         color = AUTO_COLOR if is_auto else MANUAL_COLOR
         label = ann.label or ("AI" if is_auto else "?")
+
+        points: List[QPointF] = []
+        rect: Optional[QRectF] = None
+        coords = ann.coords or []
+        if ann.type in ("poly", "ocr_quad") or (coords and isinstance(coords[0], (list, tuple))):
+            pts = []
+            for p in coords:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    pts.append(QPointF(float(p[0]), float(p[1])))
+            if len(pts) < 3:
+                continue
+            xs = [p.x() for p in pts]
+            ys = [p.y() for p in pts]
+            rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+            points = pts
+        else:
+            if len(coords) < 4:
+                continue
+            x1, y1, x2, y2 = [float(v) for v in coords[:4]]
+            rect = QRectF(x1, y1, x2 - x1, y2 - y1)
+
         overlays.append(
             Overlay(
-                rect=QRectF(x1, y1, x2 - x1, y2 - y1),
+                rect=rect,
                 color=color,
                 label=label,
                 locked=ann.locked or is_auto,
                 annotation=ann,
+                points=points,
+                text=getattr(ann, "text", "") or "",
             )
         )
     return overlays

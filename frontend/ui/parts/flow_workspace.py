@@ -1,21 +1,4 @@
-"""公用界面 —— 右侧工作区容器：承载「一份数据给多个标注/推理工具」的运行环境。
-
-布局（对齐参考工作台，去掉左侧竖列样本库）：
-    ┌──────────────────────────────────────────────┐
-    │  按工具切换的页面（全宽承载工作台）：           │
-    │   · 加载图片（数据源）                         │
-    │   · 矩形框标注（人工，自带工作台外壳）           │
-    │   · 目标检测（AI 预标注，自带工作台外壳）        │
-    │   · 生成数据集（导出）                         │
-    │   · 流程依赖（信息）                           │
-    └──────────────────────────────────────────────┘
-  样本浏览统一落在工作台底部的横向缩略图条（SampleStrip）。
-
-核心：全部页面共享同一个 :class:`RuntimeSession`，因此：
-    - 「加载图片」节点只负责一次扫描，样本在各工作台底部列出；
-    - 流程中任意标注/推理工具点击后，各自页面直接消费这批样本；
-    - 工具写入的标注通过 producer 归属，互不覆盖。
-"""
+"""右侧工作区容器：按节点类型动态加载工具页面，共享同一份项目数据与 Store。"""
 from __future__ import annotations
 
 import os
@@ -32,13 +15,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from frontend.tools_registry import get_tool, kind_of
+from frontend.api_client import get_api_client
+from frontend.core.store import Store
 from frontend.schema import Sample
 from frontend.session import RuntimeSession
+from frontend.tools_registry import default_params, get_tool, kind_of
 from frontend.ui.common.tool_base_window import ToolBasePanel
 from frontend.ui.tools.annotate_page import AnnotatePage
 from frontend.ui.tools.detect_page import DetectPage
 from frontend.ui.tools.export_page import ExportPage
+from frontend.ui.tools.ocr_annotate_page import OcrAnnotatePage
+from frontend.ui.tools.preprocess_page import PreprocessPage
+from frontend.ui.tools.train_page import TrainPage
 
 _LINK_STYLE = """
 QPushButton { background: #2563EB; color: white; border: none; border-radius: 6px;
@@ -64,12 +52,8 @@ class SourcePage(QWidget):
 
         tip = QLabel(
             "选择一个包含图片的文件夹作为数据源。\n"
-            "扫描出的图片构成共享样本池，流程中所有标注 / 推理工具"
-            "（可并行添加）都消费同一份数据：\n"
-            "　· 矩形框标注 —— 逐张人工标注\n"
-            "　· 目标检测　—— 对同一批图批量生成 AI 候选框\n"
-            "　· 生成数据集 —— 将标注导出为 YOLO 格式（写入当前工程目录）\n"
-            "各工具只写自己来源的标注，互不覆盖。"
+            "扫描出的图片构成共享样本池，流程中所有预处理 / 标注 / 推理 / 导出 / 训练\n"
+            "节点都消费同一份数据，各工具只写自己来源的标注，互不覆盖。"
         )
         tip.setWordWrap(True)
         tip.setStyleSheet(
@@ -98,8 +82,7 @@ class SourcePage(QWidget):
         root.addWidget(self.stat_label)
 
         hint = QLabel(
-            "之后：点击工作台底部的样本缩略图即可标注/查看；\n"
-            "点击流程中的「目标检测」切换为 AI 预标注视图。"
+            "之后：点击左侧流程节点进入对应工作区；点击底部缩略图即可标注/查看。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 12px; color: #94A3B8; padding-top: 8px;")
@@ -120,25 +103,54 @@ class SourcePage(QWidget):
 
 
 class FlowWorkspace(QWidget):
-    """右侧工作区主容器。"""
+    """右侧工作区主容器（页面注册表 + 节点参数绑定）。"""
 
-    # 消息上报（主窗口接到状态栏）
     sig_message = pyqtSignal(str, int)
-    # 数据源文件夹变化（主窗口据此写入当前项目 config）
     sig_source_changed = pyqtSignal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.session = RuntimeSession()
-        self._active_kind = ""
+        self.store = Store(self)
+        self._pipeline_ctrl = None
+        self._active_node_id: str = ""
+        self._active_tool_id: str = ""
+        self._active_kind: str = ""
         self._build_ui()
 
-    def reset(self) -> None:
-        """切换项目：清空共享会话并回到数据源引导页。"""
-        self.session.reset()
+    # ------------------------------------------------------------------ #
+    # 项目与流程绑定
+    # ------------------------------------------------------------------ #
+    def attach_pipeline(self, controller) -> None:
+        self._pipeline_ctrl = controller
+        if hasattr(controller, "node_removed"):
+            controller.node_removed.connect(self.on_node_removed)
+
+    def bind_project(self, project_id: int, source_folder: str = "", root_dir: str = "") -> None:
+        self.session.bind_project(project_id, source_folder=source_folder, root_dir=root_dir)
+        self.store.set("project.id", project_id)
+        self.store.set("project.root_dir", root_dir or "")
+        self._active_node_id = ""
+        self._active_tool_id = ""
         self._active_kind = ""
         self.pages.setCurrentWidget(self.source_page)
         self.refresh_all()
+
+    def reset(self) -> None:
+        self.session.reset()
+        self._active_node_id = ""
+        self._active_tool_id = ""
+        self._active_kind = ""
+        self.pages.setCurrentWidget(self.source_page)
+        self.refresh_all()
+
+    def on_node_removed(self, instance_id: str) -> None:
+        if instance_id and instance_id == self._active_node_id:
+            self._active_node_id = ""
+            self._active_tool_id = ""
+            self._active_kind = ""
+            self.pages.setCurrentWidget(self.source_page)
+            self.refresh_all()
 
     # ------------------------------------------------------------------ #
     # UI
@@ -147,8 +159,11 @@ class FlowWorkspace(QWidget):
         self.pages = QStackedWidget()
         self.source_page = SourcePage(self)
         self.annotate_page = AnnotatePage(self)
+        self.ocr_page = OcrAnnotatePage(self)
+        self.preprocess_page = PreprocessPage(self)
         self.detect_page = DetectPage(self)
         self.export_page = ExportPage(self)
+        self.train_page = TrainPage(self)
         self.info_page = ToolBasePanel()
         info_host = QWidget()
         lay = QVBoxLayout(info_host)
@@ -156,8 +171,11 @@ class FlowWorkspace(QWidget):
         lay.addWidget(self.info_page)
         self._info_host = info_host
 
-        for w in (self.source_page, self.annotate_page,
-                  self.detect_page, self.export_page, info_host):
+        for w in (
+            self.source_page, self.annotate_page, self.ocr_page,
+            self.preprocess_page, self.detect_page, self.export_page,
+            self.train_page, info_host,
+        ):
             self.pages.addWidget(w)
 
         root = QVBoxLayout(self)
@@ -165,15 +183,28 @@ class FlowWorkspace(QWidget):
         root.addWidget(self.pages)
         self.setLayout(root)
 
-        # 初始：数据源引导
         self.pages.setCurrentWidget(self.source_page)
         self.source_page.refresh()
 
-    # ------------------------------------------------------------------ #
-    # 消息
-    # ------------------------------------------------------------------ #
     def message(self, text: str, timeout: int = 3000) -> None:
         self.sig_message.emit(text, timeout)
+
+    # ------------------------------------------------------------------ #
+    # 当前节点参数绑定
+    # ------------------------------------------------------------------ #
+    def active_node_params(self) -> dict:
+        if self._pipeline_ctrl is not None and self._active_node_id:
+            return self._pipeline_ctrl.node_params(self._active_node_id)
+        return dict(self.store.get("active.params", {}) or {})
+
+    def update_active_node_params(self, values: dict) -> None:
+        if not values:
+            return
+        merged = self.active_node_params()
+        merged.update(values)
+        self.store.set("active.params", merged)
+        if self._pipeline_ctrl is not None and self._active_node_id:
+            self._pipeline_ctrl.update_node_params(self._active_node_id, values)
 
     # ------------------------------------------------------------------ #
     # 数据源（加载图片）
@@ -186,20 +217,20 @@ class FlowWorkspace(QWidget):
             self.load_folder(folder)
 
     def load_folder(self, folder: str) -> None:
-        """扫描文件夹并重建样本池（通过 API 写入后端数据库）。"""
         if self.session.project_id is None:
             self.message("请先选择或创建项目", 3000)
             return
         samples = self.session.load_folder(folder, recursive=True)
         self._backfill_sizes(samples)
+        if self._active_tool_id == "image_loader":
+            self.update_active_node_params({"folder": folder, "recursive": True})
         self.sig_source_changed.emit(folder)
         self.refresh_all()
         self.message(f"数据源已就绪：扫描到 {len(samples)} 张图片", 3000)
-        if samples and self._active_kind in ("", "source"):
+        if samples and not self._active_node_id:
             self.activate_tool("rect_label", "矩形框标注")
 
     def add_samples_dialog(self) -> None:
-        """底部「＋」：向样本池追加图片。"""
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "添加样本图片",
@@ -217,7 +248,6 @@ class FlowWorkspace(QWidget):
 
     @staticmethod
     def _backfill_sizes(samples: List[Sample]) -> None:
-        from frontend.api_client import get_api_client
         api = get_api_client()
         for sm in samples:
             try:
@@ -230,59 +260,94 @@ class FlowWorkspace(QWidget):
                 sm.width = sm.height = 0
 
     def set_current_sample_index(self, index: int) -> None:
-        """底部样本条回调：切换当前样本并刷新各页。"""
         if self.session.set_current_by_index(index):
             self.refresh_all()
             if self._active_kind in ("", "source"):
-                # 首次切换样本：若无明确工具页则跳到标注页查看
                 self.pages.setCurrentWidget(self.annotate_page)
                 self.annotate_page.refresh()
 
     def refresh_all(self) -> None:
         self.source_page.refresh()
         self.annotate_page.refresh()
+        self.ocr_page.refresh()
+        self.preprocess_page.refresh()
         self.detect_page.refresh()
         self.export_page.refresh()
+        if self.pages.currentWidget() is self.train_page:
+            self.train_page.refresh()
 
     # ------------------------------------------------------------------ #
-    # 工具切换（点击流程图节点时）
+    # 节点 → 页面路由（页面注册表，避免 if tool_id 硬编码）
     # ------------------------------------------------------------------ #
-    def activate_tool(self, tool_id: str, _name: str = "") -> None:
-        """流程图节点被点击/添加后，切换到该工具对应的工作区页面。"""
+    def _node_params(self, instance_id: str, tool_id: str) -> dict:
+        params = default_params(tool_id)
+        if self._pipeline_ctrl is not None and instance_id:
+            params.update(self._pipeline_ctrl.node_params(instance_id))
+        if tool_id == "image_loader" and not params.get("folder") and self.session.folder:
+            params["folder"] = self.session.folder
+        return params
+
+    def activate_node(self, instance_id: str, tool_id: str, name: str = "") -> None:
+        """点击左侧流程节点：按节点类型加载右侧工具工作区。"""
         try:
             meta = get_tool(tool_id)
         except KeyError:
             self.message(f"未知工具：{tool_id}", 3000)
             return
+        self._active_node_id = instance_id or ""
+        self._active_tool_id = tool_id
         kind = kind_of(meta)
         self._active_kind = kind
+        params = self._node_params(instance_id, tool_id)
+        self.store.set("active.node_id", self._active_node_id)
+        self.store.set("active.tool_id", tool_id)
+        self.store.set("active.params", params)
 
-        if kind == "source":
-            self.pages.setCurrentWidget(self.source_page)
+        page_id = meta.get("page", "")
+        if kind == "source" or page_id == "source":
             self.source_page.refresh()
-            self.message("已打开数据源：加载图片工具", 2000)
+            self.pages.setCurrentWidget(self.source_page)
+            self.message("已打开数据源：加载图片节点", 2000)
             return
-        if kind == "annotate" and tool_id == "rect_label":
-            self.annotate_page.set_tool_info(meta["name"])
+        if page_id == "ocr_label":
+            self.ocr_page.set_node(self._active_node_id, tool_id, meta, params)
+            self.ocr_page.refresh()
+            self.pages.setCurrentWidget(self.ocr_page)
+            self.message(f"已打开「{meta['name']}」", 2000)
+            return
+        if kind == "annotate" or page_id == "annotate_rect":
+            self.annotate_page.set_node(self._active_node_id, tool_id, meta, params)
             self.annotate_page.refresh()
             self.pages.setCurrentWidget(self.annotate_page)
-            self.message("已打开矩形框标注：拖拽绘制人工框", 2000)
+            self.message(f"已打开「{meta['name']}」", 2000)
             return
-        if kind == "infer" and tool_id == "yolo_detect":
-            self.detect_page.set_tool_info(
-                f"{meta['name']}（Mock 引擎 · 数据流演示）"
-            )
-            self.detect_page.refresh()
-            self.pages.setCurrentWidget(self.detect_page)
-            self.message("已打开目标检测：对共享样本批量预标注", 2000)
+        if kind == "preprocess" or page_id == "preprocess":
+            self.preprocess_page.set_node(self._active_node_id, tool_id, meta, params)
+            self.preprocess_page.refresh()
+            self.pages.setCurrentWidget(self.preprocess_page)
+            self.message(f"已打开「{meta['name']}」", 2000)
             return
-        if kind == "export":
-            self.export_page.set_tool_info(meta["name"])
+        if kind == "export" or page_id == "export":
+            self.export_page.set_node(self._active_node_id, tool_id, meta, params)
             self.export_page.refresh()
             self.pages.setCurrentWidget(self.export_page)
-            self.message("已打开生成数据集：将已标注样本导出为 YOLO 格式", 2000)
+            self.message(f"已打开「{meta['name']}」", 2000)
             return
-        # 其余工具：右侧展示其流程依赖信息
+        if kind == "train" or page_id == "train":
+            self.train_page.set_node(self._active_node_id, tool_id, meta, params)
+            self.train_page.refresh()
+            self.pages.setCurrentWidget(self.train_page)
+            self.message(f"已打开「{meta['name']}」", 2000)
+            return
+        if kind == "infer" or page_id == "detect":
+            if hasattr(self.detect_page, "set_node"):
+                self.detect_page.set_node(self._active_node_id, tool_id, meta, params)
+            else:
+                self.detect_page.set_tool_info(meta.get("name", tool_id))
+            self.detect_page.refresh()
+            self.pages.setCurrentWidget(self.detect_page)
+            self.message(f"已打开「{meta['name']}」", 2000)
+            return
         try:
             self.info_page.show_dependency(tool_id)
         except KeyError:
@@ -291,36 +356,95 @@ class FlowWorkspace(QWidget):
         self.pages.setCurrentWidget(self._info_host)
         self.message(f"已显示「{meta['name']}」信息", 2000)
 
+    def activate_tool(self, tool_id: str, _name: str = "") -> None:
+        """兼容旧调用：按工具 id 查找流程节点并激活。"""
+        instance_id = ""
+        if self._pipeline_ctrl is not None:
+            nodes = getattr(self._pipeline_ctrl, "pipeline_nodes", lambda: [])()
+            for node in nodes:
+                if node.get("tool_id") == tool_id:
+                    instance_id = node.get("id", "")
+                    break
+        self.activate_node(instance_id, tool_id, _name)
+
     # ------------------------------------------------------------------ #
-    # 「▶ 执行」入口：加载图片 → 流程内推理工具批量预标注 → 生成数据集
+    # 「▶ 执行」：按流程节点顺序执行预处理 / 推理 / 导出
     # ------------------------------------------------------------------ #
-    def run_flow(self, tool_ids: List[str]) -> None:
-        """按流程顺序执行可自动运行的节点。"""
-        if not tool_ids:
+    def run_flow(self, nodes=None) -> None:
+        if nodes is None:
+            nodes = self._pipeline_ctrl.pipeline_nodes() if self._pipeline_ctrl else []
+        if not nodes:
             self.message("请先向流程中添加工具", 3000)
             return
+        if isinstance(nodes[0], str):
+            # 兼容旧版传入 tool_ids
+            nodes = [{"tool_id": tid, "params": default_params(tid)} for tid in nodes]
         if not self.session.folder or not self.session.samples:
             self.message("请先在「加载图片」中选择图片文件夹", 3000)
             self.activate_tool("image_loader", "加载图片")
             return
+        if not self.session.project_id:
+            self.message("未绑定项目", 3000)
+            return
 
-        unique_ids = list(dict.fromkeys(tool_ids))
-        infer_ids = [tid for tid in unique_ids if kind_of(get_tool(tid)) == "infer"]
-        annotate_ids = [tid for tid in unique_ids if kind_of(get_tool(tid)) == "annotate"]
-        export_ids = [tid for tid in unique_ids if kind_of(get_tool(tid)) == "export"]
-
+        ordered = sorted(
+            [n for n in nodes if isinstance(n, dict)],
+            key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
+        )
+        api = get_api_client()
+        sample_ids = [s.db_id for s in self.session.samples if s.db_id]
         parts: List[str] = []
-        if infer_ids:
-            names = [get_tool(tid)["name"] for tid in infer_ids]
-            parts.append(" + ".join(names))
-            self.detect_page.run_all()
-        if annotate_ids:
-            parts.append("人工标注（需在标注页逐张完成）")
-        self.refresh_all()
-        if export_ids:
-            names = [get_tool(tid)["name"] for tid in export_ids]
-            parts.append(" + ".join(names))
-            self.export_page.generate()
+        try:
+            for node in ordered:
+                tool_id = node.get("tool_id", "")
+                params = node.get("params") or {}
+                try:
+                    meta = get_tool(tool_id)
+                except KeyError:
+                    continue
+                kind = kind_of(meta)
+                name = meta.get("name", tool_id)
+                if kind == "preprocess":
+                    api.preprocess_run(
+                        self.session.project_id, tool_id, params, sample_ids
+                    )
+                    parts.append(name)
+                elif kind == "infer":
+                    api.run_detection(
+                        tool_id=tool_id,
+                        model=str(params.get("model") or "yolov8n"),
+                        conf=float(params.get("conf") or 0.45),
+                        sample_ids=sample_ids,
+                    )
+                    parts.append(name)
+                elif kind == "export":
+                    if tool_id == "export_paddleocr":
+                        api.export_paddleocr(
+                            project_id=self.session.project_id,
+                            output_dir=str(params.get("output_dir") or ""),
+                            mode=str(params.get("mode") or "det"),
+                            include_auto=bool(params.get("include_auto", False)),
+                            copy_images=bool(params.get("copy_images", True)),
+                        )
+                    else:
+                        api.export_yolo(
+                            project_id=self.session.project_id,
+                            output_dir=str(params.get("output_dir") or ""),
+                            include_auto=bool(params.get("include_auto", False)),
+                            copy_images=bool(params.get("copy_images", True)),
+                        )
+                    parts.append(name)
+                elif kind == "train":
+                    parts.append(f"{name}（请在训练页加入训练池）")
+                elif kind == "annotate":
+                    parts.append(f"{name}（人工在画布完成）")
+        except Exception as exc:  # noqa: BLE001
+            self.message(f"流程执行失败：{exc}", 5000)
+            return
+
+        self.session.refresh_from_api()
         self.refresh_all()
         if parts:
-            self.message("执行完成：" + "；".join(parts), 4000)
+            self.message("执行完成：" + "；".join(parts), 5000)
+        else:
+            self.message("流程中没有可自动执行的节点", 3000)

@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-ANN_TYPES = ("rect", "poly", "obb", "keypoint", "cls")
+ANN_TYPES = ("rect", "poly", "obb", "keypoint", "cls", "ocr_quad")
 PRODUCER_MANUAL = "manual"
 
 
@@ -14,7 +14,8 @@ class Annotation:
     ann_id: str
     type: str = "rect"
     label: str = "object"
-    coords: List[float] = field(default_factory=list)
+    coords: List[Any] = field(default_factory=list)
+    text: str = ""
     producer: str = PRODUCER_MANUAL
     confidence: Optional[float] = None
     locked: bool = False
@@ -23,18 +24,20 @@ class Annotation:
     @staticmethod
     def new(
         label: str,
-        coords: List[float],
+        coords: List[Any],
         producer: str = PRODUCER_MANUAL,
         confidence: Optional[float] = None,
         ann_type: str = "rect",
         locked: bool = False,
         meta: Optional[Dict[str, Any]] = None,
+        text: str = "",
     ) -> "Annotation":
         return Annotation(
             ann_id=f"{time.time_ns():x}",
             type=ann_type,
             label=label,
-            coords=[float(v) for v in coords],
+            coords=list(coords),
+            text=text or "",
             producer=producer,
             confidence=confidence,
             locked=locked,
@@ -95,3 +98,6 @@ class Sample:
             if not (a.producer == producer or a.producer.startswith(producer))
         ]
         return before - len(self.annotations)
+
+    def ocr_annotations(self) -> List[Annotation]:
+        return [a for a in self.annotations if a.type in ("ocr_quad", "poly")]

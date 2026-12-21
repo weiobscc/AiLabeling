@@ -57,6 +57,10 @@ class DetectPage(AnnotationWorkbench):
 
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)
+        self._node_id = ""
+        self._tool_id = "yolo_detect"
+        self._auto_prefix = "auto:yolo_detect"
+        self._loading_node = False
         self._build_content()
         self.populate_param_panel(self.param_body)
         self.refresh()
@@ -72,13 +76,16 @@ class DetectPage(AnnotationWorkbench):
         return specs
 
     def _build_content(self) -> None:
-        meta = get_tool("yolo_detect")
-        models = [p["default"] for p in meta["params"] if p["key"] == "model"]
-        models = models or ["yolov8n"]
+        meta = get_tool(self._tool_id)
+        params = meta.get("params", [])
+        models = []
         conf_default = 0.45
-        for p in meta["params"]:
+        for p in params:
+            if p["key"] == "model":
+                models = list(p.get("options") or [p.get("default")])
             if p["key"] == "conf":
                 conf_default = p.get("default", 0.45)
+        models = models or ["yolov8n"]
 
         lay = self.content_lay
 
@@ -140,6 +147,9 @@ class DetectPage(AnnotationWorkbench):
         self.set_canvas(self.canvas)
         lay.addWidget(self.canvas, 1)
 
+        self.model_combo.currentIndexChanged.connect(self._on_param_changed)
+        self.conf_spin.valueChanged.connect(self._on_param_changed)
+
         # 接线
         self.btn_one.clicked.connect(self.run_current)
         self.btn_all.clicked.connect(self.run_all)
@@ -181,6 +191,39 @@ class DetectPage(AnnotationWorkbench):
     def _conf(self) -> float:
         return float(self.conf_spin.value())
 
+    def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
+        self._node_id = node_id
+        self._tool_id = tool_id
+        self._auto_prefix = f"auto:{tool_id}"
+        self._loading_node = True
+        try:
+            options = []
+            for p in meta.get("params", []):
+                if p["key"] == "model":
+                    options = list(p.get("options") or [p.get("default")])
+            if options:
+                self.model_combo.clear()
+                for m in options:
+                    self.model_combo.addItem(f"{m}（模拟）")
+                model = str(params.get("model") or options[0])
+                idx = self.model_combo.findText(f"{model}（模拟）")
+                if idx < 0:
+                    idx = 0
+                self.model_combo.setCurrentIndex(idx)
+            if "conf" in params:
+                self.conf_spin.setValue(float(params.get("conf") or 0.45))
+            name = meta.get("name", "目标检测")
+            self.title.setText(f"{name}（Mock 引擎 · 数据流演示）")
+        finally:
+            self._loading_node = False
+        self.refresh()
+
+    def _on_param_changed(self, *_args) -> None:
+        if self._loading_node:
+            return
+        values = {"model": self._model_name(), "conf": self._conf()}
+        self.ws.update_active_node_params(values)
+
     def _current(self) -> Optional[Sample]:
         return self.session.current()
 
@@ -199,7 +242,7 @@ class DetectPage(AnnotationWorkbench):
         try:
             api = get_api_client()
             results = api.run_detection(
-                tool_id="yolo_detect",
+                tool_id=self._tool_id,
                 model=self._model_name(),
                 conf=self._conf(),
                 sample_ids=[sample.db_id],
@@ -224,7 +267,7 @@ class DetectPage(AnnotationWorkbench):
                 self.ws.message("没有有效的样本可检测", 3000)
                 return
             results = api.run_detection(
-                tool_id="yolo_detect",
+                tool_id=self._tool_id,
                 model=self._model_name(),
                 conf=self._conf(),
                 sample_ids=sample_ids,
@@ -241,7 +284,7 @@ class DetectPage(AnnotationWorkbench):
     def clear_all(self) -> None:
         cleared = 0
         for s in self.session.samples:
-            cleared += self.session.clear_auto(s, AUTO_PREFIX)
+            cleared += self.session.clear_auto(s, self._auto_prefix)
         self.refresh()
         self.ws.refresh_all()
         self.ws.message(f"已清除本工具结果：{cleared} 条", 3000)

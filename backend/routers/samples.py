@@ -1,8 +1,9 @@
-"""样本管理 API 路由。"""
+"""样本与标注管理 API 路由。"""
 from __future__ import annotations
 
 import json
 import os
+import time
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.database import get_db
 from backend.models import AnnotationModel, ProjectModel, SampleModel
 from backend.schemas import (
+    AnnotationBatchSync,
     AnnotationCreate,
     AnnotationData,
     MessageResponse,
@@ -25,6 +27,20 @@ router = APIRouter(prefix="/api", tags=["samples"])
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif")
 
 
+def _ann_to_data(a: AnnotationModel) -> AnnotationData:
+    return AnnotationData(
+        ann_id=a.ann_id,
+        type=a.type,
+        label=a.label,
+        coords=json.loads(a.coords_json) if a.coords_json else [],
+        text=a.text or "",
+        producer=a.producer,
+        confidence=a.confidence,
+        locked=bool(a.locked),
+        meta=json.loads(a.meta_json) if a.meta_json else {},
+    )
+
+
 def _sample_to_response(s: SampleModel) -> SampleResponse:
     return SampleResponse(
         id=s.id,
@@ -36,19 +52,7 @@ def _sample_to_response(s: SampleModel) -> SampleResponse:
         status=s.status,
         meta=json.loads(s.meta_json) if s.meta_json else {},
         project_id=s.project_id,
-        annotations=[
-            AnnotationData(
-                ann_id=a.ann_id,
-                type=a.type,
-                label=a.label,
-                coords=json.loads(a.coords_json) if a.coords_json else [],
-                producer=a.producer,
-                confidence=a.confidence,
-                locked=bool(a.locked),
-                meta=json.loads(a.meta_json) if a.meta_json else {},
-            )
-            for a in s.annotations
-        ],
+        annotations=[_ann_to_data(a) for a in s.annotations],
     )
 
 
@@ -65,6 +69,15 @@ def _scan_folder(folder: str, recursive: bool = True) -> List[str]:
             if os.path.isfile(full) and fn.lower().endswith(IMAGE_EXTS):
                 found.append(full)
     return found
+
+
+def _refresh_sample_status(sample: SampleModel) -> None:
+    has_manual = any(a.producer == "manual" for a in sample.annotations)
+    if has_manual:
+        if sample.status == "pending":
+            sample.status = "labeled"
+    elif sample.status == "labeled":
+        sample.status = "pending"
 
 
 @router.get("/projects/{project_id}/samples", response_model=List[SampleResponse])
@@ -191,23 +204,21 @@ def create_samples_batch(
 
 
 @router.get("/samples/{sample_id}/annotations", response_model=List[AnnotationData])
-def list_annotations(sample_id: int, db: Session = Depends(get_db)):
+def list_annotations(
+    sample_id: int,
+    producer: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
     sample = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
-    return [
-        AnnotationData(
-            ann_id=a.ann_id,
-            type=a.type,
-            label=a.label,
-            coords=json.loads(a.coords_json) if a.coords_json else [],
-            producer=a.producer,
-            confidence=a.confidence,
-            locked=bool(a.locked),
-            meta=json.loads(a.meta_json) if a.meta_json else {},
-        )
-        for a in sample.annotations
-    ]
+    anns = sample.annotations
+    if producer:
+        anns = [
+            a for a in anns
+            if a.producer == producer or a.producer.startswith(producer)
+        ]
+    return [_ann_to_data(a) for a in anns]
 
 
 @router.post("/samples/{sample_id}/annotations", response_model=AnnotationData, status_code=201)
@@ -220,12 +231,12 @@ def create_annotation(
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
 
-    import time as _time
     ann = AnnotationModel(
-        ann_id=f"{_time.time_ns():x}",
+        ann_id=f"{time.time_ns():x}",
         type=body.ann_type,
         label=body.label,
-        coords_json=json.dumps([float(v) for v in body.coords]),
+        coords_json=json.dumps(body.coords, ensure_ascii=False),
+        text=body.text or "",
         producer=body.producer,
         confidence=body.confidence,
         locked=body.locked,
@@ -233,20 +244,57 @@ def create_annotation(
         sample_id=sample.id,
     )
     db.add(ann)
-    if body.producer == "manual" and sample.status == "pending":
-        sample.status = "labeled"
+    db.flush()
+    db.refresh(sample)
+    _refresh_sample_status(sample)
     db.commit()
     db.refresh(ann)
-    return AnnotationData(
-        ann_id=ann.ann_id,
-        type=ann.type,
-        label=ann.label,
-        coords=json.loads(ann.coords_json),
-        producer=ann.producer,
-        confidence=ann.confidence,
-        locked=bool(ann.locked),
-        meta=json.loads(ann.meta_json) if ann.meta_json else {},
-    )
+    return _ann_to_data(ann)
+
+
+@router.post("/samples/{sample_id}/annotations/batch", response_model=List[AnnotationData])
+def sync_annotations_batch(
+    sample_id: int,
+    body: AnnotationBatchSync,
+    db: Session = Depends(get_db),
+):
+    """增量同步：删除指定 ann_id，upsert 新增/更新标注，返回样本最新标注。"""
+    sample = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
+    if not sample:
+        raise HTTPException(status_code=404, detail="样本不存在")
+
+    for ann_id in body.delete:
+        for ann in list(sample.annotations):
+            if ann.ann_id == ann_id:
+                db.delete(ann)
+                break
+    db.flush()
+
+    by_ann_id = {a.ann_id: a for a in sample.annotations}
+    for item in body.upsert:
+        ann = by_ann_id.get(item.ann_id) if item.ann_id else None
+        if ann is None:
+            ann = AnnotationModel(
+                ann_id=item.ann_id or f"{time.time_ns():x}",
+                sample_id=sample.id,
+            )
+            db.add(ann)
+            by_ann_id[ann.ann_id] = ann
+        ann.type = item.type
+        ann.label = item.label
+        ann.coords_json = json.dumps(item.coords, ensure_ascii=False)
+        ann.text = item.text or ""
+        ann.producer = item.producer
+        ann.confidence = item.confidence
+        ann.locked = item.locked
+        ann.meta_json = json.dumps(item.meta, ensure_ascii=False)
+
+    db.flush()
+    db.refresh(sample)
+    _refresh_sample_status(sample)
+    db.commit()
+    db.refresh(sample)
+    return [_ann_to_data(a) for a in sample.annotations]
 
 
 @router.delete("/annotations/{ann_id}", response_model=MessageResponse)
@@ -254,7 +302,13 @@ def delete_annotation(ann_id: str, db: Session = Depends(get_db)):
     ann = db.query(AnnotationModel).filter(AnnotationModel.ann_id == ann_id).first()
     if not ann:
         raise HTTPException(status_code=404, detail="标注不存在")
+    sample_id = ann.sample_id
     db.delete(ann)
+    db.flush()
+    sample = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
+    if sample is not None:
+        db.refresh(sample)
+        _refresh_sample_status(sample)
     db.commit()
     return MessageResponse(message="标注已删除")
 
@@ -274,10 +328,9 @@ def clear_annotations(
             (AnnotationModel.producer == producer)
             | AnnotationModel.producer.startswith(producer)
         )
-    count = q.delete()
-    if sample.status == "labeled" and not any(
-        a.producer == "manual" for a in sample.annotations
-    ):
-        sample.status = "pending"
+    count = q.delete(synchronize_session=False)
+    db.flush()
+    db.refresh(sample)
+    _refresh_sample_status(sample)
     db.commit()
     return {"cleared": count}

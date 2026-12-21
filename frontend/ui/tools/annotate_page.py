@@ -54,11 +54,24 @@ class AnnotatePage(AnnotationWorkbench):
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)
         self._tool_name = "矩形框标注"
+        self._node_id = ""
+        self._tool_id = "rect_label"
         self._labels_synced = 0
         # 先建面板页（含 label_combo），供 _build_content 填充类别建议使用
         self.populate_param_panel(self.param_body)
         self._build_content()
         self.refresh()
+
+    def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
+        self._node_id = node_id
+        self._tool_id = tool_id
+        self._tool_name = meta.get("name", self._tool_name)
+        self.title.setText(self._tool_name)
+        label = str(params.get("label") or "").strip()
+        if label:
+            if self.label_combo.findText(label) < 0:
+                self.label_combo.addItem(label)
+            self.label_combo.setCurrentText(label)
 
     # ------------------------------------------------------------------ #
     # 中央内容（工具条 + 画布）
@@ -220,6 +233,7 @@ class AnnotatePage(AnnotationWorkbench):
             sample, label=label, rect=(round(x1), round(y1), round(x2), round(y2))
         )
         self.session.observe_labels([label])
+        self.ws.update_active_node_params({"label": label})
         self.refresh()
         self.ws.refresh_all()
 

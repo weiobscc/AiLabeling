@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QAction, QCursor, QKeySequence
 from PyQt6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDockWidget,
     QHBoxLayout,
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from frontend.core.sync import SyncQueue
 from frontend.project_manager import ProjectManager
 from frontend.tools_registry import get_tool, init_from_api
 from frontend.ui.common.tool_flow_view import ToolFlowView
@@ -72,6 +74,14 @@ class MainWindow(QMainWindow):
 
         self._tool_picker_panel: QWidget | None = None
         self._initial_ratio_applied = False
+        self._loading_project = False
+
+        # 自动同步队列：流程参数改动防抖提交后端
+        self._sync = SyncQueue(self)
+        self._sync.register("pipeline", self._save_pipeline)
+        self._sync.sig_error.connect(
+            lambda msg: self.statusBar().showMessage(msg, 4000)
+        )
 
         self._build_central()
         self._build_dock()
@@ -126,6 +136,22 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(container)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
+
+        # 左上角项目切换
+        proj_row = QHBoxLayout()
+        proj_row.setSpacing(6)
+        proj_label = QLabel("项目")
+        proj_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #64748B;")
+        proj_row.addWidget(proj_label)
+        self.project_combo = QComboBox()
+        self.project_combo.setToolTip("切换当前项目（自动保存当前流程与参数）")
+        self.project_combo.setStyleSheet(
+            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
+            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
+        )
+        self.project_combo.activated.connect(self._on_project_combo_activated)
+        proj_row.addWidget(self.project_combo, 1)
+        root.addLayout(proj_row)
 
         header = QHBoxLayout()
         header.setSpacing(8)
@@ -183,6 +209,8 @@ class MainWindow(QMainWindow):
         self.tool_flow_view = ToolFlowView()
         self.tool_flow_view.tool_clicked.connect(self.show_tool_in_panel)
         self.tool_flow_view.tool_added.connect(self.show_tool_in_panel)
+        self.tool_flow_view.pipeline_changed.connect(self._on_pipeline_changed)
+        self._workspace.attach_pipeline(self.tool_flow_view)
         root.addWidget(self.tool_flow_view, 1)
 
         dock = QDockWidget("工具流程", self)
@@ -195,12 +223,27 @@ class MainWindow(QMainWindow):
         dock.setMinimumWidth(300)
 
     def _on_run_flow(self) -> None:
-        tool_ids = self._flow_tool_ids()
-        if not tool_ids:
+        nodes = self.tool_flow_view.pipeline_nodes()
+        if not nodes:
             self.statusBar().showMessage("请先向流程中添加工具", 3000)
             return
         self.tool_flow_view.fit_graph()
-        self._workspace.run_flow(tool_ids)
+        self._sync.flush()
+        self._workspace.run_flow(nodes)
+
+    def _save_pipeline(self, pipeline: dict) -> None:
+        if not self._current_project:
+            return
+        self._pm.api.update_pipeline(self._current_project["id"], pipeline)
+
+    def _on_pipeline_changed(self) -> None:
+        if self._loading_project or not self._current_project:
+            return
+        self._sync.submit("pipeline", self.tool_flow_view.pipeline())
+
+    def closeEvent(self, event) -> None:
+        self._sync.flush()
+        super().closeEvent(event)
 
     def _on_workspace_message(self, text: str, timeout: int) -> None:
         self.statusBar().showMessage(text, timeout)
@@ -255,32 +298,49 @@ class MainWindow(QMainWindow):
         except KeyError:
             self.statusBar().showMessage(f"未知工具：{tool_id}", 3000)
             return
+        if not self._current_project:
+            self.statusBar().showMessage("请先选择或创建项目", 3000)
+            return
 
-        if tool_id not in self._flow_tool_ids():
-            self.tool_flow_view.add_tool_node(tool_id)
-
-        if self._current_project:
-            self._pm.update_project(
-                self._current_project["id"],
-                tools=self._flow_tool_ids(),
-            )
-
-        self._workspace.activate_tool(tool_id, meta.get("name", tool_id))
+        instance_id = self.tool_flow_view.add_tool_to_flow(tool_id)
+        if not instance_id:
+            return
+        self._workspace.activate_node(instance_id, tool_id, meta.get("name", tool_id))
         self.statusBar().showMessage(f"已添加：{meta.get('name', tool_id)}", 2500)
 
     def _flow_tool_ids(self) -> List[str]:
         return self.tool_flow_view.tool_ids()
 
-    def show_tool_in_panel(self, tool_id: str) -> None:
+    def show_tool_in_panel(self, instance_id: str, tool_id: str, name: str = "") -> None:
         try:
             meta = get_tool(tool_id)
         except KeyError:
             return
-        self._workspace.activate_tool(tool_id, meta.get("name", tool_id))
+        self._workspace.activate_node(
+            instance_id, tool_id, name or meta.get("name", tool_id)
+        )
 
     # ------------------------------------------------------------------ #
     # 项目初始化
     # ------------------------------------------------------------------ #
+    def _reload_project_combo(self, selected: Optional[str] = None) -> None:
+        self.project_combo.blockSignals(True)
+        self.project_combo.clear()
+        for p in self._projects:
+            self.project_combo.addItem(p.get("name", ""), p.get("id"))
+        if selected:
+            idx = self.project_combo.findText(selected)
+            if idx >= 0:
+                self.project_combo.setCurrentIndex(idx)
+        self.project_combo.blockSignals(False)
+
+    def _on_project_combo_activated(self, index: int) -> None:
+        name = self.project_combo.itemText(index)
+        cur = self._current_project.get("name") if self._current_project else None
+        if not name or name == cur:
+            return
+        self._on_project_switched(name)
+
     def _init_project(self) -> None:
         try:
             self._projects = self._pm.list_projects()
@@ -294,12 +354,15 @@ class MainWindow(QMainWindow):
                 if name:
                     self._on_project_switched(name)
             else:
+                self._reload_project_combo()
                 return
         else:
             name = self._projects[0]["name"]
             self._on_project_switched(name)
 
     def _on_project_switched(self, name: str) -> None:
+        # 切换项目前先保存旧项目的待同步流程修改
+        self._sync.flush()
         try:
             self._projects = self._pm.list_projects()
         except Exception:
@@ -308,22 +371,41 @@ class MainWindow(QMainWindow):
         if not project:
             return
 
-        self._current_project = project
-        self.add_tool_btn.setEnabled(True)
-        self.project_menu.set_current(name)
+        self._loading_project = True
+        try:
+            self._current_project = project
+            self.add_tool_btn.setEnabled(True)
+            self.project_menu.set_current(name)
+            self._reload_project_combo(selected=name)
 
-        tool_ids = project.get("tool_ids", [])
-        self.tool_flow_view.set_tool_ids(tool_ids)
+            pipeline = project.get("pipeline") or {}
+            if not (pipeline.get("nodes") if isinstance(pipeline, dict) else None):
+                tool_ids = project.get("tool_ids") or []
+                pipeline = {
+                    "schema_version": 1,
+                    "nodes": [
+                        {"id": f"n{i + 1}", "tool_id": tid, "params": {},
+                         "level": i, "order": 0}
+                        for i, tid in enumerate(tool_ids)
+                    ],
+                }
+            self.tool_flow_view.set_pipeline(pipeline)
 
-        self._workspace.session.bind_project(
-            project["id"],
-            source_folder=project.get("source_folder", ""),
-        )
-        self._workspace.reset()
-        self._update_title()
-        self.statusBar().showMessage(f"已切换到项目：{name}", 3000)
+            self._workspace.bind_project(
+                project["id"],
+                source_folder=project.get("source_folder", ""),
+                root_dir=project.get("root_dir", ""),
+            )
+            self._update_title()
+            self.statusBar().showMessage(f"已切换到项目：{name}", 3000)
+        finally:
+            self._loading_project = False
 
     def _on_project_created(self, name: str) -> None:
+        try:
+            self._projects = self._pm.list_projects()
+        except Exception:
+            self._projects = []
         self._on_project_switched(name)
 
     def _on_source_changed(self, folder: str) -> None:
@@ -332,6 +414,7 @@ class MainWindow(QMainWindow):
                 self._current_project["id"],
                 source_folder=folder,
             )
+            self._current_project["source_folder"] = folder
 
     def _update_title(self) -> None:
         if self._current_project:

@@ -53,19 +53,19 @@ from frontend.ui.tools.sample_strip import SampleStrip
 from frontend.ui.tools.view_common import label_color
 
 _RAIL_STYLE = """
-QFrame#rail { background: #F8FAFC; border-right: 1px solid #E2E8F0; }
-QFrame#rail QPushButton { border: none; background: transparent; border-radius: 8px;
-  font-size: 15px; font-weight: 600; color: #475569; min-height: 40px;
-  min-width: 40px; }
-QFrame#rail QPushButton:hover { background: #EEF2F7; color: #0F172A; }
-QFrame#rail QPushButton:checked { background: #CCFBF1; color: #0F766E; }
-QFrame#rail QPushButton:disabled { color: #CBD5E1; }
-QFrame#rail QPushButton#zoom { min-height: 26px; min-width: 40px;
+QFrame#toolbar { background: #F8FAFC; border-bottom: 1px solid #E2E8F0; }
+QFrame#toolbar QPushButton { border: none; background: transparent; border-radius: 8px;
+  font-size: 13px; font-weight: 600; color: #475569; min-height: 30px;
+  min-width: 38px; padding: 0 6px; }
+QFrame#toolbar QPushButton:hover { background: #EEF2F7; color: #0F172A; }
+QFrame#toolbar QPushButton:checked { background: #CCFBF1; color: #0F766E; }
+QFrame#toolbar QPushButton:disabled { color: #CBD5E1; }
+QFrame#toolbar QPushButton#zoom { min-height: 24px; min-width: 44px;
   font-size: 12px; color: #334155; background: #FFFFFF;
   border: 1px solid #E2E8F0; border-radius: 6px; }
-QFrame#rail QPushButton#zoom:hover { background: #F1F5F9; color: #0F172A; }
-QFrame#rail QLabel#zoomv { color: #64748B; font-size: 12px; font-weight: 600; }
-QFrame#rail QFrame#zoomsep { background: #E2E8F0; }
+QFrame#toolbar QPushButton#zoom:hover { background: #F1F5F9; color: #0F172A; }
+QFrame#toolbar QLabel#zoomv { color: #64748B; font-size: 12px; font-weight: 600; padding: 0 4px; }
+QFrame#toolbar QFrame#zoomsep { background: #E2E8F0; }
 """
 
 _PANEL_STYLE = """
@@ -102,10 +102,9 @@ class AnnotationWorkbench(QWidget):
         return [
             {"id": "select", "glyph": "选", "tip": "选择 / 移动", "enabled": True},
             {"id": "rect", "glyph": "矩", "tip": "矩形框标注", "enabled": True},
-            {"id": "poly", "glyph": "多", "tip": "多边形（预留）", "enabled": True},
-            {"id": "circle", "glyph": "圆", "tip": "圆形（预留）", "enabled": True},
-            {"id": "line", "glyph": "线", "tip": "直线（预留）", "enabled": True},
-            {"id": "brush", "glyph": "笔", "tip": "涂鸦（预留）", "enabled": True},
+            {"id": "quad", "glyph": "四", "tip": "四点文本框（OCR）", "enabled": False},
+            {"id": "brush", "glyph": "笔", "tip": "画笔（预留）", "enabled": False},
+            {"id": "eraser", "glyph": "擦", "tip": "橡皮擦：点击删除选中标注", "enabled": True},
         ]
 
     default_active_tool: str = "rect"
@@ -125,19 +124,19 @@ class AnnotationWorkbench(QWidget):
     # 布局
     # ------------------------------------------------------------------ #
     def _build_ui(self) -> None:
-        outer = QHBoxLayout(self)
+        outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # 左列：竖排工具条(上) + 添加图片(下)
-        left = QVBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(0)
+        # 顶部工具行（工具按钮 + 缩放）
         self.rail = self._build_rail()
-        left.addWidget(self.rail, 1)
-        outer.addLayout(left)
+        outer.addWidget(self.rail)
 
-        # 中列：画布(上) + 底部图片列表条(下)
+        # 主体：画布(上) + 底部图片列表条(下) | 右侧参数面板
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
         mid = QVBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(0)
@@ -151,28 +150,28 @@ class AnnotationWorkbench(QWidget):
         self.strip = SampleStrip(self.ws)
         self.strip.sample_activated.connect(self.ws.set_current_sample_index)
         mid.addWidget(self.strip)
-        outer.addLayout(mid, 1)
+        body.addLayout(mid, 1)
 
-        # 右列：参数/信息面板（整列高）
+        # 右侧：参数/信息面板（整列高）
         self._panel_card, self.tabs = self._build_panel()
         self.param_body = self.tabs  # 兼容子类 populate_param_panel(self.param_body)
-        outer.addWidget(self._panel_card)
+        body.addWidget(self._panel_card)
 
-        outer.setStretch(0, 0)
-        outer.setStretch(1, 1)
-        outer.setStretch(2, 0)
+        outer.addLayout(body, 1)
+        body.setStretch(0, 1)
+        body.setStretch(1, 0)
 
     # ------------------------------------------------------------------ #
-    # 最左工具条
+    # 顶部工具行（原左侧竖排工具条）
     # ------------------------------------------------------------------ #
     def _build_rail(self) -> QFrame:
-        rail = QFrame()
-        rail.setObjectName("rail")
-        rail.setFixedWidth(58)
-        rail.setStyleSheet(_RAIL_STYLE)
-        v = QVBoxLayout(rail)
-        v.setContentsMargins(7, 10, 7, 8)
-        v.setSpacing(4)
+        bar = QFrame()
+        bar.setObjectName("toolbar")
+        bar.setFixedHeight(44)
+        bar.setStyleSheet(_RAIL_STYLE)
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(10, 6, 10, 6)
+        h.setSpacing(4)
 
         for spec in self.tool_specs():
             btn = QPushButton(spec["glyph"])
@@ -184,39 +183,40 @@ class AnnotationWorkbench(QWidget):
             btn.clicked.connect(
                 lambda checked=False, sid=spec["id"]: self._on_tool(sid)
             )
-            v.addWidget(btn)
+            h.addWidget(btn)
             self._tool_btns[spec["id"]] = btn
 
-        v.addStretch()
+        h.addStretch()
 
-        # 分隔线
-        sep = QFrame()
-        sep.setObjectName("zoomsep")
-        sep.setFixedHeight(1)
-        v.addWidget(sep)
-
-        # 缩放（缩小 / 100% / 放大）
+        # 缩放（缩小 / 100% / 放大 / 适应）
         self.zoom_label = QLabel("100%")
         self.zoom_label.setObjectName("zoomv")
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.zoom_label.setToolTip("画布缩放比例（画布内滚轮亦可缩放）")
-        v.addWidget(self.zoom_label)
+        h.addWidget(self.zoom_label)
 
         self.btn_zoom_out = QPushButton("缩小")
         self.btn_zoom_out.setObjectName("zoom")
         self.btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_out.setToolTip("缩小画布")
         self.btn_zoom_out.clicked.connect(self.zoom_out)
-        v.addWidget(self.btn_zoom_out)
+        h.addWidget(self.btn_zoom_out)
 
         self.btn_zoom_in = QPushButton("放大")
         self.btn_zoom_in.setObjectName("zoom")
         self.btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_in.setToolTip("放大画布")
         self.btn_zoom_in.clicked.connect(self.zoom_in)
-        v.addWidget(self.btn_zoom_in)
+        h.addWidget(self.btn_zoom_in)
 
-        return rail
+        self.btn_zoom_fit = QPushButton("适应")
+        self.btn_zoom_fit.setObjectName("zoom")
+        self.btn_zoom_fit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_fit.setToolTip("适应窗口（F）")
+        self.btn_zoom_fit.clicked.connect(self.zoom_fit)
+        h.addWidget(self.btn_zoom_fit)
+
+        return bar
 
     def _on_tool(self, tool_id: str) -> None:
         self.set_active_tool(tool_id)
@@ -454,6 +454,10 @@ class AnnotationWorkbench(QWidget):
     def zoom_out(self) -> None:
         if self.canvas is not None and hasattr(self.canvas, "zoom_out"):
             self.canvas.zoom_out()
+
+    def zoom_fit(self) -> None:
+        if self.canvas is not None and hasattr(self.canvas, "fit_image"):
+            self.canvas.fit_image()
 
     # ------------------------------------------------------------------ #
     # 刷新
