@@ -281,7 +281,7 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(self._tool_picker_panel)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(picker)
-        self._tool_picker_panel.resize(260, 420)
+        self._tool_picker_panel.resize(360, 440)
         pos = self.add_tool_btn.mapToGlobal(QPoint(0, self.add_tool_btn.height() + 4))
         self._tool_picker_panel.move(pos)
         self._tool_picker_panel.show()

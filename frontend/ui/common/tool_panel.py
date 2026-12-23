@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from frontend.tools_registry import TOOL_GROUPS, get_tools_by_group
+from frontend import tools_registry
 
 # 分类 → 图标（参照图片，每个工具行前显示一个小图标）
 _CATEGORY_ICONS: Dict[str, str] = {
@@ -37,9 +37,13 @@ _CATEGORY_ICONS: Dict[str, str] = {
     "OCR": "📄",
     "引擎": "⚙",
     "基座": "🧩",
+    "几何变换": "📏",
+    "颜色变换": "🎨",
+    "滤波": "🌫",
+    "数据源": "📁",
+    "导出": "📦",
+    "训练": "🚀",
 }
-
-_GROUP_ICONS: Dict[str, str] = {g["name"]: g["icon"] for g in TOOL_GROUPS}
 
 _TREE_STYLE = """
 QTreeWidget {
@@ -73,9 +77,16 @@ QTreeWidget::branch:has-children:open { border-image: none; image: none; }
 """
 
 
+def _group_icons() -> Dict[str, str]:
+    return {g["name"]: g.get("icon", "📦") for g in tools_registry.TOOL_GROUPS}
+
+
 def _tool_icon(t: dict) -> str:
     """工具项图标：优先取分类图标，否则用所属工具组图标。"""
-    return _CATEGORY_ICONS.get(t["category"], _GROUP_ICONS.get(t["group"], "🛠"))
+    return _CATEGORY_ICONS.get(
+        t.get("category", ""),
+        _group_icons().get(t.get("group", ""), "🛠"),
+    )
 
 
 class ToolTreeWidget(QWidget):
@@ -107,14 +118,20 @@ class ToolTreeWidget(QWidget):
         self._tree.setStyleSheet(_TREE_STYLE)
         self._tree.itemClicked.connect(self._on_item_clicked)
 
-        for g in TOOL_GROUPS:
+        for g in tools_registry.TOOL_GROUPS:
             self._build_group(g["name"])
         root.addWidget(self._tree)
+
+    def rebuild(self) -> None:
+        """注册表更新后重建工具树。"""
+        self._tree.clear()
+        for g in tools_registry.TOOL_GROUPS:
+            self._build_group(g["name"])
 
     def _build_group(self, group_name: str) -> None:
         """构建某个工具组下的整棵子树：分组节点 → 分类节点 → 工具项。"""
         gitem = QTreeWidgetItem(self._tree)
-        gitem.setText(0, f"{_GROUP_ICONS.get(group_name, '📦')}  {group_name}")
+        gitem.setText(0, f"{_group_icons().get(group_name, '📦')}  {group_name}")
         gitem.setToolTip(0, "工具分组")
         gitem.setFlags(gitem.flags() & ~Qt.ItemFlag.ItemIsSelectable)
         font = QFont("Microsoft YaHei", 10)
@@ -122,10 +139,10 @@ class ToolTreeWidget(QWidget):
         gitem.setFont(0, font)
         gitem.setForeground(0, QColor("#0F172A"))
 
-        tools = get_tools_by_group(group_name)
+        tools = tools_registry.get_tools_by_group(group_name)
         categories: Dict[str, List[dict]] = {}
         for t in tools:
-            categories.setdefault(t["category"], []).append(t)
+            categories.setdefault(t.get("category", "其他"), []).append(t)
 
         for cat, items in categories.items():
             citem = QTreeWidgetItem(gitem)
@@ -140,7 +157,7 @@ class ToolTreeWidget(QWidget):
             for t in items:
                 child = QTreeWidgetItem(citem)
                 child.setText(0, f"{_tool_icon(t)}  {t['name']}")
-                child.setToolTip(0, t["description"])
+                child.setToolTip(0, t.get("description", ""))
                 child.setData(0, Qt.ItemDataRole.UserRole, t["id"])
                 child.setForeground(0, QColor("#334155"))
                 citem.addChild(child)

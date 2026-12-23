@@ -85,7 +85,16 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
 
     for sid in sample_ids:
         s = db.query(SampleModel).filter(SampleModel.id == sid).first()
-        if not s or s.width <= 0 or s.height <= 0:
+        if not s:
+            continue
+        if (s.width <= 0 or s.height <= 0) and s.path:
+            try:
+                from PIL import Image
+                with Image.open(s.path) as im:
+                    s.width, s.height = im.size
+            except Exception:  # noqa: BLE001
+                pass
+        if s.width <= 0 or s.height <= 0:
             continue
 
         db.query(AnnotationModel).filter(

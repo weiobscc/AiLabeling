@@ -1,24 +1,12 @@
-"""底部样本缩略图条（可折叠面板，归属图片列表）。
+"""底部样本缩略图条（分页懒加载，可折叠面板）。
 
-横向一行，由左至右（折叠箭头悬浮在顶部中央）：
-                    ^
-    ┌─────────┬─────────┬───────────────────────────────┐
-    │ [▽ 筛选] │ [＋]     │   ◻ ◻ ◻ ◻(当前青绿高亮)    …  │
-    └─────────┴─────────┴───────────────────────────────┘
-
-职责：
-    - 展示共享样本池（:class:`RuntimeSession`）全部样本的缩略图；
-    - 左侧「标签筛选」按钮：点击弹出筛选面板，按标签过滤底图；
-    - 左侧「添加图片」按钮：与筛选按钮同尺寸，触发宿主添加图片；
-    - 顶部中央「^」按钮：折叠 / 展开整个面板；
-    - 无样本时显示空态引导，保证图片列表始终可见、可用。
-
-说明：「缩放按钮」仍在左侧工具条底部（见
-:class:`~ui.tools.workbench.AnnotationWorkbench`）。
+只加载当前界面能显示的缩略图（按可视宽度计算每页数量），其余样本只记录
+图片名/路径；翻页或切换到下一张时再按名称加载对应缩略图与原图。
 """
 from __future__ import annotations
 
-from typing import List
+from collections import OrderedDict
+from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon, QPixmap
@@ -43,8 +31,11 @@ from frontend.ui.tools.view_common import label_color
 
 _THUMB = 136        # 缩略图显示宽度
 _THUMB_H = 70     # 缩略图显示高度（居中裁剪填满，避免全景图留下空白）
+_GRID_W = _THUMB + 16   # 网格单元宽度（与 setGridSize 一致）
+_GRID_H = _THUMB_H + 18
 _EXPAND_H = 128     # 展开时面板高度
 _COLLAPSE_H = 34    # 折叠时面板高度（仅折叠按钮）
+_THUMB_CACHE_MAX = 64   # 缩略图缓存上限（避免浏览全部图片后常驻内存）
 
 
 def _cover_crop(pm: QPixmap, w: int, h: int) -> QPixmap:
@@ -86,6 +77,13 @@ QPushButton#celladd:focus { outline: none; }
 QPushButton#fold { border: none; background: transparent; color: #94A3B8;
   font-size: 13px; padding: 0; }
 QPushButton#fold:hover { color: #0F172A; }
+
+/* 分页器 */
+QPushButton#pager { border: 1px solid #CBD5E1; border-radius: 6px; background: #FFFFFF;
+  color: #334155; font-size: 11px; padding: 0; }
+QPushButton#pager:hover { background: #F1F5F9; }
+QPushButton#pager:disabled { color: #CBD5E1; }
+QLabel#pagerlab { color: #64748B; font-size: 11px; font-weight: 600; }
 """
 
 
@@ -101,8 +99,12 @@ class SampleStrip(QWidget):
         self.session = ws.session
         # 标签筛选（"" = 不过滤/全部）
         self.filter_label: str = ""
-        # 当前可见项对应的 session 索引（过滤后）
+        # 当前可见项对应的 session 索引（过滤后，跨页）
         self._visible_idx: List[int] = []
+        self._page = 0
+        self._page_size = 8
+        self._page_count = 1
+        self._thumb_cache: "OrderedDict[str, QIcon]" = OrderedDict()
         self._expanded = True
         self._filter_panel: QFrame | None = None
         self._filter_tree: QTreeWidget | None = None
@@ -155,7 +157,7 @@ class SampleStrip(QWidget):
         self.list.setMovement(QListWidget.Movement.Static)
         self.list.setSpacing(0)
         self.list.setIconSize(QSize(_THUMB, _THUMB_H))
-        self.list.setGridSize(QSize(_THUMB + 16, _THUMB_H + 18))
+        self.list.setGridSize(QSize(_GRID_W, _GRID_H))
         self.list.setWordWrap(False)
         self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list.setHorizontalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
@@ -176,6 +178,33 @@ class SampleStrip(QWidget):
         self._stack.addWidget(empty)
 
         row.addWidget(self._stack, 1)
+
+        # 右侧分页器（每页数量按当前可视宽度计算）
+        pager = QWidget()
+        pv = QVBoxLayout(pager)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(3)
+        self.btn_page_prev = QPushButton("◀")
+        self.btn_page_prev.setObjectName("pager")
+        self.btn_page_prev.setFixedSize(28, 22)
+        self.btn_page_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_page_prev.setToolTip("上一页（按名称加载对应缩略图）")
+        self.btn_page_prev.clicked.connect(self._prev_page)
+        pv.addWidget(self.btn_page_prev)
+        self.page_label = QLabel("1/1")
+        self.page_label.setObjectName("pagerlab")
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pv.addWidget(self.page_label)
+        self.btn_page_next = QPushButton("▶")
+        self.btn_page_next.setObjectName("pager")
+        self.btn_page_next.setFixedSize(28, 22)
+        self.btn_page_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_page_next.setToolTip("下一页（按名称加载对应缩略图）")
+        self.btn_page_next.clicked.connect(self._next_page)
+        pv.addWidget(self.btn_page_next)
+        pv.addStretch()
+        row.addWidget(pager)
+
         root.addWidget(self._content, 1)
 
         # 折叠 / 展开按钮：覆盖在缩略图列表上方中央（不入布局，手动定位）
@@ -188,26 +217,56 @@ class SampleStrip(QWidget):
         QTimer.singleShot(0, self._reposition_fold)
 
     # ------------------------------------------------------------------ #
-    # 数据刷新
+    # 数据刷新（分页懒加载）
     # ------------------------------------------------------------------ #
-    def refresh(self) -> None:
-        """重建缩略图、筛选按钮文字与筛选面板（样本/标签/筛选变化后调用）。"""
+    def _calc_page_size(self) -> int:
+        """按当前缩略图区域可视宽度计算每页可显示数量。"""
+        width = self.list.viewport().width() if hasattr(self, "list") else 0
+        if width < _GRID_W and hasattr(self, "_stack"):
+            width = self._stack.width()
+        if width < _GRID_W:
+            return 8
+        return max(1, width // _GRID_W)
+
+    def _thumb_icon(self, path: str) -> Optional[QIcon]:
+        if path in self._thumb_cache:
+            icon = self._thumb_cache.pop(path)
+            self._thumb_cache[path] = icon
+            return icon
+        pm = QPixmap(path)
+        if pm.isNull():
+            return None
+        icon = QIcon(_cover_crop(pm, _THUMB, _THUMB_H))
+        self._thumb_cache[path] = icon
+        while len(self._thumb_cache) > _THUMB_CACHE_MAX:
+            self._thumb_cache.popitem(last=False)
+        return icon
+
+    def _filtered_indices(self) -> List[int]:
+        """仅记录图片名/索引（不加载图像），供分页取用。"""
         s = self.session
         filter_lb = (self.filter_label or "").strip()
+        indices: List[int] = []
+        for i, sm in enumerate(s.samples):
+            if filter_lb and not any(a.label == filter_lb for a in sm.annotations):
+                continue
+            indices.append(i)
+        return indices
 
-        # 缩略图
+    def _load_page(self) -> None:
+        """只加载当前页可见数量的缩略图（按照图片名/路径读取）。"""
+        s = self.session
         self.list.blockSignals(True)
         self.list.clear()
-        self._visible_idx = []
-        for i, sm in enumerate(s.samples):
-            if filter_lb:
-                if not any(a.label == filter_lb for a in sm.annotations):
-                    continue
-            self._visible_idx.append(i)
+        start = self._page * self._page_size
+        end = min(start + self._page_size, len(self._visible_idx))
+        for pos in range(start, end):
+            i = self._visible_idx[pos]
+            sm = s.samples[i]
             item = QListWidgetItem()
-            pm = QPixmap(sm.path)
-            if not pm.isNull():
-                item.setIcon(QIcon(_cover_crop(pm, _THUMB, _THUMB_H)))
+            icon = self._thumb_icon(sm.path)
+            if icon is not None:
+                item.setIcon(icon)
             manual = len(sm.manual_annotations())
             auto = len(sm.auto_annotations())
             badge = f"●{manual}" if manual else (f"A{auto}" if auto else "")
@@ -218,27 +277,90 @@ class SampleStrip(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, i)
             self.list.addItem(item)
         self.list.blockSignals(False)
+        self._update_pager()
+        self._highlight_current()
 
-        # 有样本 → 缩略图页；无样本 → 空态引导页（列表区域仍可见）
-        self._stack.setCurrentIndex(0 if self._visible_idx else 1)
+    def _highlight_current(self) -> None:
+        """仅高亮当前页内的当前样本，不主动翻页。"""
+        s = self.session
+        row = -1
+        if s.current_index in self._visible_idx:
+            pos = self._visible_idx.index(s.current_index)
+            if pos // max(1, self._page_size) == self._page:
+                row = pos - self._page * self._page_size
+        self.list.blockSignals(True)
+        if row >= 0:
+            self.list.setCurrentRow(row)
+        else:
+            if self.list.currentRow() >= 0:
+                self.list.clearSelection()
+                self.list.setCurrentRow(-1)
+        self.list.blockSignals(False)
 
+    def _update_pager(self) -> None:
+        if self._visible_idx:
+            self.page_label.setText(f"{self._page + 1}/{self._page_count}")
+        else:
+            self.page_label.setText("0/0")
+        self.btn_page_prev.setEnabled(bool(self._visible_idx) and self._page > 0)
+        self.btn_page_next.setEnabled(
+            bool(self._visible_idx) and self._page < self._page_count - 1
+        )
+
+    def refresh(self) -> None:
+        """按图片名重建索引列表并加载当前页缩略图。"""
+        s = self.session
+        filter_lb = (self.filter_label or "").strip()
         # 若当前筛选标签已被删除 → 回落到「全部」
         if filter_lb and filter_lb not in s.labels:
             self.filter_label = ""
+            filter_lb = ""
 
+        self._page_size = self._calc_page_size()
+        self._visible_idx = self._filtered_indices()
+        if self._visible_idx:
+            self._page_count = max(
+                1, (len(self._visible_idx) + self._page_size - 1) // self._page_size
+            )
+            if s.current_index in self._visible_idx:
+                pos = self._visible_idx.index(s.current_index)
+                self._page = pos // self._page_size
+            self._page = max(0, min(self._page, self._page_count - 1))
+        else:
+            self._page = 0
+            self._page_count = 1
+
+        # 有样本 → 缩略图页；无样本 → 空态引导页（列表区域仍可见）
+        self._stack.setCurrentIndex(0 if self._visible_idx else 1)
+        self._load_page()
         self._refresh_filter_button()
         self._refresh_filter_panel()
-        self.set_current_index(s.current_index)
 
     def _refresh_filter_button(self) -> None:
         """刷新「标签筛选」按钮文字。"""
         text = self.filter_label or "所有类别"
         self.btn_filter.setText(f"▽ {text}")
 
+    def _prev_page(self) -> None:
+        if self._page > 0:
+            self._page -= 1
+            self._load_page()
+
+    def _next_page(self) -> None:
+        if self._page < self._page_count - 1:
+            self._page += 1
+            self._load_page()
+
     def set_current_index(self, index: int) -> None:
-        """按 session 索引高亮当前样本（若被当前类别过滤则不高亮）。"""
+        """按 session 索引高亮当前样本；跨页时自动切换到所在页并按名称加载。"""
         if index in self._visible_idx:
-            row = self._visible_idx.index(index)
+            pos = self._visible_idx.index(index)
+            target_page = pos // max(1, self._page_size)
+            if target_page != self._page:
+                self._page = target_page
+                self._load_page()
+                return
+            row = pos - self._page * self._page_size
             self.list.blockSignals(True)
             self.list.setCurrentRow(row)
             self.list.blockSignals(False)
@@ -264,6 +386,19 @@ class SampleStrip(QWidget):
         super().resizeEvent(event)
         # 布局变更在 resize 之后才生效，延迟到本帧结束再定位
         QTimer.singleShot(0, self._reposition_fold)
+        QTimer.singleShot(0, self._on_resize_page)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        QTimer.singleShot(0, self._on_resize_page)
+
+    def _on_resize_page(self) -> None:
+        """可视宽度变化后重新计算每页数量，重新居中当前页。"""
+        new_size = self._calc_page_size()
+        if new_size == self._page_size:
+            return
+        self._page_size = new_size
+        self.refresh()
 
     def _reposition_fold(self) -> None:
         """把折叠按钮置于缩略图列表上方中央（折叠时居中于整条）。"""
@@ -396,5 +531,7 @@ class SampleStrip(QWidget):
 
     # ------------------------------------------------------------------ #
     def _on_row(self, row: int) -> None:
-        if 0 <= row < len(self._visible_idx):
-            self.sample_activated.emit(self._visible_idx[row])
+        if 0 <= row < self.list.count():
+            pos = self._page * self._page_size + row
+            if 0 <= pos < len(self._visible_idx):
+                self.sample_activated.emit(self._visible_idx[pos])

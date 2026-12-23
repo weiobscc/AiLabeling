@@ -34,7 +34,7 @@ from __future__ import annotations
 from functools import partial
 from typing import Any, Dict, List
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -53,19 +53,19 @@ from frontend.ui.tools.sample_strip import SampleStrip
 from frontend.ui.tools.view_common import label_color
 
 _RAIL_STYLE = """
-QFrame#toolbar { background: #F8FAFC; border-bottom: 1px solid #E2E8F0; }
-QFrame#toolbar QPushButton { border: none; background: transparent; border-radius: 8px;
-  font-size: 13px; font-weight: 600; color: #475569; min-height: 30px;
-  min-width: 38px; padding: 0 6px; }
+QFrame#toolbar { background: rgba(255, 255, 255, 238);
+  border: 1px solid #CBD5E1; border-radius: 18px; }
+QFrame#toolbar QPushButton { border: none; background: transparent; border-radius: 14px;
+  font-size: 13px; font-weight: 600; color: #475569; min-height: 28px;
+  min-width: 34px; padding: 0 6px; }
 QFrame#toolbar QPushButton:hover { background: #EEF2F7; color: #0F172A; }
 QFrame#toolbar QPushButton:checked { background: #CCFBF1; color: #0F766E; }
 QFrame#toolbar QPushButton:disabled { color: #CBD5E1; }
-QFrame#toolbar QPushButton#zoom { min-height: 24px; min-width: 44px;
+QFrame#toolbar QPushButton#zoom { min-height: 22px; min-width: 42px;
   font-size: 12px; color: #334155; background: #FFFFFF;
   border: 1px solid #E2E8F0; border-radius: 6px; }
 QFrame#toolbar QPushButton#zoom:hover { background: #F1F5F9; color: #0F172A; }
 QFrame#toolbar QLabel#zoomv { color: #64748B; font-size: 12px; font-weight: 600; padding: 0 4px; }
-QFrame#toolbar QFrame#zoomsep { background: #E2E8F0; }
 """
 
 _PANEL_STYLE = """
@@ -124,19 +124,11 @@ class AnnotationWorkbench(QWidget):
     # 布局
     # ------------------------------------------------------------------ #
     def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
+        outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # 顶部工具行（工具按钮 + 缩放）
-        self.rail = self._build_rail()
-        outer.addWidget(self.rail)
-
-        # 主体：画布(上) + 底部图片列表条(下) | 右侧参数面板
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-
+        # 左侧视图列：画布内容 + 底部样本条；工具行作为悬浮栏覆盖在画布上方
         mid = QVBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(0)
@@ -150,28 +142,32 @@ class AnnotationWorkbench(QWidget):
         self.strip = SampleStrip(self.ws)
         self.strip.sample_activated.connect(self.ws.set_current_sample_index)
         mid.addWidget(self.strip)
-        body.addLayout(mid, 1)
+        outer.addLayout(mid, 1)
 
         # 右侧：参数/信息面板（整列高）
         self._panel_card, self.tabs = self._build_panel()
         self.param_body = self.tabs  # 兼容子类 populate_param_panel(self.param_body)
-        body.addWidget(self._panel_card)
+        outer.addWidget(self._panel_card)
 
-        outer.addLayout(body, 1)
-        body.setStretch(0, 1)
-        body.setStretch(1, 0)
+        outer.setStretch(0, 1)
+        outer.setStretch(1, 0)
+
+        # 悬浮工具行（稍后在 set_canvas 时挂到画布上）
+        self.rail = self._build_rail(self.content_host)
+        self.rail.hide()
 
     # ------------------------------------------------------------------ #
     # 顶部工具行（原左侧竖排工具条）
     # ------------------------------------------------------------------ #
-    def _build_rail(self) -> QFrame:
-        bar = QFrame()
+    def _build_rail(self, parent: QWidget | None = None) -> QFrame:
+        bar = QFrame(parent)
         bar.setObjectName("toolbar")
-        bar.setFixedHeight(44)
+        bar.setFixedHeight(36)
         bar.setStyleSheet(_RAIL_STYLE)
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(10, 6, 10, 6)
-        h.setSpacing(4)
+        h.setContentsMargins(10, 3, 10, 3)
+        h.setSpacing(2)
 
         for spec in self.tool_specs():
             btn = QPushButton(spec["glyph"])
@@ -437,10 +433,33 @@ class AnnotationWorkbench(QWidget):
     # ------------------------------------------------------------------ #
     def set_canvas(self, canvas) -> None:
         self.canvas = canvas
-        if canvas is not None and hasattr(canvas, "sig_zoom_changed"):
-            canvas.sig_zoom_changed.connect(self.set_zoom)
+        if canvas is not None:
+            # 悬浮工具行挂到画布之上，随画布尺寸变化重新居中定位
+            self.rail.setParent(canvas)
+            canvas.installEventFilter(self)
+            if hasattr(canvas, "sig_zoom_changed"):
+                canvas.sig_zoom_changed.connect(self.set_zoom)
             if hasattr(canvas, "set_tool"):
                 canvas.set_tool(self.active_tool)
+            self.rail.show()
+            self.rail.raise_()
+            self._position_floating_toolbar()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.canvas and event.type() in (
+            QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Move,
+        ):
+            self._position_floating_toolbar()
+        return super().eventFilter(obj, event)
+
+    def _position_floating_toolbar(self) -> None:
+        if self.canvas is None or self.rail is None:
+            return
+        hint = self.rail.sizeHint()
+        width = max(hint.width(), self.rail.minimumSizeHint().width())
+        x = max(8, (self.canvas.width() - width) // 2)
+        self.rail.setGeometry(x, 10, width, 36)
+        self.rail.raise_()
 
     def set_zoom(self, scale: float) -> None:
         pct = int(round(scale * 100))

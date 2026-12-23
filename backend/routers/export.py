@@ -108,6 +108,19 @@ def _resolve_output_dir(project: ProjectModel, output_dir: str, default_name: st
     return os.path.join(root, "datasets", default_name)
 
 
+def _sample_size(sm: SampleModel):
+    """按需读取样本尺寸（图片未在当前界面加载时由后端补读）。"""
+    w, h = int(sm.width or 0), int(sm.height or 0)
+    if (w <= 0 or h <= 0) and sm.path and os.path.isfile(sm.path):
+        try:
+            with Image.open(sm.path) as im:
+                w, h = im.size
+            sm.width, sm.height = int(w), int(h)
+        except Exception:  # noqa: BLE001
+            pass
+    return w, h
+
+
 @router.get("/preview/{project_id}", response_model=ExportStats)
 def preview_export(
     project_id: int,
@@ -125,7 +138,8 @@ def preview_export(
     labels: set = set()
 
     for sm in project.samples:
-        if sm.width <= 0 or sm.height <= 0:
+        w, h = _sample_size(sm)
+        if w <= 0 or h <= 0:
             no_size += 1
             continue
         box_ok = 0
@@ -189,7 +203,8 @@ def export_yolo(body: ExportRequest, db: Session = Depends(get_db)):
     skipped_no_size = 0
 
     for sm in sorted(project.samples, key=lambda s: s.path):
-        if sm.width <= 0 or sm.height <= 0:
+        w, h = _sample_size(sm)
+        if w <= 0 or h <= 0:
             skipped_no_size += 1
             continue
         lines: List[str] = []
@@ -200,7 +215,7 @@ def export_yolo(body: ExportRequest, db: Session = Depends(get_db)):
                 continue
             if ann.label not in cls_map:
                 continue
-            line = _rect_to_yolo_line(cls_map[ann.label], ann.coords_json, sm.width, sm.height)
+            line = _rect_to_yolo_line(cls_map[ann.label], ann.coords_json, w, h)
             if line is None:
                 continue
             lines.append(line)

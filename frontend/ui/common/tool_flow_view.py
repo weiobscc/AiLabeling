@@ -379,8 +379,8 @@ class ToolFlowView(QGraphicsView):
             try:
                 meta = get_tool(tool_id)
                 node.setToolTip(
-                    f"<b>{meta['name']}</b>　{meta['category']}<br>"
-                    f"{meta['description']}"
+                    f"<b>{meta.get('name', tool_id)}</b>　{meta.get('category', '')}<br>"
+                    f"{meta.get('description', '')}"
                 )
             except KeyError:
                 pass

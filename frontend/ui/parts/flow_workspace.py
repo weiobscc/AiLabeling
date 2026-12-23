@@ -221,12 +221,12 @@ class FlowWorkspace(QWidget):
             self.message("请先选择或创建项目", 3000)
             return
         samples = self.session.load_folder(folder, recursive=True)
-        self._backfill_sizes(samples)
+        self._ensure_sample_size(self.session.current())
         if self._active_tool_id == "image_loader":
             self.update_active_node_params({"folder": folder, "recursive": True})
         self.sig_source_changed.emit(folder)
         self.refresh_all()
-        self.message(f"数据源已就绪：扫描到 {len(samples)} 张图片", 3000)
+        self.message(f"数据源已就绪：共 {len(samples)} 张图片（按页按需加载）", 3000)
         if samples and not self._active_node_id:
             self.activate_tool("rect_label", "矩形框标注")
 
@@ -242,25 +242,28 @@ class FlowWorkspace(QWidget):
 
     def add_samples(self, paths: List[str]) -> None:
         added = self.session.add_files(paths)
-        self._backfill_sizes(added)
+        self._ensure_sample_size(self.session.current())
         self.refresh_all()
         self.message(f"已添加 {len(added)} 张样本", 3000)
 
-    @staticmethod
-    def _backfill_sizes(samples: List[Sample]) -> None:
-        api = get_api_client()
-        for sm in samples:
-            try:
-                size = QImageReader(sm.path).size()
-                if size.isValid():
-                    sm.width, sm.height = size.width(), size.height()
-                    if sm.db_id:
-                        api.update_sample(sm.db_id, width=int(sm.width), height=int(sm.height))
-            except Exception:  # noqa: BLE001 - 个别损坏文件不影响整体
-                sm.width = sm.height = 0
+    def _ensure_sample_size(self, sample: Optional[Sample]) -> None:
+        """只对当前显示的样本读取尺寸并回写后端（不批量加载全部图片）。"""
+        if sample is None or (sample.width and sample.height):
+            return
+        try:
+            size = QImageReader(sample.path).size()
+            if size.isValid():
+                sample.width, sample.height = size.width(), size.height()
+                if sample.db_id:
+                    get_api_client().update_sample(
+                        sample.db_id, width=int(sample.width), height=int(sample.height)
+                    )
+        except Exception:  # noqa: BLE001 - 个别损坏文件不影响整体
+            sample.width = sample.height = 0
 
     def set_current_sample_index(self, index: int) -> None:
         if self.session.set_current_by_index(index):
+            self._ensure_sample_size(self.session.current())
             self.refresh_all()
             if self._active_kind in ("", "source"):
                 self.pages.setCurrentWidget(self.annotate_page)
