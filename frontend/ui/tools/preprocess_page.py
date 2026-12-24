@@ -50,12 +50,6 @@ class PreprocessPage(AnnotationWorkbench):
         self.populate_param_panel(self.param_body)
         self.refresh()
 
-    def tool_specs(self):
-        specs = super().tool_specs()
-        for s in specs:
-            s["enabled"] = s["id"] == "select"
-        return specs
-
     def _build_content(self) -> None:
         lay = self.content_lay
         self.title = QLabel("传统预处理")

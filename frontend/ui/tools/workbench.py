@@ -34,7 +34,7 @@ from __future__ import annotations
 from functools import partial
 from typing import Any, Dict, List
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -44,27 +44,28 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from frontend.ui.common.fa_icons import fa_icon
 from frontend.ui.tools.sample_strip import SampleStrip
 from frontend.ui.tools.view_common import label_color
 
 _RAIL_STYLE = """
-QFrame#toolbar { background: rgba(255, 255, 255, 238);
-  border: 1px solid #CBD5E1; border-radius: 18px; }
+QFrame#toolbar { background: transparent; border: none; }
 QFrame#toolbar QPushButton { border: none; background: transparent; border-radius: 14px;
-  font-size: 13px; font-weight: 600; color: #475569; min-height: 28px;
-  min-width: 34px; padding: 0 6px; }
-QFrame#toolbar QPushButton:hover { background: #EEF2F7; color: #0F172A; }
-QFrame#toolbar QPushButton:checked { background: #CCFBF1; color: #0F766E; }
-QFrame#toolbar QPushButton:disabled { color: #CBD5E1; }
-QFrame#toolbar QPushButton#zoom { min-height: 22px; min-width: 42px;
-  font-size: 12px; color: #334155; background: #FFFFFF;
-  border: 1px solid #E2E8F0; border-radius: 6px; }
-QFrame#toolbar QPushButton#zoom:hover { background: #F1F5F9; color: #0F172A; }
+  min-height: 28px; min-width: 34px; padding: 0 4px; }
+QFrame#toolbar QPushButton:hover { background: #E2E8F0; }
+QFrame#toolbar QPushButton:checked { background: #CCFBF1; }
+QFrame#toolbar QPushButton:disabled { background: transparent; }
+QFrame#toolbar QPushButton#railtoggle { min-width: 24px; padding: 0 2px; }
+QFrame#toolbar QPushButton#railtoggle:hover { background: #E2E8F0; }
+QFrame#toolbar QPushButton#zoom { min-height: 26px; min-width: 30px;
+  padding: 0 4px; background: transparent; border: none; border-radius: 6px; }
+QFrame#toolbar QPushButton#zoom:hover { background: #E2E8F0; }
 QFrame#toolbar QLabel#zoomv { color: #64748B; font-size: 12px; font-weight: 600; padding: 0 4px; }
 """
 
@@ -92,22 +93,29 @@ QListWidget#labels::item { border-bottom: 1px solid #F1F5F9; }
 """
 
 
+_TOOL_SPECS: List[Dict[str, Any]] = [
+    {"id": "select", "icon": "hand-pointer", "style": "regular", "tip": "选择 / 移动"},
+    {"id": "rect", "icon": "square", "style": "regular", "tip": "矩形框标注"},
+    {"id": "quad", "icon": "rectangle-list", "style": "regular", "tip": "四点文本框（OCR 标注）"},
+    {"id": "brush", "icon": "pen-to-square", "style": "regular", "tip": "画笔：按住拖拽手绘区域"},
+    {"id": "eraser", "icon": "trash-can", "style": "regular", "tip": "橡皮擦：点击删除选中标注"},
+]
+
+
 class AnnotationWorkbench(QWidget):
     """标注工具工作台（通用外壳）。"""
 
     sig_message = pyqtSignal(str, int)
 
-    # 子类可覆盖的工具序列与默认激活工具
-    def tool_specs(self) -> List[Dict[str, Any]]:
-        return [
-            {"id": "select", "glyph": "选", "tip": "选择 / 移动", "enabled": True},
-            {"id": "rect", "glyph": "矩", "tip": "矩形框标注", "enabled": True},
-            {"id": "quad", "glyph": "四", "tip": "四点文本框（OCR）", "enabled": False},
-            {"id": "brush", "glyph": "笔", "tip": "画笔（预留）", "enabled": False},
-            {"id": "eraser", "glyph": "擦", "tip": "橡皮擦：点击删除选中标注", "enabled": True},
-        ]
+    # 子类声明启用哪些公共工具；未声明的工具仍显示，但置灰禁用
+    enabled_tool_ids: frozenset = frozenset({"select"})
+    default_active_tool: str = "select"
 
-    default_active_tool: str = "rect"
+    def tool_specs(self) -> List[Dict[str, Any]]:
+        enabled = set(self.enabled_tool_ids)
+        return [
+            {**spec, "enabled": spec["id"] in enabled} for spec in _TOOL_SPECS
+        ]
 
     def __init__(self, ws, parent=None) -> None:
         super().__init__(parent)
@@ -144,15 +152,36 @@ class AnnotationWorkbench(QWidget):
         mid.addWidget(self.strip)
         outer.addLayout(mid, 1)
 
-        # 右侧：参数/信息面板（整列高）
+        # 右侧停靠式标签/参数面板：占据布局右列，可整体收起/展开
         self._panel_card, self.tabs = self._build_panel()
         self.param_body = self.tabs  # 兼容子类 populate_param_panel(self.param_body)
+        self._panel_collapsed = False
         outer.addWidget(self._panel_card)
 
-        outer.setStretch(0, 1)
-        outer.setStretch(1, 0)
+        self._panel_expand = QPushButton(self)
+        self._panel_expand.setFixedWidth(28)
+        self._panel_expand.setIcon(fa_icon("square-caret-left", style="regular"))
+        self._panel_expand.setIconSize(QSize(14, 14))
+        self._panel_expand.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._panel_expand.setToolTip("展开标签 / 参数面板")
+        self._panel_expand.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+        )
+        self._panel_expand.setStyleSheet(
+            "QPushButton { background: #FFFFFF; border: none;"
+            " border-left: 1px solid #E2E8F0; padding: 0;"
+            " font-size: 12px; font-weight: 600; color: #64748B; }"
+            "QPushButton:hover { background: #F1F5F9; color: #0F766E; }"
+        )
+        self._panel_expand.hide()
+        self._panel_expand.clicked.connect(
+            lambda: self.set_panel_collapsed(False)
+        )
+        outer.addWidget(self._panel_expand)
 
-        # 悬浮工具行（稍后在 set_canvas 时挂到画布上）
+        outer.setStretch(0, 1)
+
+        # 悬浮工具行（稍后在 set_canvas 时挂到画布上，背景透明）
         self.rail = self._build_rail(self.content_host)
         self.rail.hide()
 
@@ -166,14 +195,30 @@ class AnnotationWorkbench(QWidget):
         bar.setStyleSheet(_RAIL_STYLE)
         bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(10, 3, 10, 3)
+        h.setContentsMargins(6, 3, 8, 3)
         h.setSpacing(2)
 
+        self._rail_collapsed = False
+        self._rail_items: List[QWidget] = []
+        self.btn_rail_toggle = QPushButton()
+        self.btn_rail_toggle.setObjectName("railtoggle")
+        self.btn_rail_toggle.setIcon(fa_icon("angle-up", size=14))
+        self.btn_rail_toggle.setIconSize(QSize(14, 14))
+        self.btn_rail_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rail_toggle.setToolTip("收起工具面板")
+        self.btn_rail_toggle.clicked.connect(
+            lambda: self.set_toolbar_collapsed(not self._rail_collapsed)
+        )
+        h.addWidget(self.btn_rail_toggle)
+
         for spec in self.tool_specs():
-            btn = QPushButton(spec["glyph"])
+            btn = QPushButton()
             btn.setObjectName("toolbtn")
+            btn.setIcon(fa_icon(spec["icon"], style=spec.get("style", "solid")))
+            btn.setIconSize(QSize(16, 16))
             btn.setToolTip(spec["tip"])
             btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             if not spec.get("enabled", True):
                 btn.setDisabled(True)
             btn.clicked.connect(
@@ -181,6 +226,7 @@ class AnnotationWorkbench(QWidget):
             )
             h.addWidget(btn)
             self._tool_btns[spec["id"]] = btn
+            self._rail_items.append(btn)
 
         h.addStretch()
 
@@ -190,29 +236,53 @@ class AnnotationWorkbench(QWidget):
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.zoom_label.setToolTip("画布缩放比例（画布内滚轮亦可缩放）")
         h.addWidget(self.zoom_label)
+        self._rail_items.append(self.zoom_label)
 
-        self.btn_zoom_out = QPushButton("缩小")
+        self.btn_zoom_out = QPushButton()
         self.btn_zoom_out.setObjectName("zoom")
+        self.btn_zoom_out.setIcon(fa_icon("square-minus", style="regular"))
+        self.btn_zoom_out.setIconSize(QSize(16, 16))
         self.btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_out.setToolTip("缩小画布")
         self.btn_zoom_out.clicked.connect(self.zoom_out)
         h.addWidget(self.btn_zoom_out)
+        self._rail_items.append(self.btn_zoom_out)
 
-        self.btn_zoom_in = QPushButton("放大")
+        self.btn_zoom_in = QPushButton()
         self.btn_zoom_in.setObjectName("zoom")
+        self.btn_zoom_in.setIcon(fa_icon("square-plus", style="regular"))
+        self.btn_zoom_in.setIconSize(QSize(16, 16))
         self.btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_in.setToolTip("放大画布")
         self.btn_zoom_in.clicked.connect(self.zoom_in)
         h.addWidget(self.btn_zoom_in)
+        self._rail_items.append(self.btn_zoom_in)
 
-        self.btn_zoom_fit = QPushButton("适应")
+        self.btn_zoom_fit = QPushButton()
         self.btn_zoom_fit.setObjectName("zoom")
+        self.btn_zoom_fit.setIcon(fa_icon("expand"))
+        self.btn_zoom_fit.setIconSize(QSize(16, 16))
         self.btn_zoom_fit.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_fit.setToolTip("适应窗口（F）")
         self.btn_zoom_fit.clicked.connect(self.zoom_fit)
         h.addWidget(self.btn_zoom_fit)
+        self._rail_items.append(self.btn_zoom_fit)
 
         return bar
+
+    def set_toolbar_collapsed(self, collapsed: bool) -> None:
+        """折叠/展开停靠在视图上方的工具面板。"""
+        self._rail_collapsed = bool(collapsed)
+        for widget in self._rail_items:
+            widget.setVisible(not self._rail_collapsed)
+        self.btn_rail_toggle.setIcon(
+            fa_icon("angle-down" if self._rail_collapsed else "angle-up", size=14)
+        )
+        self.btn_rail_toggle.setToolTip(
+            "展开工具面板" if self._rail_collapsed else "收起工具面板"
+        )
+        self.rail.setFixedHeight(24 if self._rail_collapsed else 36)
+        self._position_floating_toolbar()
 
     def _on_tool(self, tool_id: str) -> None:
         self.set_active_tool(tool_id)
@@ -249,10 +319,12 @@ class AnnotationWorkbench(QWidget):
         title.setObjectName("param_head")
         head.addWidget(title)
         head.addStretch()
-        self.btn_collapse = QPushButton("›")
+        self.btn_collapse = QPushButton()
         self.btn_collapse.setObjectName("collapse")
+        self.btn_collapse.setIcon(fa_icon("square-caret-right", style="regular"))
+        self.btn_collapse.setIconSize(QSize(14, 14))
         self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_collapse.setToolTip("收起 / 展开参数面板")
+        self.btn_collapse.setToolTip("收起标签 / 参数面板")
         head.addWidget(self.btn_collapse)
         cv.addLayout(head)
 
@@ -284,10 +356,14 @@ class AnnotationWorkbench(QWidget):
         return card, self.tabs
 
     def _toggle_panel(self) -> None:
-        vis = not self._panel_body.isVisible()
-        self._panel_body.setVisible(vis)
-        self.btn_collapse.setText("‹" if vis else "›")
-        self.btn_collapse.setToolTip("收起 / 展开参数面板")
+        self.set_panel_collapsed(not self._panel_collapsed)
+
+    def set_panel_collapsed(self, collapsed: bool) -> None:
+        """收起/展开右侧停靠面板；收起后布局右列保留窄条展开按钮。"""
+        self._panel_collapsed = bool(collapsed)
+        self._panel_card.setVisible(not self._panel_collapsed)
+        self._panel_expand.setVisible(self._panel_collapsed)
+        self._position_floating_toolbar()
 
     # ------------------------------------------------------------------ #
     # 「标签管理」Tab
@@ -355,11 +431,17 @@ class AnnotationWorkbench(QWidget):
         tail = f"，已移除 {removed} 处标注" if removed else ""
         self.ws.message(f"已删除标签「{name}」{tail}", 2500)
 
+    def _label_usages(self) -> Dict[str, int]:
+        wanted = set(self.session.labels)
+        counts: Dict[str, int] = {lb: 0 for lb in wanted}
+        for s in self.session.samples:
+            for a in s.annotations:
+                if a.label in wanted:
+                    counts[a.label] += 1
+        return counts
+
     def _label_usage(self, name: str) -> int:
-        return sum(
-            1 for s in self.session.samples
-            for a in s.annotations if a.label == name
-        )
+        return self._label_usages().get(name, 0)
 
     def refresh_label_list(self) -> None:
         """重建「标签管理」列表（会话标签 + 用量 + 删除按钮）。"""
@@ -370,10 +452,10 @@ class AnnotationWorkbench(QWidget):
             empty.setForeground(Qt.GlobalColor.gray)
             self.manage_list.addItem(empty)
             return
+        usages = self._label_usages()
         for lb in labels:
             item = QListWidgetItem()
-            usage = self._label_usage(lb)
-            row = self._make_label_row(lb, usage)
+            row = self._make_label_row(lb, usages.get(lb, 0))
             self.manage_list.addItem(item)
             self.manage_list.setItemWidget(item, row)
             item.setSizeHint(row.sizeHint())
@@ -434,7 +516,7 @@ class AnnotationWorkbench(QWidget):
     def set_canvas(self, canvas) -> None:
         self.canvas = canvas
         if canvas is not None:
-            # 悬浮工具行挂到画布之上，随画布尺寸变化重新居中定位
+            # 悬浮工具行挂到画布之上，透明显示，随画布尺寸变化重新居中
             self.rail.setParent(canvas)
             canvas.installEventFilter(self)
             if hasattr(canvas, "sig_zoom_changed"):
@@ -458,7 +540,8 @@ class AnnotationWorkbench(QWidget):
         hint = self.rail.sizeHint()
         width = max(hint.width(), self.rail.minimumSizeHint().width())
         x = max(8, (self.canvas.width() - width) // 2)
-        self.rail.setGeometry(x, 10, width, 36)
+        height = 24 if self._rail_collapsed else 36
+        self.rail.setGeometry(x, 10, width, height)
         self.rail.raise_()
 
     def set_zoom(self, scale: float) -> None:

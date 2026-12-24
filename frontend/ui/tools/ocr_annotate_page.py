@@ -39,6 +39,7 @@ QPushButton:disabled { background: #CBD5E1; }
 class OcrAnnotatePage(AnnotationWorkbench):
     """OCR 四点框文本标注页。"""
 
+    enabled_tool_ids = frozenset({"select", "quad", "eraser"})
     default_active_tool = "quad"
 
     def __init__(self, ws, parent=None) -> None:
@@ -46,22 +47,10 @@ class OcrAnnotatePage(AnnotationWorkbench):
         self._node_id = ""
         self._tool_id = "ocr_label"
         self._loading_node = False
+        self._labels_sig = None
         self._build_content()
         self.populate_param_panel(self.param_body)
         self.refresh()
-
-    def tool_specs(self):
-        specs = super().tool_specs()
-        for s in specs:
-            if s["id"] == "quad":
-                s["enabled"] = True
-            elif s["id"] == "rect":
-                s["enabled"] = False
-            elif s["id"] == "eraser":
-                s["enabled"] = True
-            else:
-                s["enabled"] = s["id"] == "select"
-        return specs
 
     def _build_content(self) -> None:
         lay = self.content_lay
@@ -183,7 +172,10 @@ class OcrAnnotatePage(AnnotationWorkbench):
         return text or "text"
 
     def _sync_label_combo(self) -> None:
-        self.session.collect_labels()
+        labels = tuple(self.session.labels)
+        if labels == self._labels_sig:
+            return
+        self._labels_sig = labels
         current = self.label_combo.currentText()
         self.label_combo.blockSignals(True)
         self.label_combo.clear()
@@ -205,7 +197,6 @@ class OcrAnnotatePage(AnnotationWorkbench):
             ann_type="ocr_quad", text=text,
         )
         self.session.observe_labels([label or "text"])
-        self.refresh()
         self.ws.refresh_all()
 
     def _on_delete(self, annotation) -> None:
@@ -215,7 +206,6 @@ class OcrAnnotatePage(AnnotationWorkbench):
         if annotation.producer != PRODUCER_MANUAL:
             return
         self.session.delete_annotation(sample, annotation)
-        self.refresh()
         self.ws.refresh_all()
 
     def _delete_selected(self) -> None:

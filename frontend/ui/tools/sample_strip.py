@@ -9,7 +9,7 @@ from collections import OrderedDict
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtGui import QIcon, QImageReader, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -35,7 +35,26 @@ _GRID_W = _THUMB + 16   # 网格单元宽度（与 setGridSize 一致）
 _GRID_H = _THUMB_H + 18
 _EXPAND_H = 128     # 展开时面板高度
 _COLLAPSE_H = 34    # 折叠时面板高度（仅折叠按钮）
-_THUMB_CACHE_MAX = 64   # 缩略图缓存上限（避免浏览全部图片后常驻内存）
+_THUMB_CACHE_MAX = 128   # 所有样本条共享缩略图缓存上限
+
+_THUMB_CACHE: "OrderedDict[str, QIcon]" = OrderedDict()
+
+
+def _load_thumb_pixmap(path: str) -> QPixmap:
+    """按目标尺寸解码缩略图，避免把整张大图完整解码后再缩放。"""
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if size.isValid() and size.width() > 0 and size.height() > 0:
+        scale = max(_THUMB / size.width(), _THUMB_H / size.height())
+        reader.setScaledSize(QSize(
+            max(1, round(size.width() * scale)),
+            max(1, round(size.height() * scale)),
+        ))
+        image = reader.read()
+        if not image.isNull():
+            return QPixmap.fromImage(image)
+    return QPixmap(path)
 
 
 def _cover_crop(pm: QPixmap, w: int, h: int) -> QPixmap:
@@ -104,7 +123,7 @@ class SampleStrip(QWidget):
         self._page = 0
         self._page_size = 8
         self._page_count = 1
-        self._thumb_cache: "OrderedDict[str, QIcon]" = OrderedDict()
+        self._thumb_cache = _THUMB_CACHE
         self._expanded = True
         self._filter_panel: QFrame | None = None
         self._filter_tree: QTreeWidget | None = None
@@ -233,7 +252,7 @@ class SampleStrip(QWidget):
             icon = self._thumb_cache.pop(path)
             self._thumb_cache[path] = icon
             return icon
-        pm = QPixmap(path)
+        pm = _load_thumb_pixmap(path)
         if pm.isNull():
             return None
         icon = QIcon(_cover_crop(pm, _THUMB, _THUMB_H))
@@ -246,11 +265,12 @@ class SampleStrip(QWidget):
         """仅记录图片名/索引（不加载图像），供分页取用。"""
         s = self.session
         filter_lb = (self.filter_label or "").strip()
+        if not filter_lb:
+            return list(range(len(s.samples)))
         indices: List[int] = []
         for i, sm in enumerate(s.samples):
-            if filter_lb and not any(a.label == filter_lb for a in sm.annotations):
-                continue
-            indices.append(i)
+            if any(a.label == filter_lb for a in sm.annotations):
+                indices.append(i)
         return indices
 
     def _load_page(self) -> None:
@@ -267,18 +287,31 @@ class SampleStrip(QWidget):
             icon = self._thumb_icon(sm.path)
             if icon is not None:
                 item.setIcon(icon)
-            manual = len(sm.manual_annotations())
-            auto = len(sm.auto_annotations())
-            badge = f"●{manual}" if manual else (f"A{auto}" if auto else "")
-            item.setText(f"{sm.name} {badge}" if badge else sm.name)
-            item.setToolTip(
-                f"{sm.path}\n人工 {manual} · AI {auto} · 状态 {sm.status}"
-            )
+            self._apply_item_text(item, sm)
             item.setData(Qt.ItemDataRole.UserRole, i)
             self.list.addItem(item)
         self.list.blockSignals(False)
         self._update_pager()
         self._highlight_current()
+
+    @staticmethod
+    def _apply_item_text(item: QListWidgetItem, sm) -> None:
+        manual = len(sm.manual_annotations())
+        auto = len(sm.auto_annotations())
+        badge = f"●{manual}" if manual else (f"A{auto}" if auto else "")
+        item.setText(f"{sm.name} {badge}" if badge else sm.name)
+        item.setToolTip(
+            f"{sm.path}\n人工 {manual} · AI {auto} · 状态 {sm.status}"
+        )
+
+    def _update_page_texts(self) -> None:
+        s = self.session
+        start = self._page * self._page_size
+        end = min(start + self._page_size, len(self._visible_idx))
+        for row, pos in enumerate(range(start, end)):
+            item = self.list.item(row)
+            if item is not None:
+                self._apply_item_text(item, s.samples[self._visible_idx[pos]])
 
     def _highlight_current(self) -> None:
         """仅高亮当前页内的当前样本，不主动翻页。"""
@@ -308,7 +341,7 @@ class SampleStrip(QWidget):
         )
 
     def refresh(self) -> None:
-        """按图片名重建索引列表并加载当前页缩略图。"""
+        """按图片名重建索引；同一页内容未变时只更新高亮/文字，不重建列表。"""
         s = self.session
         filter_lb = (self.filter_label or "").strip()
         # 若当前筛选标签已被删除 → 回落到「全部」
@@ -316,25 +349,54 @@ class SampleStrip(QWidget):
             self.filter_label = ""
             filter_lb = ""
 
-        self._page_size = self._calc_page_size()
-        self._visible_idx = self._filtered_indices()
-        if self._visible_idx:
-            self._page_count = max(
-                1, (len(self._visible_idx) + self._page_size - 1) // self._page_size
+        old_visible = self._visible_idx
+        old_page = self._page
+        old_page_size = self._page_size
+        new_visible = self._filtered_indices()
+        new_page_size = self._calc_page_size()
+
+        if new_visible:
+            new_page_count = max(
+                1, (len(new_visible) + new_page_size - 1) // new_page_size
             )
-            if s.current_index in self._visible_idx:
-                pos = self._visible_idx.index(s.current_index)
-                self._page = pos // self._page_size
-            self._page = max(0, min(self._page, self._page_count - 1))
+            target_page = self._page
+            if s.current_index in new_visible:
+                pos = new_visible.index(s.current_index)
+                target_page = pos // new_page_size
+            target_page = max(0, min(target_page, new_page_count - 1))
         else:
-            self._page = 0
-            self._page_count = 1
+            new_page_count = 1
+            target_page = 0
+
+        start = target_page * new_page_size
+        expected_items = (
+            min(start + new_page_size, len(new_visible)) - start
+            if new_visible else 0
+        )
+        unchanged = (
+            new_visible == old_visible
+            and new_page_size == old_page_size
+            and target_page == old_page
+            and self.list.count() == expected_items
+            and self._stack.currentIndex() == (0 if new_visible else 1)
+        )
+
+        self._visible_idx = new_visible
+        self._page_size = new_page_size
+        self._page_count = new_page_count
+        self._page = target_page
 
         # 有样本 → 缩略图页；无样本 → 空态引导页（列表区域仍可见）
-        self._stack.setCurrentIndex(0 if self._visible_idx else 1)
-        self._load_page()
+        self._stack.setCurrentIndex(0 if new_visible else 1)
+        if unchanged:
+            self._update_page_texts()
+            self._update_pager()
+            self._highlight_current()
+        else:
+            self._load_page()
         self._refresh_filter_button()
-        self._refresh_filter_panel()
+        if self._filter_panel is not None and self._filter_panel.isVisible():
+            self._refresh_filter_panel()
 
     def _refresh_filter_button(self) -> None:
         """刷新「标签筛选」按钮文字。"""

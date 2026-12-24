@@ -11,16 +11,18 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import QWidget
 
 _BG = QColor("#F1F5F9")
 _MIN_SCALE = 0.02
 _MAX_SCALE = 64.0
+_PIXMAP_CACHE_MAX = 4
 
 
 @dataclass
@@ -41,18 +43,23 @@ class ImageCanvas(QWidget):
 
     sig_new_box = pyqtSignal(str, object)  # label(页面后填), QRectF
     sig_new_quad = pyqtSignal(str, object)  # label, [[x,y],...] (4 点)
+    sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔手绘)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
 
-    # 工具模式："select"（仅选择） / "rect"（拖拽画框） / "quad"（四点 OCR 框） / "eraser"
+    # 工具模式："select"（仅选择） / "rect"（拖拽画框） / "quad"（四点 OCR 框）
+    #          / "brush"（手绘多边形） / "eraser"（点击删除）
     TOOL_SELECT = "select"
     TOOL_RECT = "rect"
     TOOL_QUAD = "quad"
+    TOOL_BRUSH = "brush"
     TOOL_ERASER = "eraser"
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._pixmap: Optional[QPixmap] = None
+        self._current_path = ""
+        self._pixmap_cache: "OrderedDict[str, QPixmap]" = OrderedDict()
         self._overlays: List[Overlay] = []
         self._selected: Optional[Overlay] = None
         self._tool = self.TOOL_RECT
@@ -70,6 +77,9 @@ class ImageCanvas(QWidget):
         self._draw_start: Optional[QPointF] = None  # 图像坐标
         self._draw_rect: Optional[QRectF] = None
         self._quad_points: List[QPointF] = []
+        self._brush_points: List[QPointF] = []
+        self._brushing = False
+        self._last_brush_pos = QPointF()
 
         self._label_provider = lambda: ""  # 供页面注入，决定新框的默认标签
         self.setMouseTracking(True)
@@ -82,14 +92,31 @@ class ImageCanvas(QWidget):
         self._label_provider = provider
 
     def set_tool(self, tool: str) -> None:
-        """设置交互工具模式：'select' 仅选择，'rect' 拖拽画框，'quad' 四点框。"""
-        if tool not in (self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD, self.TOOL_ERASER):
+        """设置交互工具模式：'select' / 'rect' / 'quad' / 'brush' / 'eraser'。"""
+        if tool not in (
+            self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD,
+            self.TOOL_BRUSH, self.TOOL_ERASER,
+        ):
             return
         self._tool = tool
         self._draw_start = None
         self._draw_rect = None
         self._quad_points = []
+        self._brush_points = []
+        self._brushing = False
+        self._update_cursor()
         self.update()
+
+    def _update_cursor(self) -> None:
+        if self._panning:
+            shape = Qt.CursorShape.ClosedHandCursor
+        elif self._tool == self.TOOL_SELECT:
+            shape = Qt.CursorShape.ArrowCursor
+        elif self._tool == self.TOOL_ERASER:
+            shape = Qt.CursorShape.PointingHandCursor
+        else:
+            shape = Qt.CursorShape.CrossCursor
+        self.setCursor(shape)
 
     # ------------------------------------------------------------------ #
     # 图像与叠加层
@@ -98,15 +125,28 @@ class ImageCanvas(QWidget):
         """加载图像；失败返回 False（保留原图）。"""
         if not path:
             self._pixmap = None
+            self._current_path = ""
             self._overlays = []
             self._selected = None
             self._quad_points = []
+            self._brush_points = []
+            self._brushing = False
             self._auto_fit = True
             self.update()
             return False
-        pm = QPixmap(path)
-        if pm.isNull():
-            return False
+        if path == self._current_path and self._pixmap is not None:
+            return True
+        pm = self._pixmap_cache.pop(path, None)
+        if pm is None or pm.isNull():
+            pm = QPixmap(path)
+            if pm.isNull():
+                return False
+            self._pixmap_cache[path] = pm
+            while len(self._pixmap_cache) > _PIXMAP_CACHE_MAX:
+                self._pixmap_cache.popitem(last=False)
+        else:
+            self._pixmap_cache[path] = pm
+        self._current_path = path
         self._pixmap = pm
         self._selected = None
         self.fit_image()  # 每次切换图像都重新适应窗口
@@ -144,7 +184,7 @@ class ImageCanvas(QWidget):
             (self.width() - pw * scale) / 2.0,
             (self.height() - ph * scale) / 2.0,
         )
-        self._auto_fit = False
+        self._auto_fit = True
         self.update()
         self.sig_zoom_changed.emit(self._scale)
 
@@ -190,6 +230,15 @@ class ImageCanvas(QWidget):
             return None
         return QRectF(0, 0, self._pixmap.width(), self._pixmap.height())
 
+    def _clamp_to_image(self, pt: QPointF) -> QPointF:
+        rect = self._image_rect()
+        if rect is None:
+            return pt
+        return QPointF(
+            max(rect.left(), min(pt.x(), rect.right())),
+            max(rect.top(), min(pt.y(), rect.bottom())),
+        )
+
     # ------------------------------------------------------------------ #
     # 命中检测
     # ------------------------------------------------------------------ #
@@ -217,11 +266,15 @@ class ImageCanvas(QWidget):
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = True
             self._last_pos = event.position()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._update_cursor()
             event.accept()
             return
-        if event.button() == Qt.MouseButton.RightButton and self._tool == self.TOOL_QUAD:
+        if event.button() == Qt.MouseButton.RightButton and self._tool in (
+            self.TOOL_QUAD, self.TOOL_BRUSH,
+        ):
             self._quad_points = []
+            self._brush_points = []
+            self._brushing = False
             self.update()
             event.accept()
             return
@@ -229,6 +282,16 @@ class ImageCanvas(QWidget):
             ov = self._overlay_at(event.position())
             if ov is not None and not ov.locked and ov.annotation is not None:
                 self.sig_delete_annotation.emit(ov.annotation)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_BRUSH:
+            if self._pixmap is None:
+                event.accept()
+                return
+            self._brush_points = [self._clamp_to_image(self._w2i(event.position()))]
+            self._last_brush_pos = event.position()
+            self._brushing = True
+            self.update()
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_QUAD:
@@ -262,6 +325,14 @@ class ImageCanvas(QWidget):
             self.update()
             event.accept()
             return
+        if self._brushing and self._tool == self.TOOL_BRUSH:
+            pos = event.position()
+            if (pos - self._last_brush_pos).manhattanLength() >= 2.0:
+                self._last_brush_pos = pos
+                self._brush_points.append(self._clamp_to_image(self._w2i(pos)))
+                self.update()
+            event.accept()
+            return
         if self._pressed and self._tool == self.TOOL_RECT:
             if self._draw_start is None:
                 if (event.position() - self._press_pos).manhattanLength() >= 6:
@@ -277,7 +348,17 @@ class ImageCanvas(QWidget):
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = False
-            self.setCursor(Qt.CursorShape.CrossCursor)
+            self._update_cursor()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._brushing:
+            self._brushing = False
+            pts = self._brush_points
+            self._brush_points = []
+            self.update()
+            if len(pts) >= 3:
+                coords = [[round(p.x(), 1), round(p.y(), 1)] for p in pts]
+                self.sig_new_poly.emit(self._label_provider() or "", coords)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._pressed:
@@ -296,7 +377,9 @@ class ImageCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and self._tool in (
+            self.TOOL_SELECT, self.TOOL_RECT,
+        ):
             ov = self._overlay_at(event.position())
             if ov is not None and not ov.locked:
                 self.sig_delete_annotation.emit(ov.annotation)
@@ -329,6 +412,8 @@ class ImageCanvas(QWidget):
             return
         if event.key() == Qt.Key.Key_Escape:
             self._quad_points = []
+            self._brush_points = []
+            self._brushing = False
             self._draw_rect = None
             self._draw_start = None
             self.update()
@@ -340,10 +425,24 @@ class ImageCanvas(QWidget):
             return
         super().keyPressEvent(event)
 
+    def _center_image(self) -> None:
+        if self._pixmap is None or self.width() < 8 or self.height() < 8:
+            return
+        pw, ph = self._pixmap.width(), self._pixmap.height()
+        self._offset = QPointF(
+            (self.width() - pw * self._scale) / 2.0,
+            (self.height() - ph * self._scale) / 2.0,
+        )
+        self.update()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if self._pixmap is None:
+            return
         if self._auto_fit:
             self.fit_image()
+        else:
+            self._center_image()
 
     # ------------------------------------------------------------------ #
     # 内部
@@ -413,16 +512,36 @@ class ImageCanvas(QWidget):
                 r = 4.0 / self._scale
                 painter.drawEllipse(p, r, r)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self._brush_points:
+            poly = QPolygonF(self._brush_points)
+            pen = QPen(QColor("#2563EB"), 2.0 / self._scale)
+            painter.setPen(pen)
+            painter.setBrush(QColor(37, 99, 235, 52))
+            if len(self._brush_points) >= 3:
+                painter.drawPolygon(poly)
+            else:
+                painter.drawPolyline(poly)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.restore()
 
         # 提示栏
         painter.setPen(QColor("#94A3B8"))
         font = QFont("Microsoft YaHei", 8)
         painter.setFont(font)
-        if self._tool == self.TOOL_QUAD:
-            hint = "依次点击 4 个点绘制 OCR 文本框 · 右键/Esc 取消 · 滚轮缩放 · 中键平移"
-        else:
-            hint = "拖拽画框 · 双击/Del 删除 · 滚轮缩放 · 中键平移 · F 适应"
+        hints = {
+            self.TOOL_QUAD:
+                "四点框：依次点击 4 个点 · 右键/Esc 取消 · 滚轮缩放 · 中键平移",
+            self.TOOL_BRUSH:
+                "画笔：按住左键拖拽手绘区域 · 松开完成 · 右键/Esc 取消",
+            self.TOOL_ERASER:
+                "橡皮擦：点击人工标注删除 · 滚轮缩放 · 中键平移",
+            self.TOOL_SELECT:
+                "选择：单击选中标注 · Del 删除 · 中键平移 · 滚轮缩放 · F 适应",
+        }
+        hint = hints.get(
+            self._tool,
+            "拖拽画框 · 双击/Del 删除 · 滚轮缩放 · 中键平移 · F 适应",
+        )
         painter.drawText(10, self.height() - 8, hint)
 
     def _paint_overlay(self, painter: QPainter, ov: Overlay) -> None:

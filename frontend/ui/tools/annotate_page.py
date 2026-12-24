@@ -51,6 +51,9 @@ QListWidget::item:selected { background: #F0FDF4; color: #0F766E; }
 class AnnotatePage(AnnotationWorkbench):
     """人工矩形框标注页。"""
 
+    enabled_tool_ids = frozenset({"select", "rect", "brush", "eraser"})
+    default_active_tool = "rect"
+
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)
         self._tool_name = "矩形框标注"
@@ -111,6 +114,7 @@ class AnnotatePage(AnnotationWorkbench):
         # 接线
         self.canvas.set_label_provider(self._current_label)
         self.canvas.sig_new_box.connect(self._on_new_box)
+        self.canvas.sig_new_poly.connect(self._on_new_poly)
         self.canvas.sig_delete_annotation.connect(self._on_delete)
         self.btn_prev.clicked.connect(lambda: self._step(-1))
         self.btn_next.clicked.connect(lambda: self._step(1))
@@ -194,8 +198,7 @@ class AnnotatePage(AnnotationWorkbench):
         return text or "object"
 
     def _sync_label_combo(self) -> None:
-        """类别集合变化时才刷新下拉（避免打断输入）。"""
-        self.session.collect_labels()
+        """类别集合变化时才刷新下拉（避免打断输入、避免每次切图扫描全量样本）。"""
         if len(self.session.labels) == self._labels_synced:
             return
         self._labels_synced = len(self.session.labels)
@@ -234,7 +237,17 @@ class AnnotatePage(AnnotationWorkbench):
         )
         self.session.observe_labels([label])
         self.ws.update_active_node_params({"label": label})
-        self.refresh()
+        self.ws.refresh_all()
+
+    def _on_new_poly(self, label: str, pts: list) -> None:
+        sample = self._current()
+        if sample is None or len(pts) < 3:
+            return
+        self.session.add_manual_annotation(
+            sample, label=label, coords=pts, ann_type="poly"
+        )
+        self.session.observe_labels([label])
+        self.ws.update_active_node_params({"label": label})
         self.ws.refresh_all()
 
     def _on_delete(self, annotation) -> None:
@@ -244,7 +257,6 @@ class AnnotatePage(AnnotationWorkbench):
         if annotation.producer != PRODUCER_MANUAL:
             return
         self.session.delete_annotation(sample, annotation)
-        self.refresh()
         self.ws.refresh_all()
 
     # ------------------------------------------------------------------ #

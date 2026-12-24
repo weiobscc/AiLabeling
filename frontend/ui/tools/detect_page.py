@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (
 
 from frontend.api_client import get_api_client
 from frontend.tools_registry import get_tool
-from frontend.schema import Sample
+from frontend.schema import PRODUCER_MANUAL, Sample
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, sample_summary
 from frontend.ui.tools.workbench import AnnotationWorkbench
@@ -52,7 +52,7 @@ AUTO_PREFIX = "auto:yolo_detect"
 class DetectPage(AnnotationWorkbench):
     """目标检测推理页。"""
 
-    # 目标检测为 AI 推理，工具条仅保留「选择」，绘图工具预留禁用
+    enabled_tool_ids = frozenset({"select", "rect", "brush", "eraser"})
     default_active_tool = "select"
 
     def __init__(self, ws, parent=None) -> None:
@@ -61,6 +61,7 @@ class DetectPage(AnnotationWorkbench):
         self._tool_id = "yolo_detect"
         self._auto_prefix = "auto:yolo_detect"
         self._loading_node = False
+        self._labels_sig = None
         self._build_content()
         self.populate_param_panel(self.param_body)
         self.refresh()
@@ -68,13 +69,6 @@ class DetectPage(AnnotationWorkbench):
     # ------------------------------------------------------------------ #
     # 中央内容
     # ------------------------------------------------------------------ #
-    def tool_specs(self):
-        specs = super().tool_specs()
-        for s in specs:
-            if s["id"] != "select":
-                s["enabled"] = False
-        return specs
-
     def _build_content(self) -> None:
         meta = get_tool(self._tool_id)
         params = meta.get("params", [])
@@ -151,6 +145,10 @@ class DetectPage(AnnotationWorkbench):
         self.conf_spin.valueChanged.connect(self._on_param_changed)
 
         # 接线
+        self.canvas.set_label_provider(self._current_label)
+        self.canvas.sig_new_box.connect(self._on_new_box)
+        self.canvas.sig_new_poly.connect(self._on_new_poly)
+        self.canvas.sig_delete_annotation.connect(self._on_delete)
         self.btn_one.clicked.connect(self.run_current)
         self.btn_all.clicked.connect(self.run_all)
         self.btn_clear.clicked.connect(self.clear_all)
@@ -172,6 +170,20 @@ class DetectPage(AnnotationWorkbench):
             " border: 1px solid #E2E8F0; border-radius: 6px; padding: 6px;"
         )
         lay.addWidget(self.sample_info)
+
+        lb_row = QHBoxLayout()
+        lb_row.setSpacing(6)
+        lb_row.addWidget(QLabel("标注类别："))
+        self.label_combo = QComboBox()
+        self.label_combo.setEditable(True)
+        self.label_combo.setMinimumWidth(110)
+        self.label_combo.setToolTip("手工绘制矩形/画笔时使用的类别")
+        self.label_combo.setStyleSheet(
+            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
+            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
+        )
+        lb_row.addWidget(self.label_combo, 1)
+        lay.addLayout(lb_row)
 
         self.detect_note = QLabel(
             "检测结果按“auto:yolo_detect”写入样本，红色叠加显示，仅供人工参考。"
@@ -227,6 +239,59 @@ class DetectPage(AnnotationWorkbench):
     def _current(self) -> Optional[Sample]:
         return self.session.current()
 
+    def _current_label(self) -> str:
+        text = self.label_combo.currentText().strip()
+        return text or "object"
+
+    def _sync_label_combo(self) -> None:
+        labels = tuple(self.session.labels)
+        if labels == self._labels_sig:
+            return
+        self._labels_sig = labels
+        current = self.label_combo.currentText()
+        self.label_combo.blockSignals(True)
+        self.label_combo.clear()
+        for lb in self.session.labels:
+            self.label_combo.addItem(lb)
+        if current:
+            self.label_combo.setCurrentText(current)
+        elif self.session.labels:
+            self.label_combo.setCurrentText(self.session.labels[0])
+        else:
+            self.label_combo.setCurrentText("object")
+        self.label_combo.blockSignals(False)
+
+    def _on_new_box(self, label: str, rect) -> None:
+        sample = self._current()
+        if sample is None:
+            return
+        x1, y1 = rect.x(), rect.y()
+        x2, y2 = x1 + rect.width(), y1 + rect.height()
+        self.session.add_manual(
+            sample, label=label, rect=(round(x1), round(y1), round(x2), round(y2))
+        )
+        self.session.observe_labels([label])
+        self.ws.refresh_all()
+
+    def _on_new_poly(self, label: str, pts: list) -> None:
+        sample = self._current()
+        if sample is None or len(pts) < 3:
+            return
+        self.session.add_manual_annotation(
+            sample, label=label, coords=pts, ann_type="poly"
+        )
+        self.session.observe_labels([label])
+        self.ws.refresh_all()
+
+    def _on_delete(self, annotation) -> None:
+        sample = self._current()
+        if sample is None or annotation is None:
+            return
+        if annotation.producer != PRODUCER_MANUAL:
+            return
+        self.session.delete_annotation(sample, annotation)
+        self.ws.refresh_all()
+
     # ------------------------------------------------------------------ #
     # 对外操作（通过 API 调用后端检测服务）
     # ------------------------------------------------------------------ #
@@ -249,7 +314,6 @@ class DetectPage(AnnotationWorkbench):
             )
             self.session.refresh_from_api()
             total = sum(r["count"] for r in results) if results else 0
-            self.refresh()
             self.ws.refresh_all()
             self.ws.message(f"当前图检测完成：{total} 个候选框", 2500)
         except Exception as e:
@@ -275,7 +339,6 @@ class DetectPage(AnnotationWorkbench):
             self.session.refresh_from_api()
             total = sum(r["count"] for r in results) if results else 0
             self.session.collect_labels()
-            self.refresh()
             self.ws.refresh_all()
             self.ws.message(f"检测完成：{len(sample_ids)} 张，共 {total} 个候选框", 4000)
         except Exception as e:
@@ -285,7 +348,6 @@ class DetectPage(AnnotationWorkbench):
         cleared = 0
         for s in self.session.samples:
             cleared += self.session.clear_auto(s, self._auto_prefix)
-        self.refresh()
         self.ws.refresh_all()
         self.ws.message(f"已清除本工具结果：{cleared} 条", 3000)
 
@@ -298,6 +360,7 @@ class DetectPage(AnnotationWorkbench):
 
     def refresh(self) -> None:
         super().refresh()  # 底部样本条
+        self._sync_label_combo()
         sample = self._current()
         if sample is None:
             self.canvas.set_image_path("")

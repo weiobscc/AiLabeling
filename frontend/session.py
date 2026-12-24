@@ -257,8 +257,7 @@ class RuntimeSession:
         )
         ann.ann_id = data.get("ann_id", ann.ann_id)
         sample.add_annotation(ann)
-        sample.status = "labeled"
-        self.api.update_sample(sample.db_id, status="labeled")
+        sample.status = "labeled"  # 后端创建标注时已同步更新状态，无需再发请求
         self._ensure_label_persisted(label)
         return ann
 
@@ -287,8 +286,7 @@ class RuntimeSession:
             self.api.delete_annotation(ann.ann_id)
             sample.remove_annotation(ann)
             if not sample.manual_annotations():
-                sample.status = "pending"
-                self.api.update_sample(sample.db_id, status="pending")
+                sample.status = "pending"  # 后端删除标注时已同步更新状态
 
     def clear_auto(self, sample: Sample, prefix: str) -> int:
         count = sample.clear_producer(prefix)

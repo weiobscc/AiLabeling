@@ -247,37 +247,36 @@ class FlowWorkspace(QWidget):
         self.message(f"已添加 {len(added)} 张样本", 3000)
 
     def _ensure_sample_size(self, sample: Optional[Sample]) -> None:
-        """只对当前显示的样本读取尺寸并回写后端（不批量加载全部图片）。"""
+        """只对当前显示的样本读取尺寸（不批量加载，也不阻塞写库）。"""
         if sample is None or (sample.width and sample.height):
             return
         try:
             size = QImageReader(sample.path).size()
             if size.isValid():
                 sample.width, sample.height = size.width(), size.height()
-                if sample.db_id:
-                    get_api_client().update_sample(
-                        sample.db_id, width=int(sample.width), height=int(sample.height)
-                    )
+            else:
+                sample.width = sample.height = 0
         except Exception:  # noqa: BLE001 - 个别损坏文件不影响整体
             sample.width = sample.height = 0
 
     def set_current_sample_index(self, index: int) -> None:
-        if self.session.set_current_by_index(index):
-            self._ensure_sample_size(self.session.current())
-            self.refresh_all()
-            if self._active_kind in ("", "source"):
-                self.pages.setCurrentWidget(self.annotate_page)
-                self.annotate_page.refresh()
+        if not self.session.set_current_by_index(index):
+            return
+        self._ensure_sample_size(self.session.current())
+        if self._active_kind in ("", "source"):
+            self.pages.setCurrentWidget(self.annotate_page)
+        self._refresh_active_page()
+
+    def _refresh_active_page(self) -> None:
+        page = self.pages.currentWidget()
+        if page is self._info_host:
+            return
+        if hasattr(page, "refresh"):
+            page.refresh()
 
     def refresh_all(self) -> None:
-        self.source_page.refresh()
-        self.annotate_page.refresh()
-        self.ocr_page.refresh()
-        self.preprocess_page.refresh()
-        self.detect_page.refresh()
-        self.export_page.refresh()
-        if self.pages.currentWidget() is self.train_page:
-            self.train_page.refresh()
+        """只刷新当前可见页面；隐藏页面在切换进入时再刷新。"""
+        self._refresh_active_page()
 
     # ------------------------------------------------------------------ #
     # 节点 → 页面路由（页面注册表，避免 if tool_id 硬编码）

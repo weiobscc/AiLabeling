@@ -22,7 +22,6 @@ _window: MainWindow | None = None
 
 def main() -> int:
     global _app, _window
-    #你好,sss
     _app = QApplication(sys.argv)
     _app.setApplicationName("AI 标注训练软件")
     _app.setStyle("Fusion")
