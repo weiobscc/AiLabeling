@@ -43,15 +43,16 @@ class ImageCanvas(QWidget):
 
     sig_new_box = pyqtSignal(str, object)  # label(页面后填), QRectF
     sig_new_quad = pyqtSignal(str, object)  # label, [[x,y],...] (4 点)
-    sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔手绘)
+    sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔/多边形)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
 
     # 工具模式："select"（仅选择） / "rect"（拖拽画框） / "quad"（四点 OCR 框）
-    #          / "brush"（手绘多边形） / "eraser"（点击删除）
+    #          / "polygon"（逐点多边形） / "brush"（手绘多边形） / "eraser"（点击删除）
     TOOL_SELECT = "select"
     TOOL_RECT = "rect"
     TOOL_QUAD = "quad"
+    TOOL_POLYGON = "polygon"
     TOOL_BRUSH = "brush"
     TOOL_ERASER = "eraser"
 
@@ -77,6 +78,8 @@ class ImageCanvas(QWidget):
         self._draw_start: Optional[QPointF] = None  # 图像坐标
         self._draw_rect: Optional[QRectF] = None
         self._quad_points: List[QPointF] = []
+        self._poly_points: List[QPointF] = []
+        self._poly_hover: Optional[QPointF] = None
         self._brush_points: List[QPointF] = []
         self._brushing = False
         self._last_brush_pos = QPointF()
@@ -95,13 +98,15 @@ class ImageCanvas(QWidget):
         """设置交互工具模式：'select' / 'rect' / 'quad' / 'brush' / 'eraser'。"""
         if tool not in (
             self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD,
-            self.TOOL_BRUSH, self.TOOL_ERASER,
+            self.TOOL_POLYGON, self.TOOL_BRUSH, self.TOOL_ERASER,
         ):
             return
         self._tool = tool
         self._draw_start = None
         self._draw_rect = None
         self._quad_points = []
+        self._poly_points = []
+        self._poly_hover = None
         self._brush_points = []
         self._brushing = False
         self._update_cursor()
@@ -129,6 +134,8 @@ class ImageCanvas(QWidget):
             self._overlays = []
             self._selected = None
             self._quad_points = []
+            self._poly_points = []
+            self._poly_hover = None
             self._brush_points = []
             self._brushing = False
             self._auto_fit = True
@@ -239,6 +246,27 @@ class ImageCanvas(QWidget):
             max(rect.top(), min(pt.y(), rect.bottom())),
         )
 
+    def _i2w(self, pt: QPointF) -> QPointF:
+        return QPointF(
+            pt.x() * self._scale + self._offset.x(),
+            pt.y() * self._scale + self._offset.y(),
+        )
+
+    def _near_first_vertex(self, pos: QPointF) -> bool:
+        if not self._poly_points:
+            return False
+        first = self._i2w(self._poly_points[0])
+        return (pos - first).manhattanLength() <= 10.0
+
+    def _finish_polygon(self) -> None:
+        pts = self._poly_points
+        self._poly_points = []
+        self._poly_hover = None
+        self.update()
+        if len(pts) >= 3:
+            coords = [[round(p.x(), 1), round(p.y(), 1)] for p in pts]
+            self.sig_new_poly.emit(self._label_provider() or "", coords)
+
     # ------------------------------------------------------------------ #
     # 命中检测
     # ------------------------------------------------------------------ #
@@ -270,9 +298,11 @@ class ImageCanvas(QWidget):
             event.accept()
             return
         if event.button() == Qt.MouseButton.RightButton and self._tool in (
-            self.TOOL_QUAD, self.TOOL_BRUSH,
+            self.TOOL_QUAD, self.TOOL_POLYGON, self.TOOL_BRUSH,
         ):
             self._quad_points = []
+            self._poly_points = []
+            self._poly_hover = None
             self._brush_points = []
             self._brushing = False
             self.update()
@@ -282,6 +312,23 @@ class ImageCanvas(QWidget):
             ov = self._overlay_at(event.position())
             if ov is not None and not ov.locked and ov.annotation is not None:
                 self.sig_delete_annotation.emit(ov.annotation)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_POLYGON:
+            if self._pixmap is None:
+                event.accept()
+                return
+            if (
+                len(self._poly_points) >= 3
+                and self._near_first_vertex(event.position())
+            ):
+                self._finish_polygon()
+                event.accept()
+                return
+            img = self._clamp_to_image(self._w2i(event.position()))
+            self._poly_points.append(img)
+            self._poly_hover = img
+            self.update()
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_BRUSH:
@@ -333,6 +380,11 @@ class ImageCanvas(QWidget):
                 self.update()
             event.accept()
             return
+        if self._tool == self.TOOL_POLYGON and self._poly_points:
+            self._poly_hover = self._clamp_to_image(self._w2i(event.position()))
+            self.update()
+            event.accept()
+            return
         if self._pressed and self._tool == self.TOOL_RECT:
             if self._draw_start is None:
                 if (event.position() - self._press_pos).manhattanLength() >= 6:
@@ -377,6 +429,16 @@ class ImageCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_POLYGON:
+            if self._pixmap is not None and self._poly_points:
+                pt = self._clamp_to_image(self._w2i(event.position()))
+                if (pt - self._poly_points[-1]).manhattanLength() > 1e-3:
+                    self._poly_points.append(pt)
+                self._poly_hover = None
+            if len(self._poly_points) >= 3:
+                self._finish_polygon()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._tool in (
             self.TOOL_SELECT, self.TOOL_RECT,
         ):
@@ -412,11 +474,18 @@ class ImageCanvas(QWidget):
             return
         if event.key() == Qt.Key.Key_Escape:
             self._quad_points = []
+            self._poly_points = []
+            self._poly_hover = None
             self._brush_points = []
             self._brushing = False
             self._draw_rect = None
             self._draw_start = None
             self.update()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._tool == self.TOOL_POLYGON:
+            if len(self._poly_points) >= 3:
+                self._finish_polygon()
             event.accept()
             return
         if event.key() == Qt.Key.Key_F:
@@ -512,6 +581,32 @@ class ImageCanvas(QWidget):
                 r = 4.0 / self._scale
                 painter.drawEllipse(p, r, r)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self._poly_points:
+            pts = self._poly_points
+            pen = QPen(QColor("#8B5CF6"), 2.0 / self._scale)
+            painter.setPen(pen)
+            painter.setBrush(
+                QColor(139, 92, 246, 52) if len(pts) >= 3 else Qt.BrushStyle.NoBrush
+            )
+            if len(pts) >= 3:
+                painter.drawPolygon(QPolygonF(pts))
+            for i in range(len(pts) - 1):
+                painter.drawLine(pts[i], pts[i + 1])
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self._poly_hover is not None:
+                painter.setPen(QPen(
+                    QColor("#8B5CF6"), 1.6 / self._scale, Qt.PenStyle.DashLine
+                ))
+                painter.drawLine(pts[-1], self._poly_hover)
+                if len(pts) >= 2:
+                    painter.drawLine(self._poly_hover, pts[0])
+            for idx, p in enumerate(pts):
+                r = (5.0 if idx == 0 and len(pts) >= 3 else 3.5) / self._scale
+                painter.setBrush(
+                    QColor("#F59E0B") if idx == 0 and len(pts) >= 3 else QColor("#8B5CF6")
+                )
+                painter.setPen(QPen(QColor("#FFFFFF"), 1.2 / self._scale))
+                painter.drawEllipse(p, r, r)
         if self._brush_points:
             poly = QPolygonF(self._brush_points)
             pen = QPen(QColor("#2563EB"), 2.0 / self._scale)
@@ -531,6 +626,8 @@ class ImageCanvas(QWidget):
         hints = {
             self.TOOL_QUAD:
                 "四点框：依次点击 4 个点 · 右键/Esc 取消 · 滚轮缩放 · 中键平移",
+            self.TOOL_POLYGON:
+                "多边形：依次点击顶点 · 双击/点击起点/Enter 完成 · 右键/Esc 取消",
             self.TOOL_BRUSH:
                 "画笔：按住左键拖拽手绘区域 · 松开完成 · 右键/Esc 取消",
             self.TOOL_ERASER:

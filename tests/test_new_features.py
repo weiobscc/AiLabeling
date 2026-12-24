@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -179,20 +180,106 @@ def main() -> int:
                   "PLC-01" in content and "images/" in content)
         check("manifest.json 生成", os.path.isfile(os.path.join(out_dir, "manifest.json")))
 
-        # 8. YOLO 导出默认输出到项目目录
+        # 8. YOLO 导出默认输出到项目目录（含 train/val 目录结构）
         r = client.post("/api/export/yolo", json={
             "project_id": pid, "include_auto": False, "copy_images": True,
         })
         check("YOLO 导出 200", r.status_code == 200, r.text)
-        yolo_dir = r.json()["output_dir"]
+        yolo_exp = r.json() if r.status_code == 200 else {}
+        yolo_dir = yolo_exp.get("output_dir", "")
         check("YOLO 输出在项目 datasets 下", yolo_dir.startswith(os.path.join(tmp_root, "datasets")))
         check("YOLO manifest 生成", os.path.isfile(os.path.join(yolo_dir, "manifest.json")))
+        check("YOLO train 目录生成",
+              os.path.isdir(os.path.join(yolo_dir, "images", "train"))
+              and os.path.isdir(os.path.join(yolo_dir, "labels", "train")))
+        yaml_path = os.path.join(yolo_dir, "data.yaml")
+        if os.path.isfile(yaml_path):
+            with open(yaml_path, "r", encoding="utf-8") as f:
+                yaml_text = f.read()
+            check("data.yaml 区分 train/val",
+                  "train: images/train" in yaml_text and "val: images/val" in yaml_text)
+        if yolo_exp.get("splits"):
+            check("manifest 记录划分", yolo_exp["splits"].get("train", 0) >= 1)
+
+        # 8.1 多边形标注（实例分割）导出 YOLO-seg / COCO-seg
+        r = client.post(f"/api/samples/{sid}/annotations", json={
+            "label": "cat",
+            "coords": [[30, 30], [100, 35], [90, 100], [25, 80]],
+            "ann_type": "poly", "producer": "manual",
+        })
+        check("创建多边形标注", r.status_code == 201, r.text)
+
+        seg_base = os.path.join(tmp_root, "seg_export")
+        seg_dir = os.path.join(seg_base, "yolo_seg")
+        r = client.post("/api/export/dataset", json={
+            "project_id": pid, "output_dir": seg_base, "format": "yolo_seg",
+            "include_auto": False, "copy_images": True,
+        })
+        check("YOLO-seg 导出 200", r.status_code == 200, r.text)
+        check("输出目录追加格式层级",
+              r.status_code == 200 and os.path.normpath(r.json()["output_dir"]) == os.path.normpath(seg_dir))
+        seg_files = []
+        for split in ("train", "val"):
+            d = os.path.join(seg_dir, "labels", split)
+            if os.path.isdir(d):
+                seg_files += [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".txt")]
+        check("YOLO-seg 标注文件生成", len(seg_files) > 0)
+        if seg_files:
+            with open(seg_files[0], "r", encoding="utf-8") as f:
+                seg_lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+            poly_lines = [ln for ln in seg_lines if len(ln.split()) >= 7]
+            check("YOLO-seg 多边形行格式（类别+>=3点）", len(poly_lines) > 0, str(seg_lines))
+
+        coco_base = os.path.join(tmp_root, "coco_export")
+        coco_dir = os.path.join(coco_base, "coco_seg")
+        r = client.post("/api/export/dataset", json={
+            "project_id": pid, "output_dir": coco_base, "format": "coco_seg",
+            "include_auto": False, "copy_images": True,
+        })
+        check("COCO-seg 导出 200", r.status_code == 200, r.text)
+        coco_json = os.path.join(coco_dir, "annotations", "instances_train.json")
+        check("COCO 标注 JSON 生成", os.path.isfile(coco_json))
+        if os.path.isfile(coco_json):
+            with open(coco_json, "r", encoding="utf-8") as f:
+                coco = json.load(f)
+            has_seg = any(ann.get("segmentation") for ann in coco.get("annotations", []))
+            check("COCO 包含 images/annotations/categories",
+                  bool(coco.get("images")) and bool(coco.get("annotations"))
+                  and bool(coco.get("categories")))
+            check("COCO 包含多边形 segmentation", has_seg)
+
+        # 8.2 预处理图片来源（流程中 preprocess_resize 320x320 保持比例）
+        pp_base = os.path.join(tmp_root, "preprocessed_export")
+        pp_dir = os.path.join(pp_base, "yolo_det")
+        r = client.post("/api/export/dataset", json={
+            "project_id": pid, "output_dir": pp_base, "format": "yolo_det",
+            "include_auto": False, "copy_images": True,
+            "image_source": "preprocessed", "seed": 7,
+        })
+        check("预处理图导出 200", r.status_code == 200, r.text)
+        pp_images = []
+        for split in ("train", "val"):
+            d = os.path.join(pp_dir, "images", split)
+            if os.path.isdir(d):
+                pp_images += [os.path.join(d, f) for f in os.listdir(d)
+                              if f.lower().endswith((".jpg", ".png"))]
+        check("预处理图已写入数据集", len(pp_images) > 0)
+        if pp_images:
+            with Image.open(pp_images[0]) as im:
+                check("预处理图尺寸为 320x240", im.size == (320, 240), str(im.size))
+        manifest_path = os.path.join(pp_dir, "manifest.json")
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                pp_manifest = json.load(f)
+            check("manifest 记录预处理来源与划分",
+                  pp_manifest.get("image_source") == "preprocessed"
+                  and bool(pp_manifest.get("splits", {}).get("files")))
 
         # 9. 数据集列表
         r = client.get(f"/api/export/datasets/{pid}")
         names = [d["name"] for d in r.json()]
-        check("数据集列表包含 yolo_dataset 与 paddleocr_det",
-              "yolo_dataset" in names and "paddleocr_det" in names, str(names))
+        check("数据集列表包含 yolo_det 与 paddleocr_det",
+              "yolo_det" in names and "paddleocr_det" in names, str(names))
 
         # 10. 训练池任务
         r = client.post(f"/api/projects/{pid}/jobs", json={

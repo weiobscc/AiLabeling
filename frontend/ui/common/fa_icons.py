@@ -14,10 +14,14 @@ _SVG_DIR = FA_ROOT / "svgs"
 
 
 def _render(name: str, color: str, size: int, style: str, scale: int = 2) -> QPixmap:
-    path = _SVG_DIR / style / f"{name}.svg"
+    path = (_SVG_DIR / f"{name}.svg") if not style else (_SVG_DIR / style / f"{name}.svg")
     if not path.is_file():
         return QPixmap()
-    svg = path.read_text(encoding="utf-8").replace("currentColor", color)
+    svg = path.read_text(encoding="utf-8")
+    svg = svg.replace("currentColor", color)
+    svg = svg.replace('stroke="black"', f'stroke="{color}"')
+    svg = svg.replace('fill="black"', f'fill="{color}"')
+    svg = svg.replace('fill="white"', 'fill="none"')
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     if not renderer.isValid():
         return QPixmap()

@@ -51,7 +51,7 @@ QListWidget::item:selected { background: #F0FDF4; color: #0F766E; }
 class AnnotatePage(AnnotationWorkbench):
     """人工矩形框标注页。"""
 
-    enabled_tool_ids = frozenset({"select", "rect", "brush", "eraser"})
+    enabled_tool_ids = frozenset({"select", "rect", "polygon", "brush", "eraser"})
     default_active_tool = "rect"
 
     def __init__(self, ws, parent=None) -> None:

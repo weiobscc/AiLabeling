@@ -20,6 +20,7 @@ from backend.schemas import (
     ExportResponse,
     ExportStats,
 )
+from backend.services.dataset_export import export_dataset as run_export_dataset
 from backend.services.project_service import resolve_project_root
 
 router = APIRouter(prefix="/api/export", tags=["export"])
@@ -101,11 +102,13 @@ def _clear_dir(path: str) -> None:
             pass
 
 
-def _resolve_output_dir(project: ProjectModel, output_dir: str, default_name: str) -> str:
+def _resolve_output_dir(project: ProjectModel, output_dir: str, folder_name: str) -> str:
     if output_dir:
-        return os.path.abspath(output_dir)
-    root = resolve_project_root(project)
-    return os.path.join(root, "datasets", default_name)
+        base = os.path.abspath(output_dir)
+    else:
+        root = resolve_project_root(project)
+        base = os.path.join(root, "datasets")
+    return os.path.join(base, folder_name)
 
 
 def _sample_size(sm: SampleModel):
@@ -125,12 +128,15 @@ def _sample_size(sm: SampleModel):
 def preview_export(
     project_id: int,
     include_auto: bool = False,
+    format: str = "yolo_det",
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
 
+    seg = str(format).endswith("_seg")
+    allowed_types = ("rect", "poly", "ocr_quad") if seg else ("rect",)
     images = 0
     boxes = 0
     no_size = 0
@@ -138,25 +144,25 @@ def preview_export(
     labels: set = set()
 
     for sm in project.samples:
-        w, h = _sample_size(sm)
-        if w <= 0 or h <= 0:
-            no_size += 1
-            continue
-        box_ok = 0
+        shape_count = 0
         for ann in sm.annotations:
-            if ann.type != "rect":
+            if ann.type not in allowed_types:
                 continue
             if not include_auto and ann.producer != "manual":
                 continue
             coords = json.loads(ann.coords_json) if ann.coords_json else []
-            if len(coords) >= 4:
+            if len(coords) >= 3:
                 labels.add(ann.label)
-                box_ok += 1
-        if box_ok:
-            images += 1
-            boxes += box_ok
-        else:
+                shape_count += 1
+        if shape_count == 0:
             empty += 1
+            continue
+        w, h = _sample_size(sm)
+        if w <= 0 or h <= 0:
+            no_size += 1
+            continue
+        images += 1
+        boxes += shape_count
 
     return ExportStats(
         images=images,
@@ -167,111 +173,28 @@ def preview_export(
     )
 
 
-@router.post("/yolo", response_model=ExportResponse)
-def export_yolo(body: ExportRequest, db: Session = Depends(get_db)):
+def _export_dataset(body: ExportRequest, db: Session):
     project = db.query(ProjectModel).filter(ProjectModel.id == body.project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-
-    output_dir = _resolve_output_dir(project, body.output_dir, "yolo_dataset")
-
-    images_dir = os.path.join(output_dir, "images")
-    labels_dir = os.path.join(output_dir, "labels")
-    os.makedirs(images_dir, exist_ok=True)
-    os.makedirs(labels_dir, exist_ok=True)
-    _clear_dir(images_dir)
-    _clear_dir(labels_dir)
-
-    cls_set: set = set()
-    for sm in project.samples:
-        for ann in sm.annotations:
-            if ann.type != "rect":
-                continue
-            if not body.include_auto and ann.producer != "manual":
-                continue
-            coords = json.loads(ann.coords_json) if ann.coords_json else []
-            if len(coords) >= 4 and ann.label:
-                cls_set.add(ann.label)
-    cls_map: Dict[str, int] = {lb: i for i, lb in enumerate(sorted(cls_set))}
-    classes = sorted(cls_set)
-
-    used: set = set()
-    exported_images = 0
-    total_boxes = 0
-    copied_images = 0
-    skipped_empty = 0
-    skipped_no_size = 0
-
-    for sm in sorted(project.samples, key=lambda s: s.path):
-        w, h = _sample_size(sm)
-        if w <= 0 or h <= 0:
-            skipped_no_size += 1
-            continue
-        lines: List[str] = []
-        for ann in sm.annotations:
-            if ann.type != "rect":
-                continue
-            if not body.include_auto and ann.producer != "manual":
-                continue
-            if ann.label not in cls_map:
-                continue
-            line = _rect_to_yolo_line(cls_map[ann.label], ann.coords_json, w, h)
-            if line is None:
-                continue
-            lines.append(line)
-        if not lines:
-            skipped_empty += 1
-            continue
-
-        stem, ext = os.path.splitext(os.path.basename(sm.path))
-        candidate = stem
-        k = 1
-        while candidate in used:
-            candidate = f"{stem}_{k}"
-            k += 1
-        used.add(candidate)
-
-        txt_path = os.path.join(labels_dir, f"{candidate}.txt")
-        with open(txt_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        total_boxes += len(lines)
-
-        if body.copy_images and os.path.isfile(sm.path):
-            dst = os.path.join(images_dir, f"{candidate}{ext.lower()}")
-            try:
-                shutil.copyfile(sm.path, dst)
-                copied_images += 1
-            except OSError:
-                pass
-        exported_images += 1
-
-    _write_yolo_meta(output_dir, classes)
-    _write_manifest(
-        output_dir, project, "yolo_det", classes, exported_images, total_boxes,
-        extra={"data_yaml": "data.yaml", "classes_txt": "classes.txt"},
+    return run_export_dataset(
+        db,
+        project,
+        fmt=body.format,
+        output_dir=body.output_dir,
+        include_auto=body.include_auto,
+        copy_images=body.copy_images,
+        image_source=body.image_source,
+        val_ratio=body.val_ratio,
+        test_ratio=body.test_ratio,
+        seed=body.seed,
     )
 
-    summary_parts = [
-        f"输出目录：{output_dir}",
-        f"导出图片：{exported_images} 张 · 标注框 {total_boxes} 个",
-        f"类别({len(classes)})：{', '.join(classes) if classes else '（无）'}",
-    ]
-    if skipped_empty:
-        summary_parts.append(f"跳过(无有效框)：{skipped_empty} 张")
-    if skipped_no_size:
-        summary_parts.append(f"跳过(缺尺寸)：{skipped_no_size} 张")
 
-    return ExportResponse(
-        output_dir=output_dir,
-        task_type="yolo_det",
-        classes=classes,
-        exported_images=exported_images,
-        total_boxes=total_boxes,
-        copied_images=copied_images,
-        skipped_empty=skipped_empty,
-        skipped_no_size=skipped_no_size,
-        summary="\n".join(summary_parts),
-    )
+@router.post("/dataset", response_model=ExportResponse)
+@router.post("/yolo", response_model=ExportResponse)
+def export_dataset(body: ExportRequest, db: Session = Depends(get_db)):
+    return _export_dataset(body, db)
 
 
 def _ocr_points(ann: AnnotationModel) -> List[List[float]]:

@@ -116,8 +116,15 @@ def _load_defaults() -> None:
         "export_yolo": {
             "id": "export_yolo", "name": "生成数据集", "group": "通用工具",
             "category": "导出", "kind": KIND_EXPORT, "page": "export", "env": "common",
-            "description": "导出为 YOLO 检测格式数据集",
+            "description": "导出为 YOLO / COCO 数据集（检测/实例分割，含训练验证划分）",
             "params": [
+                {"key": "format", "label": "导出格式", "type": "combo", "default": "yolo_det",
+                 "options": ["yolo_det", "yolo_seg", "coco_det", "coco_seg"]},
+                {"key": "image_source", "label": "图片来源", "type": "combo", "default": "original",
+                 "options": ["original", "preprocessed"]},
+                {"key": "val_ratio", "label": "验证集比例", "type": "float", "default": 0.2, "min": 0.0, "max": 0.9},
+                {"key": "test_ratio", "label": "测试集比例", "type": "float", "default": 0.0, "min": 0.0, "max": 0.9},
+                {"key": "seed", "label": "划分随机种子", "type": "int", "default": 42, "min": 0, "max": 999999},
                 {"key": "output_dir", "label": "输出目录", "type": "str", "default": ""},
                 {"key": "include_auto", "label": "包含AI预标注", "type": "bool", "default": False},
                 {"key": "copy_images", "label": "复制图片", "type": "bool", "default": True},

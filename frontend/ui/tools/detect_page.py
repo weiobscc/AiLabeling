@@ -52,7 +52,7 @@ AUTO_PREFIX = "auto:yolo_detect"
 class DetectPage(AnnotationWorkbench):
     """目标检测推理页。"""
 
-    enabled_tool_ids = frozenset({"select", "rect", "brush", "eraser"})
+    enabled_tool_ids = frozenset({"select", "rect", "polygon", "brush", "eraser"})
     default_active_tool = "select"
 
     def __init__(self, ws, parent=None) -> None:

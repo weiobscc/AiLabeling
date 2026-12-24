@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image, ImageEnhance, ImageFilter
 from sqlalchemy.orm import Session
@@ -79,6 +80,74 @@ def _apply(img: Image.Image, tool_id: str, params: Dict[str, Any]) -> tuple:
 def _params_hash(tool_id: str, params: Dict[str, Any]) -> str:
     raw = json.dumps({"tool": tool_id, "params": params}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
+
+
+# ---------------------------------------------------------------------- #
+# 预处理链与坐标映射（仿射变换：x' = a*x + b*y + c; y' = d*x + e*y + f）
+# ---------------------------------------------------------------------- #
+Affine = Tuple[float, float, float, float, float, float]
+_IDENTITY: Affine = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+
+def compose_affine(outer: Affine, inner: Affine) -> Affine:
+    """先 inner 后 outer 的复合仿射。"""
+    a1, b1, c1, d1, e1, f1 = outer
+    a2, b2, c2, d2, e2, f2 = inner
+    return (
+        a1 * a2 + b1 * d2,
+        a1 * b2 + b1 * e2,
+        a1 * c2 + b1 * f2 + c1,
+        d1 * a2 + e1 * d2,
+        d1 * b2 + e1 * e2,
+        d1 * c2 + e1 * f2 + f1,
+    )
+
+
+def apply_affine_point(affine: Affine, pt: Iterable[float]) -> Tuple[float, float]:
+    a, b, c, d, e, f = affine
+    x, y = float(pt[0]), float(pt[1])
+    return a * x + b * y + c, d * x + e * y + f
+
+
+def _step_affine(transform: Dict[str, Any], src_w: int, src_h: int,
+                 dst_w: int, dst_h: int) -> Affine:
+    op = transform.get("op")
+    if op == "resize":
+        sx = dst_w / max(1, src_w)
+        sy = dst_h / max(1, src_h)
+        return (sx, 0.0, 0.0, 0.0, sy, 0.0)
+    if op == "rotate":
+        angle = math.radians(float(transform.get("angle", 0.0) or 0.0))
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        cx, cy = src_w / 2.0, src_h / 2.0
+        nx, ny = dst_w / 2.0, dst_h / 2.0
+        return (
+            cos_a, sin_a, nx - cx * cos_a - cy * sin_a,
+            -sin_a, cos_a, ny + cx * sin_a - cy * cos_a,
+        )
+    return _IDENTITY
+
+
+def apply_preprocess_chain(
+    img: Image.Image,
+    ops: List[Tuple[str, Dict[str, Any]]],
+) -> Tuple[Image.Image, Affine, List[Dict[str, Any]]]:
+    """按顺序应用预处理链，返回最终图像、原图→结果图仿射与每步信息。"""
+    current = img
+    affine: Affine = _IDENTITY
+    steps: List[Dict[str, Any]] = []
+    for tool_id, params in ops:
+        sw, sh = current.size
+        next_img, transform = _apply(current, tool_id, params or {})
+        dw, dh = next_img.size
+        affine = compose_affine(_step_affine(transform, sw, sh, dw, dh), affine)
+        steps.append({
+            "tool_id": tool_id,
+            "params": dict(params or {}),
+            "transform": transform,
+        })
+        current = next_img
+    return current, affine, steps
 
 
 def run_preprocess(

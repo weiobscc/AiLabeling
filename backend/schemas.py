@@ -199,6 +199,13 @@ class ExportRequest(BaseModel):
     output_dir: str = ""
     include_auto: bool = False
     copy_images: bool = True
+    # yolo_det / yolo_seg / coco_det / coco_seg
+    format: str = "yolo_det"
+    # original / preprocessed（按项目流程中的预处理节点链生成图片并映射坐标）
+    image_source: str = "original"
+    val_ratio: float = 0.2
+    test_ratio: float = 0.0
+    seed: int = 42
 
 
 class ExportPaddleOCRRequest(BaseModel):
@@ -220,12 +227,15 @@ class ExportStats(BaseModel):
 class ExportResponse(BaseModel):
     output_dir: str
     task_type: str = ""
+    format: str = ""
+    image_source: str = ""
     classes: List[str] = []
     exported_images: int = 0
     total_boxes: int = 0
     copied_images: int = 0
     skipped_empty: int = 0
     skipped_no_size: int = 0
+    splits: Dict[str, int] = {}
     summary: str = ""
 
 

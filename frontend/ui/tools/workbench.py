@@ -97,8 +97,9 @@ _TOOL_SPECS: List[Dict[str, Any]] = [
     {"id": "select", "icon": "hand-pointer", "style": "regular", "tip": "选择 / 移动"},
     {"id": "rect", "icon": "square", "style": "regular", "tip": "矩形框标注"},
     {"id": "quad", "icon": "rectangle-list", "style": "regular", "tip": "四点文本框（OCR 标注）"},
-    {"id": "brush", "icon": "pen-to-square", "style": "regular", "tip": "画笔：按住拖拽手绘区域"},
-    {"id": "eraser", "icon": "trash-can", "style": "regular", "tip": "橡皮擦：点击删除选中标注"},
+    {"id": "polygon", "icon": "draw-polygon", "style": "solid", "tip": "多边形轮廓标注（实例分割）"},
+    {"id": "brush", "icon": "brush", "style": "", "icon_size": 20, "tip": "画笔：按住拖拽手绘区域"},
+    {"id": "eraser", "icon": "eraser", "style": "", "icon_size": 20, "tip": "橡皮擦：点击删除选中标注"},
 ]
 
 
@@ -110,6 +111,7 @@ class AnnotationWorkbench(QWidget):
     # 子类声明启用哪些公共工具；未声明的工具仍显示，但置灰禁用
     enabled_tool_ids: frozenset = frozenset({"select"})
     default_active_tool: str = "select"
+    show_label_tab: bool = True
 
     def tool_specs(self) -> List[Dict[str, Any]]:
         enabled = set(self.enabled_tool_ids)
@@ -214,8 +216,11 @@ class AnnotationWorkbench(QWidget):
         for spec in self.tool_specs():
             btn = QPushButton()
             btn.setObjectName("toolbtn")
-            btn.setIcon(fa_icon(spec["icon"], style=spec.get("style", "solid")))
-            btn.setIconSize(QSize(16, 16))
+            icon_size = int(spec.get("icon_size", 16))
+            btn.setIcon(fa_icon(
+                spec["icon"], style=spec.get("style", "solid"), size=icon_size
+            ))
+            btn.setIconSize(QSize(icon_size, icon_size))
             btn.setToolTip(spec["tip"])
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -351,8 +356,9 @@ class AnnotationWorkbench(QWidget):
         cv.addWidget(self._panel_body, 1)
         self.btn_collapse.clicked.connect(self._toggle_panel)
 
-        # 首个共享页：标签管理
-        self._build_label_tab()
+        # 首个共享页：标签管理（预处理等非标注工具可关闭）
+        if self.show_label_tab:
+            self._build_label_tab()
         return card, self.tabs
 
     def _toggle_panel(self) -> None:
@@ -567,4 +573,5 @@ class AnnotationWorkbench(QWidget):
     def refresh(self) -> None:
         """刷新底部样本条 / 标签管理（子类在 super() 后刷自己）。"""
         self.strip.refresh()
-        self.refresh_label_list()
+        if self.show_label_tab:
+            self.refresh_label_list()

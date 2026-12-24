@@ -164,8 +164,38 @@ class ApiClient:
     # ================================================================== #
     # 导出
     # ================================================================== #
-    def preview_export(self, project_id: int, include_auto: bool = False) -> dict:
-        return self._get(f"/api/export/preview/{project_id}", include_auto=include_auto)
+    def preview_export(
+        self, project_id: int, include_auto: bool = False, format: str = "yolo_det"
+    ) -> dict:
+        return self._get(
+            f"/api/export/preview/{project_id}",
+            include_auto=include_auto,
+            format=format,
+        )
+
+    def export_dataset(
+        self,
+        project_id: int,
+        output_dir: str = "",
+        include_auto: bool = False,
+        copy_images: bool = True,
+        format: str = "yolo_det",
+        image_source: str = "original",
+        val_ratio: float = 0.2,
+        test_ratio: float = 0.0,
+        seed: int = 42,
+    ) -> dict:
+        return self._post("/api/export/dataset", {
+            "project_id": project_id,
+            "output_dir": output_dir,
+            "include_auto": include_auto,
+            "copy_images": copy_images,
+            "format": format,
+            "image_source": image_source,
+            "val_ratio": val_ratio,
+            "test_ratio": test_ratio,
+            "seed": seed,
+        })
 
     def export_yolo(
         self,
@@ -173,13 +203,23 @@ class ApiClient:
         output_dir: str = "",
         include_auto: bool = False,
         copy_images: bool = True,
+        format: str = "yolo_det",
+        image_source: str = "original",
+        val_ratio: float = 0.2,
+        test_ratio: float = 0.0,
+        seed: int = 42,
     ) -> dict:
-        return self._post("/api/export/yolo", {
-            "project_id": project_id,
-            "output_dir": output_dir,
-            "include_auto": include_auto,
-            "copy_images": copy_images,
-        })
+        return self.export_dataset(
+            project_id=project_id,
+            output_dir=output_dir,
+            include_auto=include_auto,
+            copy_images=copy_images,
+            format=format,
+            image_source=image_source,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+        )
 
     def export_paddleocr(
         self,

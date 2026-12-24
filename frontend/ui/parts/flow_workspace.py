@@ -429,11 +429,16 @@ class FlowWorkspace(QWidget):
                             copy_images=bool(params.get("copy_images", True)),
                         )
                     else:
-                        api.export_yolo(
+                        api.export_dataset(
                             project_id=self.session.project_id,
                             output_dir=str(params.get("output_dir") or ""),
                             include_auto=bool(params.get("include_auto", False)),
                             copy_images=bool(params.get("copy_images", True)),
+                            format=str(params.get("format") or "yolo_det"),
+                            image_source=str(params.get("image_source") or "original"),
+                            val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
+                            test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
+                            seed=int(params.get("seed", 42) or 0),
                         )
                     parts.append(name)
                 elif kind == "train":

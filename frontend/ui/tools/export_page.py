@@ -7,12 +7,14 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -20,7 +22,7 @@ from PyQt6.QtWidgets import (
 from frontend.api_client import get_api_client
 
 _FRONTEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-_DEFAULT_OUT = os.path.join(_FRONTEND_ROOT, "yolo_dataset")
+_DEFAULT_OUT = os.path.join(_FRONTEND_ROOT, "datasets")
 
 _LINK_STYLE = """
 QPushButton { background: #10B981; color: white; border: none; border-radius: 6px;
@@ -50,6 +52,7 @@ class ExportPage(QWidget):
         self._meta: dict = {}
         self._manual_dir = False
         self._loading = False
+        self._last_output_dir = ""
         self._build_ui()
         self.refresh()
 
@@ -91,6 +94,54 @@ class ExportPage(QWidget):
         opt.addStretch()
         opt.addWidget(self.btn_preview)
         root.addLayout(opt)
+
+        # 数据集格式 / 图片来源 / 划分（export_yolo：YOLO 与 COCO，检测与实例分割）
+        self.ds_options = QWidget()
+        ds_row = QHBoxLayout(self.ds_options)
+        ds_row.setContentsMargins(0, 0, 0, 0)
+        ds_row.setSpacing(8)
+        ds_row.addWidget(QLabel("格式："))
+        self.format_combo = QComboBox()
+        for label, value in (
+            ("YOLO 检测", "yolo_det"),
+            ("YOLO 实例分割", "yolo_seg"),
+            ("COCO 检测", "coco_det"),
+            ("COCO 实例分割", "coco_seg"),
+        ):
+            self.format_combo.addItem(label, value)
+        self.format_combo.setStyleSheet(
+            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
+            " padding: 2px 8px; font-size: 12px; background: #FFFFFF; }"
+        )
+        ds_row.addWidget(self.format_combo)
+        ds_row.addWidget(QLabel("图片来源："))
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("原图", "original")
+        self.source_combo.addItem("流程预处理后", "preprocessed")
+        self.source_combo.setStyleSheet(self.format_combo.styleSheet())
+        self.source_combo.setToolTip("选择流程预处理后，将按流程中的预处理节点生成图片并映射标注坐标")
+        ds_row.addWidget(self.source_combo)
+        ds_row.addWidget(QLabel("验证："))
+        self.val_spin = QDoubleSpinBox()
+        self.val_spin.setRange(0.0, 0.9)
+        self.val_spin.setSingleStep(0.05)
+        self.val_spin.setDecimals(2)
+        self.val_spin.setValue(0.2)
+        ds_row.addWidget(self.val_spin)
+        ds_row.addWidget(QLabel("测试："))
+        self.test_spin = QDoubleSpinBox()
+        self.test_spin.setRange(0.0, 0.9)
+        self.test_spin.setSingleStep(0.05)
+        self.test_spin.setDecimals(2)
+        self.test_spin.setValue(0.0)
+        ds_row.addWidget(self.test_spin)
+        ds_row.addWidget(QLabel("种子："))
+        self.seed_spin = QSpinBox()
+        self.seed_spin.setRange(0, 999999)
+        self.seed_spin.setValue(42)
+        ds_row.addWidget(self.seed_spin)
+        ds_row.addStretch()
+        root.addWidget(self.ds_options)
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(6)
@@ -141,6 +192,11 @@ class ExportPage(QWidget):
         self.chk_auto.toggled.connect(self._on_option_changed)
         self.chk_copy.toggled.connect(self._on_option_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_option_changed)
+        self.format_combo.currentIndexChanged.connect(self._on_option_changed)
+        self.source_combo.currentIndexChanged.connect(self._on_option_changed)
+        self.val_spin.valueChanged.connect(self._on_option_changed)
+        self.test_spin.valueChanged.connect(self._on_option_changed)
+        self.seed_spin.valueChanged.connect(self._on_option_changed)
         self.btn_preview.clicked.connect(self.refresh)
         self.btn_browse.clicked.connect(self._browse)
         self.btn_generate.clicked.connect(self.generate)
@@ -151,14 +207,22 @@ class ExportPage(QWidget):
         data = self.mode_combo.currentData()
         return data or "det"
 
+    def _format(self) -> str:
+        data = self.format_combo.currentData()
+        return data or "yolo_det"
+
+    def _image_source(self) -> str:
+        return self.source_combo.currentData() or "original"
+
+    def _format_folder(self) -> str:
+        if self._tool_id == "export_paddleocr":
+            return f"paddleocr_{self._mode()}"
+        return self._format()
+
     def _default_dir(self) -> str:
         root = getattr(self.session, "root_dir", "") or ""
-        if self._tool_id == "export_paddleocr":
-            name = f"paddleocr_{self._mode()}"
-        else:
-            name = "yolo_dataset"
         if root:
-            return os.path.join(root, "datasets", name)
+            return os.path.join(root, "datasets")
         return _DEFAULT_OUT
 
     def _update_dir_display(self) -> None:
@@ -169,6 +233,9 @@ class ExportPage(QWidget):
         text = self.dir_edit.text().strip()
         return text or self._default_dir()
 
+    def _target_dir(self) -> str:
+        return os.path.join(self._current_dir(), self._format_folder())
+
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
         self._node_id = node_id
         self._tool_id = tool_id
@@ -178,17 +245,28 @@ class ExportPage(QWidget):
             is_ocr = tool_id == "export_paddleocr"
             for w in (self.mode_label, self.mode_combo):
                 w.setVisible(is_ocr)
+            self.ds_options.setVisible(not is_ocr)
             if is_ocr:
                 self.title.setText(f"{meta.get('name', '导出OCR数据集')} · PaddleOCR")
                 idx = self.mode_combo.findData(params.get("mode", "det"))
                 if idx >= 0:
                     self.mode_combo.setCurrentIndex(idx)
             else:
-                self.title.setText(f"{meta.get('name', '生成数据集')} · YOLO 检测格式导出")
+                self.title.setText(f"{meta.get('name', '生成数据集')} · YOLO / COCO 导出")
+                idx = self.format_combo.findData(params.get("format", "yolo_det"))
+                if idx >= 0:
+                    self.format_combo.setCurrentIndex(idx)
+                idx = self.source_combo.findData(params.get("image_source", "original"))
+                if idx >= 0:
+                    self.source_combo.setCurrentIndex(idx)
+                self.val_spin.setValue(float(params.get("val_ratio", 0.2) or 0.0))
+                self.test_spin.setValue(float(params.get("test_ratio", 0.0) or 0.0))
+                self.seed_spin.setValue(int(params.get("seed", 42) or 0))
             self.chk_auto.setChecked(bool(params.get("include_auto", False)))
             self.chk_copy.setChecked(bool(params.get("copy_images", True)))
             out = str(params.get("output_dir") or "").strip()
             self._manual_dir = bool(out)
+            self._last_output_dir = ""
             self.dir_edit.setText(out if out else self._default_dir())
         finally:
             self._loading = False
@@ -212,6 +290,14 @@ class ExportPage(QWidget):
         }
         if self._tool_id == "export_paddleocr":
             params["mode"] = self._mode()
+        else:
+            params.update({
+                "format": self._format(),
+                "image_source": self._image_source(),
+                "val_ratio": float(self.val_spin.value()),
+                "test_ratio": float(self.test_spin.value()),
+                "seed": int(self.seed_spin.value()),
+            })
         return params
 
     def _browse(self) -> None:
@@ -223,7 +309,9 @@ class ExportPage(QWidget):
             self.refresh()
 
     def _open_output(self) -> None:
-        out = self._current_dir()
+        out = self._last_output_dir or self._target_dir()
+        if not os.path.isdir(out):
+            out = self._current_dir()
         if not os.path.isdir(out):
             self.ws.message("输出目录还不存在，请先生成数据集", 3000)
             return
@@ -262,20 +350,26 @@ class ExportPage(QWidget):
             self.preview_label.setText(
                 f"来源：{src}　样本 {len(s.samples)} 张\n"
                 f"将导出 OCR 模式 {self._mode()}：{images} 张图 · {ocr_anns} 个文本框"
-                f"（含文本 {texts} 条）\n输出：{self._current_dir()}"
+                f"（含文本 {texts} 条）\n输出：{self._target_dir()}"
             )
             return
         try:
             api = get_api_client()
-            st = api.preview_export(s.project_id, include_auto=inc)
+            st = api.preview_export(
+                s.project_id, include_auto=inc, format=self._format()
+            )
         except Exception:
             st = {"images": 0, "boxes": 0, "classes": 0, "empty": 0, "no_size": 0}
         src = "人工 + AI" if inc else "仅人工真值"
+        img_src = "流程预处理后" if self._image_source() == "preprocessed" else "原图"
         no_manual = sum(1 for sm in s.samples if sm.manual_annotations())
         self.preview_label.setText(
-            f"来源：{src}　样本 {len(s.samples)} 张 · 人工已标注 {no_manual} 张\n"
-            f"将导出：{st['images']} 张图 · {st['boxes']} 个框 · "
-            f"{st['classes']} 个类别\n输出：{self._current_dir()}"
+            f"格式：{self._format()} · 图片源：{img_src}　来源：{src}\n"
+            f"样本 {len(s.samples)} 张 · 人工已标注 {no_manual} 张\n"
+            f"将导出：{st['images']} 张图 · {st['boxes']} 条标注 · "
+            f"{st['classes']} 个类别\n"
+            f"划分：train / val={self.val_spin.value():.2f} / test={self.test_spin.value():.2f}"
+            f" · seed={int(self.seed_spin.value())}\n输出：{self._target_dir()}"
             + (f"\n（{st.get('empty', 0)} 张无有效标注会被跳过）" if st.get("empty") else "")
         )
 
@@ -300,22 +394,29 @@ class ExportPage(QWidget):
                     copy_images=self.chk_copy.isChecked(),
                 )
             else:
-                report = api.export_yolo(
+                report = api.export_dataset(
                     project_id=self.session.project_id,
                     output_dir=out,
                     include_auto=self.chk_auto.isChecked(),
                     copy_images=self.chk_copy.isChecked(),
+                    format=self._format(),
+                    image_source=self._image_source(),
+                    val_ratio=float(self.val_spin.value()),
+                    test_ratio=float(self.test_spin.value()),
+                    seed=int(self.seed_spin.value()),
                 )
         except Exception as exc:  # noqa: BLE001
             self.log.appendPlainText(f"[错误] 写入失败：{exc}")
             self.ws.message(f"导出失败：{exc}", 4000)
             return
 
+        report_dir = os.path.abspath(report.get("output_dir", "") or self._target_dir())
+        self._last_output_dir = report_dir
         lines = [
             report.get("summary", ""),
             "",
             "生成产物：",
-            f"  {os.path.abspath(report.get('output_dir', out))}",
+            f"  {report_dir}",
             "  ├─ manifest.json",
         ]
         if self._tool_id == "export_paddleocr":
@@ -323,9 +424,20 @@ class ExportPage(QWidget):
             lines.append(f"  ├─ {label_file}")
             lines.append("  └─ images/*")
         else:
-            lines.append("  ├─ data.yaml / classes.txt")
-            lines.append("  ├─ labels/*.txt")
-            lines.append("  └─ images/*" if report.get("copied_images") else "  └─ images 未复制")
+            fmt = report.get("format") or self._format()
+            if fmt.startswith("coco"):
+                lines.append("  ├─ annotations/instances_train.json · instances_val.json")
+                lines.append("  ├─ images/train · images/val")
+                if (report.get("splits") or {}).get("test"):
+                    lines.append("  │  └─ images/test")
+                lines.append("  └─ manifest.json")
+            else:
+                lines.append("  ├─ data.yaml / classes.txt")
+                lines.append("  ├─ labels/train · labels/val")
+                lines.append("  ├─ images/train · images/val")
+                if report.get("splits", {}).get("test"):
+                    lines.append("  │  └─ test 划分")
+                lines.append("  └─ manifest.json")
         exported = report.get("exported_images", 0)
         if exported == 0:
             lines.append("")
@@ -333,7 +445,7 @@ class ExportPage(QWidget):
         self.log.setPlainText("\n".join(lines))
         if exported:
             self.ws.message(
-                f"数据集已生成：{exported} 条 · {report.get('total_boxes', 0)} 标注 → {out}",
+                f"数据集已生成：{exported} 条 · {report.get('total_boxes', 0)} 标注 → {report_dir}",
                 4000,
             )
         else:

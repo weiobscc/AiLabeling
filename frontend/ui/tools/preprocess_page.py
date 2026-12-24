@@ -37,6 +37,7 @@ class PreprocessPage(AnnotationWorkbench):
     """预处理节点工作区。"""
 
     default_active_tool = "select"
+    show_label_tab = False
 
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)

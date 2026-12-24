@@ -314,17 +314,22 @@ def test_export(s: State) -> None:
     exp2 = r.json()
     check("仅人工标注也可导出", exp2["exported_images"] >= 1)
 
-    labels_dir = os.path.join(tmpdir, "labels")
-    if os.path.isdir(labels_dir):
-        txt_files = [f for f in os.listdir(labels_dir) if f.endswith(".txt")]
-        check("labels 目录生成 .txt", len(txt_files) > 0, f"found {len(txt_files)}")
-        if txt_files:
-            with open(os.path.join(labels_dir, txt_files[0]), "r", encoding="utf-8") as f:
-                content = f.read().strip()
-            check("YOLO 格式正确 (5列)", len(content.split()) == 5, f"content={content}")
+    yolo_dir = os.path.join(tmpdir, "yolo_det")
+    txt_files = []
+    for split in ("train", "val"):
+        labels_dir = os.path.join(yolo_dir, "labels", split)
+        if os.path.isdir(labels_dir):
+            for f in os.listdir(labels_dir):
+                if f.endswith(".txt"):
+                    txt_files.append(os.path.join(labels_dir, f))
+    check("labels 目录生成 .txt", len(txt_files) > 0, f"found {len(txt_files)}")
+    if txt_files:
+        with open(txt_files[0], "r", encoding="utf-8") as f:
+            content = f.read().strip()
+        check("YOLO 格式正确 (5列)", len(content.split()) == 5, f"content={content}")
 
-    check("data.yaml 已生成", os.path.isfile(os.path.join(tmpdir, "data.yaml")))
-    check("classes.txt 已生成", os.path.isfile(os.path.join(tmpdir, "classes.txt")))
+    check("data.yaml 已生成", os.path.isfile(os.path.join(yolo_dir, "data.yaml")))
+    check("classes.txt 已生成", os.path.isfile(os.path.join(yolo_dir, "classes.txt")))
 
     r = s.get(f"/api/export/preview/{s.project_id}?include_auto=true")
     assert_status(r, 200)
