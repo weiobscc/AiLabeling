@@ -107,16 +107,26 @@ class FlowWorkspace(QWidget):
 
     sig_message = pyqtSignal(str, int)
     sig_source_changed = pyqtSignal(str)
+    sig_save_status = pyqtSignal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.session = RuntimeSession()
+        self.session.sig_save_status.connect(self.sig_save_status)
+        self.session.sig_sync_error.connect(lambda msg: self.message(msg, 5000))
+        self.session.sig_reloaded.connect(self._on_session_reloaded)
         self.store = Store(self)
         self._pipeline_ctrl = None
         self._active_node_id: str = ""
         self._active_tool_id: str = ""
         self._active_kind: str = ""
         self._build_ui()
+
+    def flush_pending(self) -> None:
+        self.session.flush_pending()
+
+    def _on_session_reloaded(self) -> None:
+        self.refresh_all()
 
     # ------------------------------------------------------------------ #
     # 项目与流程绑定
@@ -388,6 +398,9 @@ class FlowWorkspace(QWidget):
         if not self.session.project_id:
             self.message("未绑定项目", 3000)
             return
+
+        # 执行前先同步未落库的人工标注编辑，保证推理/导出读取到最新标注
+        self.session.flush_pending()
 
         ordered = sorted(
             [n for n in nodes if isinstance(n, dict)],

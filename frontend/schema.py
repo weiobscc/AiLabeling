@@ -1,7 +1,9 @@
 """核心数据模型（纯 Python dataclass，供前端 UI 使用）。"""
 from __future__ import annotations
 
+import copy
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -33,7 +35,7 @@ class Annotation:
         text: str = "",
     ) -> "Annotation":
         return Annotation(
-            ann_id=f"{time.time_ns():x}",
+            ann_id=f"{time.time_ns():x}{uuid.uuid4().hex[:6]}",
             type=ann_type,
             label=label,
             coords=list(coords),
@@ -48,6 +50,33 @@ class Annotation:
     def is_auto(self) -> bool:
         return self.producer != PRODUCER_MANUAL
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ann_id": self.ann_id,
+            "type": self.type,
+            "label": self.label,
+            "coords": copy.deepcopy(self.coords),
+            "text": self.text,
+            "producer": self.producer,
+            "confidence": self.confidence,
+            "locked": self.locked,
+            "meta": copy.deepcopy(self.meta),
+        }
+
+    @staticmethod
+    def from_dict(data: Dict[str, Any]) -> "Annotation":
+        return Annotation(
+            ann_id=str(data.get("ann_id", "")),
+            type=data.get("type", "rect"),
+            label=data.get("label", "object"),
+            coords=copy.deepcopy(data.get("coords", []) or []),
+            text=data.get("text", "") or "",
+            producer=data.get("producer", PRODUCER_MANUAL),
+            confidence=data.get("confidence"),
+            locked=bool(data.get("locked", False)),
+            meta=copy.deepcopy(data.get("meta", {}) or {}),
+        )
+
 
 @dataclass
 class Sample:
@@ -60,17 +89,35 @@ class Sample:
     annotations: List[Annotation] = field(default_factory=list)
     status: str = "pending"
     meta: Dict[str, Any] = field(default_factory=dict)
+    annotations_loaded: bool = False
+    annotation_count: int = 0
 
     def __post_init__(self) -> None:
         if not self.sample_id:
             self.sample_id = self.path
         if not self.meta:
             self.meta = {}
+        if self.annotations_loaded:
+            self.annotation_count = len(self.annotations)
 
     @property
     def name(self) -> str:
         import os
         return os.path.basename(self.path)
+
+    @property
+    def manual_hint(self) -> int:
+        """未加载详情时根据样本状态推断是否已有人工标注。"""
+        if self.annotations_loaded:
+            return len(self.manual_annotations())
+        return 1 if self.status == "labeled" else 0
+
+    @property
+    def auto_hint(self) -> int:
+        if self.annotations_loaded:
+            return len(self.auto_annotations())
+        manual = self.manual_hint
+        return max(0, self.annotation_count - manual)
 
     def annotations_of(self, producer: str = "") -> List[Annotation]:
         if not producer:

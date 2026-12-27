@@ -262,16 +262,12 @@ class SampleStrip(QWidget):
         return icon
 
     def _filtered_indices(self) -> List[int]:
-        """仅记录图片名/索引（不加载图像），供分页取用。"""
+        """仅记录图片名/索引（不加载全部标注），供分页取用。"""
         s = self.session
         filter_lb = (self.filter_label or "").strip()
         if not filter_lb:
             return list(range(len(s.samples)))
-        indices: List[int] = []
-        for i, sm in enumerate(s.samples):
-            if any(a.label == filter_lb for a in sm.annotations):
-                indices.append(i)
-        return indices
+        return s.indices_with_label(filter_lb)
 
     def _load_page(self) -> None:
         """只加载当前页可见数量的缩略图（按照图片名/路径读取）。"""
@@ -280,8 +276,12 @@ class SampleStrip(QWidget):
         self.list.clear()
         start = self._page * self._page_size
         end = min(start + self._page_size, len(self._visible_idx))
-        for pos in range(start, end):
-            i = self._visible_idx[pos]
+        page_indices = self._visible_idx[start:end]
+        try:
+            s.ensure_indices_loaded(page_indices)
+        except Exception:  # noqa: BLE001
+            pass
+        for i in page_indices:
             sm = s.samples[i]
             item = QListWidgetItem()
             icon = self._thumb_icon(sm.path)
@@ -296,12 +296,21 @@ class SampleStrip(QWidget):
 
     @staticmethod
     def _apply_item_text(item: QListWidgetItem, sm) -> None:
-        manual = len(sm.manual_annotations())
-        auto = len(sm.auto_annotations())
-        badge = f"●{manual}" if manual else (f"A{auto}" if auto else "")
+        if sm.annotations_loaded:
+            manual = len(sm.manual_annotations())
+            auto = len(sm.auto_annotations())
+            badge = f"●{manual}" if manual else (f"A{auto}" if auto else "")
+            item.setText(f"{sm.name} {badge}" if badge else sm.name)
+            item.setToolTip(
+                f"{sm.path}\n人工 {manual} · AI {auto} · 状态 {sm.status}"
+            )
+            return
+        manual = sm.manual_hint
+        auto = sm.auto_hint
+        badge = "●" if manual else (f"A{auto}" if auto else "")
         item.setText(f"{sm.name} {badge}" if badge else sm.name)
         item.setToolTip(
-            f"{sm.path}\n人工 {manual} · AI {auto} · 状态 {sm.status}"
+            f"{sm.path}\n状态 {sm.status} · 标注 {sm.annotation_count} 条（按需加载）"
         )
 
     def _update_page_texts(self) -> None:
@@ -559,10 +568,7 @@ class SampleStrip(QWidget):
         self._filter_tree.addTopLevelItem(all_item)
 
         for lb in self.session.labels:
-            usage = sum(
-                1 for s in self.session.samples
-                for a in s.annotations if a.label == lb
-            )
+            usage = self.session.label_usage(lb)
             item = QTreeWidgetItem([lb, str(usage)])
             color = label_color(lb)
             item.setForeground(

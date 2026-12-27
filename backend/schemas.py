@@ -100,6 +100,23 @@ class SampleResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class SampleListItem(BaseModel):
+    """样本轻量列表项（不含标注正文，用于大数据集首屏索引）。"""
+
+    id: int
+    sample_id: str
+    path: str
+    name: str
+    width: int = 0
+    height: int = 0
+    status: str = "pending"
+    annotation_count: int = 0
+
+
+class SampleDetailRequest(BaseModel):
+    ids: List[int] = []
+
+
 class SampleBatchCreate(BaseModel):
     paths: List[str]
     widths: Optional[List[int]] = None
@@ -222,6 +239,7 @@ class ExportStats(BaseModel):
     classes: int = 0
     no_size: int = 0
     empty: int = 0
+    texts: int = 0
 
 
 class ExportResponse(BaseModel):

@@ -87,10 +87,33 @@ class MainWindow(QMainWindow):
         self._build_dock()
         self._build_menu()
 
+        self.save_status_label = QLabel("")
+        self.save_status_label.setStyleSheet(
+            "color: #64748B; font-size: 12px; padding-right: 10px;"
+        )
+        self.statusBar().addPermanentWidget(self.save_status_label)
+        self._workspace.sig_save_status.connect(self._on_save_status)
+
         self._init_project()
 
         self.statusBar().showMessage("就绪")
         self._update_title()
+
+    def _on_save_status(self, text: str) -> None:
+        self.save_status_label.setText(text or "")
+        if "失败" in (text or ""):
+            self.save_status_label.setStyleSheet(
+                "color: #DC2626; font-size: 12px; font-weight: 600;"
+                " padding-right: 10px;"
+            )
+        elif "已保存" in (text or ""):
+            self.save_status_label.setStyleSheet(
+                "color: #059669; font-size: 12px; padding-right: 10px;"
+            )
+        else:
+            self.save_status_label.setStyleSheet(
+                "color: #64748B; font-size: 12px; padding-right: 10px;"
+            )
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -108,6 +131,7 @@ class MainWindow(QMainWindow):
         self.project_menu = ProjectMenu(self._pm, self)
         self.project_menu.project_switched.connect(self._on_project_switched)
         self.project_menu.project_created.connect(self._on_project_created)
+        self.project_menu.project_deleted.connect(self._on_project_deleted)
         menubar.addMenu(self.project_menu)
 
         view_menu = menubar.addMenu("视图(&V)")
@@ -229,6 +253,7 @@ class MainWindow(QMainWindow):
             return
         self.tool_flow_view.fit_graph()
         self._sync.flush()
+        self._workspace.flush_pending()
         self._workspace.run_flow(nodes)
 
     def _save_pipeline(self, pipeline: dict) -> None:
@@ -242,6 +267,7 @@ class MainWindow(QMainWindow):
         self._sync.submit("pipeline", self.tool_flow_view.pipeline())
 
     def closeEvent(self, event) -> None:
+        self._workspace.flush_pending()
         self._sync.flush()
         super().closeEvent(event)
 
@@ -361,7 +387,8 @@ class MainWindow(QMainWindow):
             self._on_project_switched(name)
 
     def _on_project_switched(self, name: str) -> None:
-        # 切换项目前先保存旧项目的待同步流程修改
+        # 切换项目前先保存旧项目的待同步流程修改与标注增量
+        self._workspace.flush_pending()
         self._sync.flush()
         try:
             self._projects = self._pm.list_projects()
@@ -407,6 +434,26 @@ class MainWindow(QMainWindow):
         except Exception:
             self._projects = []
         self._on_project_switched(name)
+
+    def _on_project_deleted(self, project_id: int) -> None:
+        self._sync.flush()
+        if self._current_project and self._current_project.get("id") == project_id:
+            self._current_project = None
+            self.project_menu.set_current(None)
+            self._workspace.reset()
+            self.tool_flow_view.set_pipeline({"schema_version": 1, "nodes": []})
+            self.add_tool_btn.setEnabled(False)
+            self._update_title()
+            self.save_status_label.setText("")
+        try:
+            self._projects = self._pm.list_projects()
+        except Exception:
+            self._projects = []
+        if self._projects:
+            self._on_project_switched(self._projects[0]["name"])
+        else:
+            self._reload_project_combo()
+            self.statusBar().showMessage("项目已删除，可新建项目", 3000)
 
     def _on_source_changed(self, folder: str) -> None:
         if self._current_project:

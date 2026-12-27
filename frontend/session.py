@@ -1,24 +1,43 @@
 """前端运行时会话 —— 通过 API 与后端同步数据。
 
-保持与原 RuntimeSession 相同的接口，内部通过 api_client 与后端通信，
-同时在内存中缓存 Sample / Annotation 列表供 UI 快速消费。
+P0 优化后的数据流：
+    - ``samples`` 仅保存轻量索引（id/path/尺寸/状态/标注数）；
+    - 样本标注详情按需批量加载并做 LRU 缓存（当前样本 / 当前页）；
+    - 标注增删改写本地状态后，经 ``AnnotationSyncQueue`` 合并防抖同步后端；
+    - 每次编辑写入按样本隔离的撤销栈，支持 Ctrl+Z / Ctrl+Y。
 """
 from __future__ import annotations
 
-import os
-from typing import Dict, List, Optional, Set
+from collections import Counter, OrderedDict
+from typing import Dict, Iterable, List, Optional
+
+from PyQt6.QtCore import QObject, pyqtSignal
 
 from frontend.api_client import get_api_client
+from frontend.core.sync import AnnotationSyncQueue
+from frontend.core.undo import UndoStack
 from frontend.schema import Annotation, PRODUCER_MANUAL, Sample
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif")
+_DETAIL_CACHE_MAX = 64
 
 
-class RuntimeSession:
+class RuntimeSession(QObject):
     """API 驱动的共享数据会话。"""
 
+    sig_save_status = pyqtSignal(str)
+    sig_sync_error = pyqtSignal(str)
+    sig_reloaded = pyqtSignal()
+
     def __init__(self) -> None:
+        super().__init__()
         self.api = get_api_client()
+        self.sync_queue = AnnotationSyncQueue(
+            self.api, parent=self, on_failure=self._on_sync_failure
+        )
+        self.sync_queue.sig_status.connect(self.sig_save_status)
+        self.sync_queue.sig_error.connect(self.sig_sync_error)
+
         self.folder: Optional[str] = None
         self.project_id: Optional[int] = None
         self.root_dir: str = ""
@@ -28,29 +47,56 @@ class RuntimeSession:
         self.current_index: int = -1
         self.labels: List[str] = ["object"]
 
+        self._detail_order: "OrderedDict[int, None]" = OrderedDict()
+        self._label_counts: Dict[str, int] = {}
+        self._label_indices: Dict[str, List[int]] = {}
+        self._undo_stacks: Dict[int, UndoStack] = {}
+
     # ------------------------------------------------------------------ #
-    # 初始化
+    # 初始化 / 项目绑定
     # ------------------------------------------------------------------ #
     def bind_project(self, project_id: int, source_folder: str = "", root_dir: str = "") -> None:
+        if self.project_id and self.project_id != project_id:
+            self.flush_pending()
         self.project_id = project_id
         self.folder = source_folder or None
         self.root_dir = root_dir or ""
+        self.samples = []
+        self._rebuild_index()
+        self.current_index = -1
+        self._detail_order.clear()
+        self._undo_stacks.clear()
+        self._label_indices.clear()
+        self._label_counts = {}
+        self.labels = ["object"]
         self._load_labels_from_api()
         self._load_samples_from_api()
+        self._load_label_stats()
 
     def _load_labels_from_api(self) -> None:
         if not self.project_id:
             return
+        labels: list = []
         try:
-            labels = self.api.get_project_labels(self.project_id)
-            if labels:
-                self.labels = list(labels)
+            labels = self.api.get_project_labels(self.project_id) or []
         except Exception:  # noqa: BLE001
-            pass
-        if not self.labels:
-            self.labels = ["object"]
+            labels = []
+        self.labels = [str(lb) for lb in labels if lb] or ["object"]
+
+    def _load_label_stats(self) -> None:
+        if not self.project_id:
+            self._label_counts = {}
+            return
+        try:
+            stats = self.api.get_label_stats(self.project_id) or {}
+        except Exception:  # noqa: BLE001
+            stats = {}
+        self._label_counts = {
+            str(k): int(v or 0) for k, v in stats.items() if k
+        }
 
     def reset(self) -> None:
+        self.discard_pending()
         self.folder = None
         self.project_id = None
         self.root_dir = ""
@@ -59,18 +105,36 @@ class RuntimeSession:
         self._db_id_to_index = {}
         self.current_index = -1
         self.labels = ["object"]
+        self._detail_order.clear()
+        self._label_counts = {}
+        self._label_indices.clear()
+        self._undo_stacks.clear()
 
     # ------------------------------------------------------------------ #
-    # 从 API 加载样本
+    # 从 API 加载样本索引 / 按需详情
     # ------------------------------------------------------------------ #
-    def _load_samples_from_api(self) -> List[Sample]:
+    def _load_samples_from_api(self, preserve_path: Optional[str] = None) -> List[Sample]:
         if not self.project_id:
             return []
+        old_sizes = {s.db_id: (s.width, s.height) for s in self.samples if s.db_id}
         data = self.api.list_samples(self.project_id)
-        self.samples = [self._dict_to_sample(s) for s in data]
+        new_samples: List[Sample] = []
+        for item in data:
+            sm = self._dict_to_sample(item)
+            if (sm.width <= 0 or sm.height <= 0) and sm.db_id in old_sizes:
+                w, h = old_sizes[sm.db_id]
+                if w > 0 and h > 0:
+                    sm.width, sm.height = w, h
+            new_samples.append(sm)
+        self.samples = new_samples
+        self._detail_order.clear()
+        self._label_indices.clear()
+        self._undo_stacks.clear()
         self._rebuild_index()
-        self.current_index = 0 if self.samples else -1
-        self.collect_labels()
+        if preserve_path and preserve_path in self._index_by_path:
+            self.current_index = self._index_by_path[preserve_path]
+        else:
+            self.current_index = 0 if self.samples else -1
         return self.samples
 
     def _rebuild_index(self) -> None:
@@ -82,34 +146,137 @@ class RuntimeSession:
         }
 
     @staticmethod
-    def _dict_to_sample(data: dict) -> Sample:
-        annotations = []
-        for a in data.get("annotations", []):
-            annotations.append(Annotation(
-                ann_id=a["ann_id"],
-                type=a.get("type", "rect"),
-                label=a.get("label", "object"),
-                coords=list(a.get("coords", [])),
-                text=a.get("text", "") or "",
-                producer=a.get("producer", PRODUCER_MANUAL),
-                confidence=a.get("confidence"),
-                locked=a.get("locked", False),
-                meta=a.get("meta", {}),
-            ))
+    def _dict_to_annotation(a: dict) -> Annotation:
+        return Annotation(
+            ann_id=a.get("ann_id", ""),
+            type=a.get("type", "rect"),
+            label=a.get("label", "object"),
+            coords=list(a.get("coords", []) or []),
+            text=a.get("text", "") or "",
+            producer=a.get("producer", PRODUCER_MANUAL),
+            confidence=a.get("confidence"),
+            locked=bool(a.get("locked", False)),
+            meta=dict(a.get("meta", {}) or {}),
+        )
+
+    @classmethod
+    def _dict_to_sample(cls, data: dict) -> Sample:
+        has_anns = "annotations" in data
+        annotations = (
+            [cls._dict_to_annotation(a) for a in (data.get("annotations") or [])]
+            if has_anns else []
+        )
         return Sample(
             path=data["path"],
-            sample_id=data["sample_id"],
-            db_id=data["id"],
-            width=data.get("width", 0),
-            height=data.get("height", 0),
+            sample_id=data.get("sample_id", data["path"]),
+            db_id=int(data.get("id", 0) or 0),
+            width=int(data.get("width", 0) or 0),
+            height=int(data.get("height", 0) or 0),
             parent_id=data.get("parent_id", ""),
             annotations=annotations,
             status=data.get("status", "pending"),
-            meta=data.get("meta", {}),
+            meta=dict(data.get("meta", {}) or {}),
+            annotations_loaded=has_anns,
+            annotation_count=(
+                len(annotations) if has_anns
+                else int(data.get("annotation_count", 0) or 0)
+            ),
         )
 
-    def refresh_from_api(self) -> None:
-        self._load_samples_from_api()
+    def _current_db_id(self) -> int:
+        if 0 <= self.current_index < len(self.samples):
+            return self.samples[self.current_index].db_id
+        return 0
+
+    def _touch_detail(self, sample: Sample) -> None:
+        if not sample.db_id:
+            return
+        self._detail_order[sample.db_id] = None
+        self._detail_order.move_to_end(sample.db_id)
+        while len(self._detail_order) > _DETAIL_CACHE_MAX:
+            if len(self._detail_order) <= 1:
+                break
+            old_id, _ = self._detail_order.popitem(last=False)
+            if old_id == self._current_db_id():
+                self._detail_order[old_id] = None
+                continue
+            idx = self._db_id_to_index.get(old_id)
+            if idx is not None:
+                old = self.samples[idx]
+                if old.annotations_loaded:
+                    old.annotation_count = len(old.annotations)
+                    old.annotations = []
+                    old.annotations_loaded = False
+            self._undo_stacks.pop(old_id, None)
+
+    def _apply_detail(self, sample: Sample, data: dict) -> None:
+        has_anns = "annotations" in data
+        incoming_w = int(data.get("width", 0) or 0)
+        incoming_h = int(data.get("height", 0) or 0)
+        if incoming_w > 0 and incoming_h > 0:
+            sample.width, sample.height = incoming_w, incoming_h
+        sample.path = data.get("path", sample.path)
+        sample.sample_id = data.get("sample_id", sample.sample_id)
+        sample.parent_id = data.get("parent_id", sample.parent_id)
+        sample.status = data.get("status", sample.status)
+        sample.meta = dict(data.get("meta", {}) or {})
+        if has_anns:
+            anns = [self._dict_to_annotation(a) for a in (data.get("annotations") or [])]
+            sample.annotations = anns
+            sample.annotations_loaded = True
+            sample.annotation_count = len(anns)
+        self._touch_detail(sample)
+
+    def _ensure_details(self, ids: List[int]) -> None:
+        if not ids:
+            return
+        try:
+            rows = self.api.get_samples_details(ids) or []
+        except Exception:  # noqa: BLE001 - 网络异常时保留未加载状态
+            return
+        by_id = {int(r.get("id", 0) or 0): r for r in rows}
+        for sid in ids:
+            data = by_id.get(sid)
+            if not data:
+                continue
+            idx = self._db_id_to_index.get(sid)
+            if idx is None:
+                continue
+            self._apply_detail(self.samples[idx], data)
+
+    def ensure_sample_loaded(self, sample: Optional[Sample]) -> Optional[Sample]:
+        if sample is None or sample.db_id <= 0 or sample.annotations_loaded:
+            return sample
+        self._ensure_details([sample.db_id])
+        return sample
+
+    def ensure_loaded(self, samples: Iterable[Sample]) -> None:
+        ids: List[int] = []
+        seen = set()
+        for sm in samples:
+            if sm is None or not sm.db_id or sm.annotations_loaded:
+                continue
+            if sm.db_id in seen:
+                continue
+            seen.add(sm.db_id)
+            ids.append(sm.db_id)
+        if ids:
+            self._ensure_details(ids)
+
+    def ensure_indices_loaded(self, indices: Iterable[int]) -> None:
+        wanted = [
+            self.samples[i] for i in indices if 0 <= i < len(self.samples)
+        ]
+        self.ensure_loaded(wanted)
+
+    def refresh_from_api(self, preserve_current: bool = True) -> None:
+        self.flush_pending()
+        current_path = None
+        if preserve_current and 0 <= self.current_index < len(self.samples):
+            current_path = self.samples[self.current_index].path
+        self._load_labels_from_api()
+        self._load_samples_from_api(preserve_path=current_path)
+        self._load_label_stats()
 
     # ------------------------------------------------------------------ #
     # 数据源
@@ -117,14 +284,17 @@ class RuntimeSession:
     def load_folder(self, folder: str, recursive: bool = True) -> List[Sample]:
         if not self.project_id:
             return []
+        self.flush_pending()
         self.folder = folder
-        results = self.api.scan_folder(self.project_id, folder, recursive)
+        self.api.scan_folder(self.project_id, folder, recursive)
         self._load_samples_from_api()
+        self._load_label_stats()
         return self.samples
 
     def add_files(self, paths: List[str]) -> List[Sample]:
         if not self.project_id:
             return []
+        self.flush_pending()
         existing_paths = {s.path for s in self.samples}
         new_paths = [p for p in paths if p not in existing_paths]
         if new_paths:
@@ -132,7 +302,11 @@ class RuntimeSession:
                 f"/api/projects/{self.project_id}/samples/batch",
                 {"paths": new_paths},
             )
-        self._load_samples_from_api()
+        current_path = None
+        if 0 <= self.current_index < len(self.samples):
+            current_path = self.samples[self.current_index].path
+        self._load_samples_from_api(preserve_path=current_path)
+        self._load_label_stats()
         return self.samples
 
     # ------------------------------------------------------------------ #
@@ -144,7 +318,10 @@ class RuntimeSession:
 
     def current(self) -> Optional[Sample]:
         if 0 <= self.current_index < len(self.samples):
-            return self.samples[self.current_index]
+            sample = self.samples[self.current_index]
+            if not sample.annotations_loaded:
+                self.ensure_sample_loaded(sample)
+            return sample
         return None
 
     def set_current_by_index(self, index: int) -> bool:
@@ -170,10 +347,14 @@ class RuntimeSession:
         return True
 
     def has_manual(self, sample: Sample) -> bool:
-        return len(sample.manual_annotations()) > 0
+        if sample is None:
+            return False
+        if sample.annotations_loaded:
+            return len(sample.manual_annotations()) > 0
+        return sample.status == "labeled"
 
     # ------------------------------------------------------------------ #
-    # 类别
+    # 类别与统计
     # ------------------------------------------------------------------ #
     def observe_labels(self, labels) -> bool:
         changed = False
@@ -181,20 +362,25 @@ class RuntimeSession:
             lb = str(lb).strip()
             if lb and lb not in self.labels:
                 self.labels.append(lb)
+                self._label_counts.setdefault(lb, 0)
                 changed = True
         return changed
 
     def collect_labels(self) -> None:
         for s in self.samples:
+            if not s.annotations_loaded:
+                continue
             for a in s.annotations:
                 if a.label and a.label not in self.labels:
                     self.labels.append(a.label)
+                    self._label_counts.setdefault(a.label, 0)
 
     def add_label(self, name: str) -> bool:
         name = str(name).strip()
         if not name or name in self.labels:
             return False
         self.labels.append(name)
+        self._label_counts.setdefault(name, 0)
         if self.project_id:
             try:
                 self.api.add_project_label(self.project_id, name)
@@ -208,27 +394,244 @@ class RuntimeSession:
             return
         if name not in self.labels:
             self.add_label(name)
+        self._label_counts.setdefault(name, 0)
+
+    def label_usage(self, name: str) -> int:
+        return int(self._label_counts.get(name, 0) or 0)
+
+    def label_usages(self) -> Dict[str, int]:
+        counts = {lb: int(self._label_counts.get(lb, 0) or 0) for lb in self.labels}
+        for lb, cnt in self._label_counts.items():
+            if lb not in counts:
+                counts[lb] = int(cnt or 0)
+        return counts
+
+    def indices_with_label(self, label: str) -> List[int]:
+        label = str(label or "").strip()
+        if not label:
+            return list(range(len(self.samples)))
+        cached = self._label_indices.get(label)
+        if cached is not None:
+            return list(cached)
+        if self.project_id:
+            try:
+                rows = self.api.list_samples(self.project_id, label=label) or []
+                indices: List[int] = []
+                seen = set()
+                for row in rows:
+                    idx = self._db_id_to_index.get(int(row.get("id", 0) or 0))
+                    if idx is not None and idx not in seen:
+                        seen.add(idx)
+                        indices.append(idx)
+                indices.sort()
+                self._label_indices[label] = indices
+                return list(indices)
+            except Exception:  # noqa: BLE001
+                pass
+        indices = [
+            i for i, sm in enumerate(self.samples)
+            if sm.annotations_loaded
+            and any(a.label == label for a in sm.annotations)
+        ]
+        self._label_indices[label] = indices
+        return list(indices)
+
+    def _invalidate_label_indices(self) -> None:
+        self._label_indices.clear()
 
     def remove_label(self, name: str, purge: bool = True) -> int:
         name = str(name).strip()
-        if name in self.labels:
-            self.labels.remove(name)
+        self.flush_pending()
+        resp: dict = {}
         if self.project_id:
             try:
-                self.api.delete_project_label(self.project_id, name, purge=purge)
+                resp = self.api.delete_project_label(
+                    self.project_id, name, purge=purge
+                ) or {}
             except Exception:  # noqa: BLE001
-                pass
-        removed = 0
-        if purge:
-            for s in self.samples:
-                to_remove = [a for a in s.annotations if a.label == name]
-                for a in to_remove:
-                    s.remove_annotation(a)
-                    removed += 1
+                resp = {}
+        if name in self.labels:
+            self.labels.remove(name)
+        self._label_counts.pop(name, None)
+        removed = int(resp.get("removed_annotations", 0) or 0)
+        if purge and resp:
+            current_path = None
+            if 0 <= self.current_index < len(self.samples):
+                current_path = self.samples[self.current_index].path
+            self._undo_stacks.clear()
+            self._load_samples_from_api(preserve_path=current_path)
+            self._load_label_stats()
+        else:
+            self._invalidate_label_indices()
         return removed
 
     # ------------------------------------------------------------------ #
-    # 标注操作（本地缓存 + API 同步）
+    # 标注快照 / 本地变更 / 增量同步
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _snapshot(anns: Iterable[Annotation]) -> List[dict]:
+        return [a.to_dict() for a in anns]
+
+    @staticmethod
+    def _anns_from_snapshot(snap: List[dict]) -> List[Annotation]:
+        return [Annotation.from_dict(d) for d in snap]
+
+    def _set_local(
+        self,
+        sample: Sample,
+        new_anns: List[Annotation],
+        queue_delta: bool = True,
+    ) -> None:
+        before_snap = (
+            self._snapshot(sample.annotations) if sample.annotations_loaded else []
+        )
+        after_snap = self._snapshot(new_anns)
+        sample.annotations = list(new_anns)
+        sample.annotations_loaded = True
+        sample.annotation_count = len(new_anns)
+        has_manual = any(a.producer == PRODUCER_MANUAL for a in new_anns)
+        if has_manual:
+            if sample.status == "pending":
+                sample.status = "labeled"
+        elif sample.status == "labeled":
+            sample.status = "pending"
+        self._adjust_label_counts(before_snap, after_snap)
+        self._touch_detail(sample)
+        self._invalidate_label_indices()
+        if queue_delta and sample.db_id:
+            self._queue_diff(sample.db_id, before_snap, after_snap)
+
+    def _adjust_label_counts(self, before_snap: List[dict], after_snap: List[dict]) -> None:
+        before = Counter(str(d.get("label", "")) for d in before_snap)
+        after = Counter(str(d.get("label", "")) for d in after_snap)
+        for lb in set(before) | set(after):
+            if not lb:
+                continue
+            delta = after.get(lb, 0) - before.get(lb, 0)
+            if not delta:
+                continue
+            self._label_counts[lb] = max(
+                0, int(self._label_counts.get(lb, 0) or 0) + delta
+            )
+
+    def _queue_diff(
+        self,
+        sample_id: int,
+        before_snap: List[dict],
+        after_snap: List[dict],
+    ) -> None:
+        before_map = {d["ann_id"]: d for d in before_snap}
+        after_map = {d["ann_id"]: d for d in after_snap}
+        for ann_id in before_map:
+            if ann_id not in after_map:
+                self.sync_queue.queue_delete(sample_id, ann_id)
+        for ann_id, data in after_map.items():
+            if before_map.get(ann_id) != data:
+                self.sync_queue.queue_upsert(sample_id, data)
+
+    def _mutate_sample(
+        self,
+        sample: Sample,
+        new_anns: List[Annotation],
+        action: str,
+    ) -> bool:
+        if sample is None or not sample.db_id:
+            return False
+        self.ensure_sample_loaded(sample)
+        before = self._snapshot(sample.annotations)
+        after_anns = list(new_anns)
+        after = self._snapshot(after_anns)
+        if before == after:
+            return False
+        self._set_local(sample, after_anns, queue_delta=True)
+        stack = self._undo_stacks.setdefault(sample.db_id, UndoStack())
+        stack.push(
+            action,
+            before,
+            after,
+            lambda snap, sm=sample: self._restore_snapshot(sm, snap),
+        )
+        return True
+
+    def _restore_snapshot(self, sample: Sample, snap: List[dict]) -> None:
+        if sample is None or not sample.db_id:
+            return
+        current = self._snapshot(sample.annotations)
+        target_anns = self._anns_from_snapshot(snap)
+        target = self._snapshot(target_anns)
+        if current == target:
+            return
+        self._set_local(sample, target_anns, queue_delta=True)
+
+    # ------------------------------------------------------------------ #
+    # 撤销 / 重做
+    # ------------------------------------------------------------------ #
+    def can_undo(self, sample: Optional[Sample] = None) -> bool:
+        sample = sample or self.current()
+        if sample is None:
+            return False
+        stack = self._undo_stacks.get(sample.db_id)
+        return bool(stack and stack.can_undo())
+
+    def can_redo(self, sample: Optional[Sample] = None) -> bool:
+        sample = sample or self.current()
+        if sample is None:
+            return False
+        stack = self._undo_stacks.get(sample.db_id)
+        return bool(stack and stack.can_redo())
+
+    def undo(self, sample: Optional[Sample] = None) -> Optional[str]:
+        sample = sample or self.current()
+        if sample is None:
+            return None
+        if not sample.annotations_loaded:
+            self.ensure_sample_loaded(sample)
+        stack = self._undo_stacks.get(sample.db_id)
+        if stack is None or not stack.can_undo():
+            return None
+        return stack.undo()
+
+    def redo(self, sample: Optional[Sample] = None) -> Optional[str]:
+        sample = sample or self.current()
+        if sample is None:
+            return None
+        if not sample.annotations_loaded:
+            self.ensure_sample_loaded(sample)
+        stack = self._undo_stacks.get(sample.db_id)
+        if stack is None or not stack.can_redo():
+            return None
+        return stack.redo()
+
+    # ------------------------------------------------------------------ #
+    # 同步队列控制与失败回滚
+    # ------------------------------------------------------------------ #
+    def flush_pending(self) -> None:
+        self.sync_queue.flush()
+
+    def discard_pending(self) -> None:
+        self.sync_queue.clear()
+
+    def has_pending_sync(self) -> bool:
+        return self.sync_queue.has_pending()
+
+    def _on_sync_failure(self, sample_id: int, _exc: Exception) -> None:
+        idx = self._db_id_to_index.get(sample_id)
+        if idx is not None:
+            sample = self.samples[idx]
+            try:
+                data = self.api.get_sample(sample_id)
+                self._apply_detail(sample, data)
+            except Exception:  # noqa: BLE001
+                sample.annotations = []
+                sample.annotations_loaded = False
+                sample.annotation_count = 0
+            self._undo_stacks.pop(sample_id, None)
+        self._invalidate_label_indices()
+        self._load_label_stats()
+        self.sig_reloaded.emit()
+
+    # ------------------------------------------------------------------ #
+    # 标注操作（本地缓存 + 增量同步）
     # ------------------------------------------------------------------ #
     def add_manual(self, sample: Sample, label: str, rect: tuple) -> Annotation:
         return self.add_manual_annotation(
@@ -243,21 +646,13 @@ class RuntimeSession:
         ann_type: str = "rect",
         text: str = "",
     ) -> Annotation:
+        self.ensure_sample_loaded(sample)
         ann = Annotation.new(
             label=label, coords=list(coords), producer=PRODUCER_MANUAL,
             ann_type=ann_type, text=text or "",
         )
-        data = self.api.create_annotation(
-            sample.db_id,
-            label=label,
-            coords=list(coords),
-            ann_type=ann_type,
-            text=text or "",
-            producer=PRODUCER_MANUAL,
-        )
-        ann.ann_id = data.get("ann_id", ann.ann_id)
-        sample.add_annotation(ann)
-        sample.status = "labeled"  # 后端创建标注时已同步更新状态，无需再发请求
+        new_anns = list(sample.annotations) + [ann]
+        self._mutate_sample(sample, new_anns, f"添加「{label}」")
         self._ensure_label_persisted(label)
         return ann
 
@@ -279,16 +674,41 @@ class RuntimeSession:
             meta={"ts": ""},
         )
         sample.add_annotation(ann)
+        sample.annotation_count = len(sample.annotations)
         return ann
 
-    def delete_annotation(self, sample: Sample, ann: Annotation) -> None:
-        if ann.producer == PRODUCER_MANUAL:
-            self.api.delete_annotation(ann.ann_id)
-            sample.remove_annotation(ann)
-            if not sample.manual_annotations():
-                sample.status = "pending"  # 后端删除标注时已同步更新状态
+    def delete_annotation(self, sample: Sample, ann: Annotation) -> bool:
+        if ann is None or ann.producer != PRODUCER_MANUAL:
+            return False
+        self.ensure_sample_loaded(sample)
+        new_anns = [a for a in sample.annotations if a.ann_id != ann.ann_id]
+        return self._mutate_sample(sample, new_anns, f"删除「{ann.label}」")
 
     def clear_auto(self, sample: Sample, prefix: str) -> int:
-        count = sample.clear_producer(prefix)
-        self.api.clear_annotations(sample.db_id, producer=prefix)
-        return count
+        self.ensure_sample_loaded(sample)
+        before = len(sample.annotations)
+        new_anns = [
+            a for a in sample.annotations
+            if not (a.producer == prefix or a.producer.startswith(prefix))
+        ]
+        removed = before - len(new_anns)
+        if removed:
+            self._mutate_sample(sample, new_anns, "清除 AI 标注")
+        return removed
+
+    def clear_auto_all(self, prefix: str) -> int:
+        if not self.project_id:
+            return 0
+        self.flush_pending()
+        ok = True
+        try:
+            resp = self.api.clear_project_annotations(
+                self.project_id, producer=prefix
+            ) or {}
+        except Exception:  # noqa: BLE001
+            ok = False
+            resp = {}
+        cleared = int(resp.get("cleared", 0) or 0)
+        if ok:
+            self.refresh_from_api(preserve_current=True)
+        return cleared

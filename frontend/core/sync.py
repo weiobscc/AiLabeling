@@ -1,7 +1,8 @@
 """自动同步队列：合并高频修改、防抖后统一提交后端。"""
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List
+import time
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
@@ -48,3 +49,96 @@ class SyncQueue(QObject):
 
     def pending_keys(self) -> List[str]:
         return list(self._pending.keys())
+
+
+class AnnotationSyncQueue(QObject):
+    """标注增量同步队列：按样本合并 upsert/delete，防抖提交 batch 接口。"""
+
+    sig_status = pyqtSignal(str)  # 状态栏保存状态
+    sig_error = pyqtSignal(str)
+
+    def __init__(
+        self,
+        api,
+        parent=None,
+        delay_ms: int = 280,
+        on_failure: Optional[Callable[[int, Exception], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._api = api
+        self._delay_ms = delay_ms
+        self._on_failure = on_failure
+        self._upserts: Dict[int, Dict[str, dict]] = {}
+        self._deletes: Dict[int, Set[str]] = {}
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.flush)
+        self._flushing = False
+
+    def queue_upsert(self, sample_id: int, item: dict) -> None:
+        if not sample_id:
+            return
+        ann_id = str(item.get("ann_id") or "")
+        if not ann_id:
+            return
+        self._upserts.setdefault(sample_id, {})[ann_id] = dict(item)
+        self._deletes.setdefault(sample_id, set()).discard(ann_id)
+        self._touch()
+
+    def queue_delete(self, sample_id: int, ann_id: str) -> None:
+        if not sample_id or not ann_id:
+            return
+        ann_id = str(ann_id)
+        self._deletes.setdefault(sample_id, set()).add(ann_id)
+        self._upserts.get(sample_id, {}).pop(ann_id, None)
+        self._touch()
+
+    def _touch(self) -> None:
+        self.sig_status.emit("保存中…")
+        if not self._timer.isActive():
+            self._timer.start(self._delay_ms)
+
+    def has_pending(self) -> bool:
+        return bool(self._upserts or self._deletes)
+
+    def clear(self) -> None:
+        self._timer.stop()
+        self._upserts.clear()
+        self._deletes.clear()
+
+    def flush(self) -> None:
+        if self._flushing:
+            return
+        if not self.has_pending():
+            return
+        self._flushing = True
+        upserts = self._upserts
+        deletes = self._deletes
+        self._upserts = {}
+        self._deletes = {}
+        self._timer.stop()
+        errors: List[str] = []
+        try:
+            for sample_id in sorted(set(upserts) | set(deletes)):
+                up_list = list(upserts.get(sample_id, {}).values())
+                del_list = sorted(deletes.get(sample_id, set()))
+                if not up_list and not del_list:
+                    continue
+                try:
+                    self._api.batch_annotations(
+                        sample_id, upsert=up_list, delete=del_list
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"样本 #{sample_id}: {exc}")
+                    if self._on_failure is not None:
+                        try:
+                            self._on_failure(sample_id, exc)
+                        except Exception:  # noqa: BLE001
+                            pass
+        finally:
+            self._flushing = False
+        if errors:
+            self.sig_status.emit("保存失败，已回滚")
+            self.sig_error.emit("标注同步失败：" + "；".join(errors))
+        else:
+            self.sig_status.emit("已保存 " + time.strftime("%H:%M:%S"))

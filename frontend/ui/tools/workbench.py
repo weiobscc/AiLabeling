@@ -417,10 +417,7 @@ class AnnotationWorkbench(QWidget):
         self.ws.message(f"已新建标签「{name}」", 2000)
 
     def _on_delete_label(self, name: str) -> None:
-        usage = sum(
-            1 for s in self.session.samples
-            for a in s.annotations if a.label == name
-        )
+        usage = self._label_usage(name)
         if usage > 0:
             ret = QMessageBox.question(
                 self,
@@ -438,16 +435,29 @@ class AnnotationWorkbench(QWidget):
         self.ws.message(f"已删除标签「{name}」{tail}", 2500)
 
     def _label_usages(self) -> Dict[str, int]:
-        wanted = set(self.session.labels)
-        counts: Dict[str, int] = {lb: 0 for lb in wanted}
-        for s in self.session.samples:
-            for a in s.annotations:
-                if a.label in wanted:
-                    counts[a.label] += 1
-        return counts
+        return self.session.label_usages()
 
     def _label_usage(self, name: str) -> int:
-        return self._label_usages().get(name, 0)
+        return self.session.label_usage(name)
+
+    # ------------------------------------------------------------------ #
+    # 撤销 / 重做
+    # ------------------------------------------------------------------ #
+    def _do_undo(self) -> None:
+        label = self.session.undo()
+        if label:
+            self.ws.refresh_all()
+            self.ws.message(f"已撤销：{label}", 1500)
+        else:
+            self.ws.message("没有可撤销的操作", 1500)
+
+    def _do_redo(self) -> None:
+        label = self.session.redo()
+        if label:
+            self.ws.refresh_all()
+            self.ws.message(f"已重做：{label}", 1500)
+        else:
+            self.ws.message("没有可重做的操作", 1500)
 
     def refresh_label_list(self) -> None:
         """重建「标签管理」列表（会话标签 + 用量 + 删除按钮）。"""
@@ -527,6 +537,10 @@ class AnnotationWorkbench(QWidget):
             canvas.installEventFilter(self)
             if hasattr(canvas, "sig_zoom_changed"):
                 canvas.sig_zoom_changed.connect(self.set_zoom)
+            if hasattr(canvas, "sig_undo"):
+                canvas.sig_undo.connect(self._do_undo)
+            if hasattr(canvas, "sig_redo"):
+                canvas.sig_redo.connect(self._do_redo)
             if hasattr(canvas, "set_tool"):
                 canvas.set_tool(self.active_tool)
             self.rail.show()

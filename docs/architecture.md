@@ -1,12 +1,12 @@
 # AiLabeling 架构文档
 
-> 更新时间：2026-12-24
+> 更新时间：2026-12-27
 
 ## 1. 项目概述
 
 AiLabeling 是一个**前后端分离**的通用图片标注、预处理与训练数据准备工具，覆盖 YOLO 检测/实例分割与 PaddleOCR 标注，可导出标准 YOLO / COCO / PaddleOCR 数据集。
 
-- **后端**：FastAPI REST API + SQLAlchemy + SQLite（`backend/data/ailabeling.db`）
+- **后端**：FastAPI REST API + SQLAlchemy + SQLite（`backend/data/ailabeling.db`，启动时自动创建/迁移，不纳入 Git）
 - **前端**：PyQt6 桌面客户端
 - **通信**：HTTP（httpx，`trust_env=False`），默认地址 `http://127.0.0.1:8100`
 - **依赖环境**：`envmanger/` 按环境隔离 `site-packages/`，Python 3.14 直接运行，无需 `.venv`
@@ -20,37 +20,38 @@ AiLabeling/
 │
 ├── backend/                              # FastAPI 后端
 │   ├── main.py                           # 入口：创建 app、路由、JobWorker 生命周期、argparse 启动
-│   ├── database.py                       # SQLAlchemy 引擎 + SessionLocal + 轻量迁移
-│   ├── models.py                         # ORM 模型（6 张表）
+│   ├── database.py                       # SQLAlchemy 引擎 + SessionLocal + 字段/索引轻量迁移
+│   ├── models.py                         # ORM 模型（6 张表）与 ann_id 生成
 │   ├── schemas.py                        # Pydantic 请求/响应模型
 │   ├── tools_registry.py                 # ★ 节点/工具定义 —— 单一数据源
 │   ├── routers/
-│   │   ├── projects.py                   # 项目 CRUD、标签管理、pipeline 保存
-│   │   ├── samples.py                    # 样本扫描/列表/更新/删除、标注增删与批量同步
+│   │   ├── projects.py                   # 项目 CRUD、标签与统计、pipeline、项目目录删除
+│   │   ├── samples.py                    # 轻量样本索引/批量详情、标注增删与幂等批量同步
 │   │   ├── preprocess.py                 # 传统预处理执行
 │   │   ├── detection.py                  # YOLO / PaddleOCR 推理（当前 Mock 引擎）
 │   │   ├── export.py                     # 数据集导出路由、PaddleOCR 导出、数据集扫描
 │   │   ├── jobs.py                       # 训练池任务列表/创建/取消
 │   │   └── tools.py                      # 工具注册表 API
 │   ├── services/
-│   │   ├── project_service.py            # 项目目录骨架与根目录解析
+│   │   ├── project_service.py            # 项目目录骨架、根目录解析与安全目录删除
 │   │   ├── pipeline_service.py           # pipeline_json 校验与默认参数补齐
 │   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链
 │   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射
 │   │   └── job_service.py                # 单 worker 训练队列
 │   └── data/
-│       └── ailabeling.db                 # 本地 SQLite 运行数据
+│       └── ailabeling.db                 # 本地 SQLite 运行数据（.gitignore，启动自动创建/迁移）
 │
 ├── frontend/                             # PyQt6 前端
 │   ├── main.py                           # 入口：QApplication + MainWindow
 │   ├── api_client.py                     # ★ httpx HTTP 客户端
 │   ├── schema.py                         # dataclass（Sample, Annotation）
-│   ├── session.py                        # ★ RuntimeSession（样本/标注缓存 + API 代理）
+│   ├── session.py                        # ★ RuntimeSession（轻量索引 + 详情 LRU + 撤销/同步）
 │   ├── project_manager.py                # 项目 CRUD 代理
 │   ├── tools_registry.py                 # 工具缓存与离线 fallback
 │   ├── core/
 │   │   ├── store.py                      # 轻量响应式 Store
-│   │   └── sync.py                       # SyncQueue 防抖同步队列
+│   │   ├── sync.py                       # SyncQueue + AnnotationSyncQueue 防抖同步队列
+│   │   └── undo.py                       # 按样本快照撤销/重做栈
 │   └── ui/
 │       ├── main/
 │       │   ├── main_window.py            # ★ 主窗口：项目切换、流程面板、同步队列
@@ -85,7 +86,9 @@ AiLabeling/
 │
 ├── tests/
 │   ├── test_e2e.py                       # 端到端 API 测试（68 条）
-│   └── test_new_features.py              # 新功能测试（56 条）
+│   ├── test_new_features.py              # 新功能测试（56 条）
+│   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
+│   └── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚测试（31 条）
 │
 ├── docs/
 │   ├── architecture.md                   # 本文档
@@ -125,6 +128,17 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | `annotations.locked` | AI 标注默认锁定，避免人工误删 |
 | `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/output_dir` |
 
+### 3.3 索引与迁移
+
+| 索引 | 作用 |
+|------|------|
+| `samples.project_id`（`ix_samples_project_id`） | 项目样本列表/过滤/分页 |
+| `annotations.sample_id`（`ix_annotations_sample_id`） | 标注计数与样本详情加载 |
+| `annotations.ann_id`（`ix_annotations_ann_id`，UNIQUE） | 幂等批量同步与按 ann_id 删除 |
+
+- 启动时 `init_db()` 依次执行 `create_all → _migrate_columns → _migrate_indexes`：旧库自动补齐缺失字段与索引；若旧库存在重复 `ann_id`，先去重再建立唯一索引。
+- `backend/data/*.db` 及其 journal/wal/shm 文件均为本地运行数据，已加入 `.gitignore` 并不纳入 Git；首次启动会自动创建，删除后重启即初始化空库。
+
 ---
 
 ## 4. 核心设计原则
@@ -134,8 +148,9 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | **单一数据源** | 节点/工具、参数 schema、依赖环境均在 `backend/tools_registry.py`；前端启动同步，离线使用 fallback |
 | **数据驱动界面** | pipeline 节点参数驱动右侧面板/流程节点；schema_form 按注册表生成表单 |
 | **前后端分离** | 所有读写经 HTTP API；前端 `RuntimeSession` 做轻量缓存 |
-| **自动同步** | 流程参数改动经 `SyncQueue` 300ms 防抖写回；标注增删单次请求完成（后端同时更新样本状态） |
-| **懒加载** | 样本列表轻量加载元数据；缩略图按可视宽度分页加载并按目标尺寸解码；图片尺寸按需读取 |
+| **自动同步** | 流程参数改动经 `SyncQueue` 300ms 防抖写回；标注编辑本地优先，经 `AnnotationSyncQueue` 280ms 防抖合并为 batch upsert/delete，携带幂等 `ann_id` |
+| **撤销/重做** | 按样本保存快照栈，`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做；撤销/重做同样生成增量同步；同步失败回滚到后端状态并提示 |
+| **懒加载** | 样本列表仅返回轻量索引（`id/path/name/width/height/status/annotation_count`），标注详情按当前样本/当前页批量加载并做 LRU 缓存；缩略图分页懒加载并按目标尺寸解码 |
 | **缓存优先** | 画布缓存最近图片（同路径刷新不重解码）；所有样本条共享缩略图 LRU 缓存 |
 | **坐标系约定** | 标注统一存原图坐标；导出预处理图时由预处理链仿射变换映射到结果图坐标 |
 | **环境隔离** | 各环境独立 `site-packages`，通过 `envmanger` 注入 `sys.path` |
@@ -159,21 +174,24 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 |------|------|------|
 | GET | `/api/projects` | 项目列表 |
 | POST | `/api/projects` | 创建项目（支持自定义 `root_dir` 并创建目录骨架） |
-| GET/PUT/DELETE | `/api/projects/{id}` | 项目详情/更新/删除 |
+| GET/PUT/DELETE | `/api/projects/{id}` | 项目详情/更新/删除；DELETE 支持 `delete_files=false`（默认，保留本地目录）/`true`（经安全校验后删除 `root_dir`） |
 | GET/PUT | `/api/projects/{id}/pipeline` | 读取/保存规范化流程 |
 | GET/POST | `/api/projects/{id}/labels` | 标签列表/新增 |
+| GET | `/api/projects/{id}/label-stats` | 各标签标注数量统计 |
 | DELETE | `/api/projects/{id}/labels/{name}?purge=true` | 删除标签并可选清理关联标注 |
+| DELETE | `/api/projects/{id}/annotations/clear?producer=` | 按 producer 前缀清理项目级 AI 标注 |
 
 ### 5.3 样本 / 标注
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| GET | `/api/projects/{id}/samples` | 样本列表（含标注） |
-| POST | `/api/projects/{id}/samples/scan` | 扫描文件夹入库 |
-| POST | `/api/projects/{id}/samples/batch` | 批量添加样本 |
-| GET/PUT/DELETE | `/api/samples/{id}` | 单个样本读写/删除 |
-| GET/POST | `/api/samples/{id}/annotations` | 标注列表/创建（后端同步刷新样本状态） |
-| POST | `/api/samples/{id}/annotations/batch` | 标注增量同步（upsert/delete） |
+| GET | `/api/projects/{id}/samples` | 轻量样本列表（不含标注正文），支持 `offset/limit/status/label` |
+| POST | `/api/projects/{id}/samples/scan` | 扫描文件夹入库（返回轻量列表） |
+| POST | `/api/projects/{id}/samples/batch` | 批量添加样本（返回轻量列表） |
+| POST | `/api/samples/details` | 按样本 ID 批量获取详情（含 annotations），供当前页详情缓存 |
+| GET/PUT/DELETE | `/api/samples/{id}` | 单个样本详情读写/删除 |
+| GET/POST | `/api/samples/{id}/annotations` | 标注列表（支持 `producer/offset/limit`）/创建（后端同步刷新样本状态） |
+| POST | `/api/samples/{id}/annotations/batch` | 幂等增量同步：按 `ann_id` upsert/delete，返回样本最新标注 |
 | DELETE | `/api/annotations/{ann_id}` | 删除标注 |
 | DELETE | `/api/samples/{id}/annotations/clear` | 清空样本标注（按 producer） |
 
@@ -188,7 +206,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`） |
+| GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`；PaddleOCR 含 `texts` 统计） |
 | POST | `/api/export/dataset` | 导出 YOLO/COCO 数据集（`/api/export/yolo` 兼容别名） |
 | POST | `/api/export/paddleocr` | 导出 PaddleOCR det/rec 数据集 |
 | GET | `/api/export/datasets/{project_id}` | 扫描项目 datasets 下的数据集与 manifest |
@@ -262,13 +280,14 @@ coco_det|coco_seg/
 
 - 左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、流程节点视图；
 - 右侧 `FlowWorkspace`：按节点 `kind/page` 路由到对应工具页；
-- 底部状态栏：流程/标注操作消息、同步状态。
+- 底部状态栏：流程/标注操作消息、标注保存状态（保存中/已保存时间/保存失败已回滚）；
+- 项目管理菜单：`打开项目目录` 打开 `project.root_dir`；`删除当前项目…` 二次确认并选择保留或同时删除本地目录（删除目录前后端做保护路径校验）。
 
 ### 7.2 标注工作台（`AnnotationWorkbench`）
 
 - **公共工具面板**：悬浮在画布顶部、背景透明，使用 Font Awesome 7 轮廓图标（本地 SVG 渲染，支持正常/悬停/选中/禁用配色），可折叠/展开；
 - **公共工具集**：`select / rect / quad / polygon / brush / eraser`，各页面通过 `enabled_tool_ids` 声明启用项，未启用项灰色禁用；
-- **画布工具**：拖拽矩形、四点 OCR 框、逐点多边形（双击/点击起点/Enter 完成）、手绘多边形画笔、点击/双击/Delete 删除、橡皮擦；
+- **画布工具**：拖拽矩形、四点 OCR 框、逐点多边形（双击/点击起点/Enter 完成）、手绘多边形画笔、点击/双击/Delete 删除、橡皮擦；`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做；
 - **右侧停靠面板**：`标签管理` 公共 Tab（非标注工具可隐藏）+ 各工具专属 Tab；整体可收起/展开，宽度按布局挤压画布；
 - **画布行为**：面板折叠/展开、窗口缩放时图片保持居中；自动适应状态重新适配，手动缩放状态保持倍率居中；同路径刷新不重解码并保留缩放。
 
@@ -277,8 +296,10 @@ coco_det|coco_seg/
 - 切图仅刷新当前可见页面，不刷新隐藏页面；
 - 同页切图只更新缩略图高亮/文字，不重建列表；
 - 样本缩略图共享 LRU 缓存，使用 `QImageReader` 按目标尺寸解码；
-- 标签用量一次遍历统计，类别下拉仅在标签集合变化时刷新；
-- 绘制/删除标注只发一次创建/删除请求，前端只做单次页面刷新。
+- `RuntimeSession` 仅保存轻量样本索引，当前样本/当前页通过 `/api/samples/details` 批量补全标注并做 LRU 缓存（上限 64）；
+- 标签过滤走轻量列表 `label` 参数，标签用量统计走 `/label-stats`，避免遍历全部样本标注；
+- 标注增删改本地即时生效，经 `AnnotationSyncQueue` 合并防抖后提交 batch 接口；同步失败自动重新拉取样本并回滚本地状态与撤销栈；
+- 绘制/删除标注只做单次页面刷新。
 
 ---
 
@@ -323,11 +344,20 @@ python -m backend.main --host 127.0.0.1 --port 8100 --reload
 python -m frontend.main
 ```
 
-### 9.4 运行测试
+### 9.4 数据库初始化与迁移
+
+- SQLite 数据库文件为 `backend/data/ailabeling.db`（本地运行数据，不纳入 Git；`backend/data/*.db*` 已忽略）。
+- 后端启动时自动执行 `init_db()`：建表、补充旧库缺失字段、建立/修正索引，无需手工脚本。
+- 如需重置本地数据，停止后端后删除 `backend/data/ailabeling.db` 再启动即可自动重建。
+- 旧版本数据库可直接启动迁移；若历史数据存在重复 `ann_id`，迁移会自动去重后建立唯一索引。
+
+### 9.5 运行测试
 
 ```powershell
 python tests\test_e2e.py
 python tests\test_new_features.py
+python tests\test_p0_features.py
+python tests\test_p0_frontend.py
 ```
 
 ---

@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 from datetime import datetime
+import time
 from typing import Any, Dict, List, Optional
+import uuid
 
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, relationship
 
 from backend.database import Base
+
+
+def new_ann_id() -> str:
+    return f"{time.time_ns():x}{uuid.uuid4().hex[:8]}"
 
 
 class ProjectModel(Base):
@@ -81,7 +87,7 @@ class AnnotationModel(Base):
     __tablename__ = "annotations"
 
     id: Mapped[int] = Column(Integer, primary_key=True, autoincrement=True)
-    ann_id: Mapped[str] = Column(String(100), nullable=False, index=True)
+    ann_id: Mapped[str] = Column(String(100), nullable=False, unique=True, index=True)
     type: Mapped[str] = Column(String(50), default="rect")
     label: Mapped[str] = Column(String(255), default="object")
     coords_json: Mapped[str] = Column(Text, default="[]")

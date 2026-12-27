@@ -46,6 +46,8 @@ class ImageCanvas(QWidget):
     sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔/多边形)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
+    sig_undo = pyqtSignal()
+    sig_redo = pyqtSignal()
 
     # 工具模式："select"（仅选择） / "rect"（拖拽画框） / "quad"（四点 OCR 框）
     #          / "polygon"（逐点多边形） / "brush"（手绘多边形） / "eraser"（点击删除）
@@ -461,6 +463,18 @@ class ImageCanvas(QWidget):
         event.accept()
 
     def keyPressEvent(self, event) -> None:
+        mods = event.modifiers()
+        key = event.key()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if key == Qt.Key.Key_Z and not shift:
+                self.sig_undo.emit()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Y or (key == Qt.Key.Key_Z and shift):
+                self.sig_redo.emit()
+                event.accept()
+                return
         if (
             event.key() == Qt.Key.Key_Delete
             and self._selected is not None

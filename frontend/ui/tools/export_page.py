@@ -332,29 +332,27 @@ class ExportPage(QWidget):
             return
         self.btn_generate.setEnabled(True)
         inc = self.chk_auto.isChecked()
+        api = get_api_client()
         if self._tool_id == "export_paddleocr":
-            ocr_anns = 0
-            images = 0
-            texts = 0
-            for sm in s.samples:
-                cnt = sum(
-                    1 for a in sm.annotations
-                    if a.type in ("ocr_quad", "poly", "rect")
-                    and (inc or not a.is_auto)
+            try:
+                st = api.preview_export(
+                    s.project_id,
+                    include_auto=inc,
+                    format=f"paddleocr_{self._mode()}",
                 )
-                if cnt:
-                    images += 1
-                    ocr_anns += cnt
-                    texts += sum(1 for a in sm.annotations if a.text)
+            except Exception:
+                st = {"images": 0, "boxes": 0, "texts": 0, "empty": 0}
             src = "人工 + AI" if inc else "仅人工真值"
             self.preview_label.setText(
                 f"来源：{src}　样本 {len(s.samples)} 张\n"
-                f"将导出 OCR 模式 {self._mode()}：{images} 张图 · {ocr_anns} 个文本框"
-                f"（含文本 {texts} 条）\n输出：{self._target_dir()}"
+                f"将导出 OCR 模式 {self._mode()}：{st.get('images', 0)} 张图 · "
+                f"{st.get('boxes', 0)} 个文本框（含文本 {st.get('texts', 0)} 条）\n"
+                f"输出：{self._target_dir()}"
+                + (f"\n（{st.get('empty', 0)} 张无有效OCR标注会被跳过）"
+                   if st.get("empty") else "")
             )
             return
         try:
-            api = get_api_client()
             st = api.preview_export(
                 s.project_id, include_auto=inc, format=self._format()
             )
@@ -362,7 +360,7 @@ class ExportPage(QWidget):
             st = {"images": 0, "boxes": 0, "classes": 0, "empty": 0, "no_size": 0}
         src = "人工 + AI" if inc else "仅人工真值"
         img_src = "流程预处理后" if self._image_source() == "preprocessed" else "原图"
-        no_manual = sum(1 for sm in s.samples if sm.manual_annotations())
+        no_manual = sum(1 for sm in s.samples if s.has_manual(sm))
         self.preview_label.setText(
             f"格式：{self._format()} · 图片源：{img_src}　来源：{src}\n"
             f"样本 {len(s.samples)} 张 · 人工已标注 {no_manual} 张\n"
@@ -383,6 +381,7 @@ class ExportPage(QWidget):
             return
         out = self._current_dir()
         self.ws.update_active_node_params(self._collect_params())
+        self.session.flush_pending()
         api = get_api_client()
         try:
             if self._tool_id == "export_paddleocr":

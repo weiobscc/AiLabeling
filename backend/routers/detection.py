@@ -7,14 +7,13 @@ from __future__ import annotations
 
 import json
 import random
-import time
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
-from backend.models import AnnotationModel, SampleModel
+from backend.models import AnnotationModel, SampleModel, new_ann_id
 from backend.schemas import DetectionRequest, DetectionResponse, DetectionResult
 
 router = APIRouter(prefix="/api/detection", tags=["detection"])
@@ -111,7 +110,7 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
         for d in dets:
             coords = d.coords if d.coords is not None else d.bbox
             ann = AnnotationModel(
-                ann_id=f"{time.time_ns():x}",
+                ann_id=new_ann_id(),
                 type=d.ann_type,
                 label=d.label,
                 coords_json=json.dumps(coords, ensure_ascii=False),

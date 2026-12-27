@@ -6,6 +6,7 @@ import time
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
@@ -30,7 +31,11 @@ from backend.services.pipeline_service import (
     pipeline_from_tools,
     pipeline_tool_ids,
 )
-from backend.services.project_service import default_project_root, ensure_project_dirs
+from backend.services.project_service import (
+    default_project_root,
+    ensure_project_dirs,
+    safe_remove_project_dir,
+)
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -193,13 +198,26 @@ def update_pipeline(project_id: int, body: dict, db: Session = Depends(get_db)):
 
 
 @router.delete("/{project_id}", response_model=MessageResponse)
-def delete_project(project_id: int, db: Session = Depends(get_db)):
+def delete_project(
+    project_id: int,
+    delete_files: bool = Query(False),
+    db: Session = Depends(get_db),
+):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
+    name = project.name
+    root_dir = project.root_dir or default_project_root(project.name)
     db.delete(project)
     db.commit()
-    return MessageResponse(message=f"项目「{project.name}」已删除")
+    removed_dir = False
+    if delete_files:
+        removed_dir = safe_remove_project_dir(root_dir)
+    if delete_files:
+        tail = "，本地目录已删除" if removed_dir else "，本地目录未删除（不存在或受保护）"
+    else:
+        tail = "，本地目录已保留"
+    return MessageResponse(message=f"项目「{name}」已删除{tail}", detail=root_dir)
 
 
 @router.get("/{project_id}/labels", response_model=List[str])
@@ -207,14 +225,34 @@ def get_labels(project_id: int, db: Session = Depends(get_db)):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    collected = set()
-    for lb in project.labels:
-        collected.add(lb.name)
-    for sample in project.samples:
-        for ann in sample.annotations:
-            if ann.label:
-                collected.add(ann.label)
+    collected = {lb.name for lb in project.labels if lb.name}
+    rows = (
+        db.query(AnnotationModel.label)
+        .join(SampleModel, AnnotationModel.sample_id == SampleModel.id)
+        .filter(
+            SampleModel.project_id == project_id,
+            AnnotationModel.label != "",
+        )
+        .distinct()
+        .all()
+    )
+    collected.update(r[0] for r in rows if r[0])
     return sorted(collected)
+
+
+@router.get("/{project_id}/label-stats")
+def get_label_stats(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    rows = (
+        db.query(AnnotationModel.label, func.count(AnnotationModel.id))
+        .join(SampleModel, AnnotationModel.sample_id == SampleModel.id)
+        .filter(SampleModel.project_id == project_id)
+        .group_by(AnnotationModel.label)
+        .all()
+    )
+    return {str(lb): int(cnt) for lb, cnt in rows if lb}
 
 
 @router.post("/{project_id}/labels", status_code=201)
@@ -249,17 +287,20 @@ def delete_label(
 
     removed = 0
     if purge:
-        sample_ids = [s.id for s in project.samples]
-        if sample_ids:
-            removed = db.query(AnnotationModel).filter(
-                AnnotationModel.sample_id.in_(sample_ids),
-                AnnotationModel.label == name,
-            ).delete(synchronize_session=False)
-            for sample in project.samples:
-                if sample.status == "labeled" and not any(
-                    a.producer == "manual" for a in sample.annotations
-                ):
-                    sample.status = "pending"
+        sample_ids = select(SampleModel.id).where(SampleModel.project_id == project_id)
+        removed = db.query(AnnotationModel).filter(
+            AnnotationModel.sample_id.in_(sample_ids),
+            AnnotationModel.label == name,
+        ).delete(synchronize_session=False)
+        manual_exists = select(AnnotationModel.id).where(
+            AnnotationModel.sample_id == SampleModel.id,
+            AnnotationModel.producer == "manual",
+        ).exists()
+        db.query(SampleModel).filter(
+            SampleModel.project_id == project_id,
+            SampleModel.status == "labeled",
+            ~manual_exists,
+        ).update({SampleModel.status: "pending"}, synchronize_session=False)
 
     project.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
     db.commit()

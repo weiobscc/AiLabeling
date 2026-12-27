@@ -41,5 +41,5 @@ class ProjectManager:
     def update_project(self, project_id: int, **fields) -> dict:
         return self.api.update_project(project_id, **fields)
 
-    def delete_project(self, project_id: int) -> dict:
-        return self.api.delete_project(project_id)
+    def delete_project(self, project_id: int, delete_files: bool = False) -> dict:
+        return self.api.delete_project(project_id, delete_files=delete_files)

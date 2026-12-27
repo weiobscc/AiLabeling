@@ -300,11 +300,12 @@ class DetectPage(AnnotationWorkbench):
         if sample is None:
             self.ws.message("请先在底部样本条中点击一张图片", 3000)
             return
-        if not sample.width:
-            self.ws.message("当前样本缺少尺寸信息，请重新扫描文件夹", 3000)
+        if not sample.db_id:
+            self.ws.message("当前样本尚未入库，请重新扫描文件夹", 3000)
             return
 
         try:
+            self.session.flush_pending()
             api = get_api_client()
             results = api.run_detection(
                 tool_id=self._tool_id,
@@ -325,8 +326,9 @@ class DetectPage(AnnotationWorkbench):
             return
 
         try:
+            self.session.flush_pending()
             api = get_api_client()
-            sample_ids = [s.db_id for s in self.session.samples if s.width and s.db_id]
+            sample_ids = [s.db_id for s in self.session.samples if s.db_id]
             if not sample_ids:
                 self.ws.message("没有有效的样本可检测", 3000)
                 return
@@ -345,9 +347,7 @@ class DetectPage(AnnotationWorkbench):
             self.ws.message(f"检测失败：{e}", 4000)
 
     def clear_all(self) -> None:
-        cleared = 0
-        for s in self.session.samples:
-            cleared += self.session.clear_auto(s, self._auto_prefix)
+        cleared = self.session.clear_auto_all(self._auto_prefix)
         self.ws.refresh_all()
         self.ws.message(f"已清除本工具结果：{cleared} 条", 3000)
 

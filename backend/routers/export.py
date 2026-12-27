@@ -135,10 +135,17 @@ def preview_export(
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
 
+    is_paddle = str(format).startswith("paddleocr")
     seg = str(format).endswith("_seg")
-    allowed_types = ("rect", "poly", "ocr_quad") if seg else ("rect",)
+    if is_paddle:
+        allowed_types = ("ocr_quad", "poly", "rect")
+    elif seg:
+        allowed_types = ("rect", "poly", "ocr_quad")
+    else:
+        allowed_types = ("rect",)
     images = 0
     boxes = 0
+    texts = 0
     no_size = 0
     empty = 0
     labels: set = set()
@@ -163,10 +170,13 @@ def preview_export(
             continue
         images += 1
         boxes += shape_count
+        if is_paddle:
+            texts += shape_count
 
     return ExportStats(
         images=images,
         boxes=boxes,
+        texts=texts,
         classes=len(labels),
         no_size=no_size,
         empty=empty,

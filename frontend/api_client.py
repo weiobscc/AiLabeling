@@ -53,11 +53,17 @@ class ApiClient:
     def update_project(self, project_id: int, **fields) -> dict:
         return self._put(f"/api/projects/{project_id}", fields)
 
-    def delete_project(self, project_id: int) -> dict:
-        return self._delete(f"/api/projects/{project_id}")
+    def delete_project(self, project_id: int, delete_files: bool = False) -> dict:
+        return self._delete(
+            f"/api/projects/{project_id}",
+            delete_files="true" if delete_files else "false",
+        )
 
     def get_project_labels(self, project_id: int) -> list:
         return self._get(f"/api/projects/{project_id}/labels")
+
+    def get_label_stats(self, project_id: int) -> dict:
+        return self._get(f"/api/projects/{project_id}/label-stats")
 
     def add_project_label(self, project_id: int, name: str) -> dict:
         return self._post(f"/api/projects/{project_id}/labels", {"name": name})
@@ -71,11 +77,27 @@ class ApiClient:
     # ================================================================== #
     # 样本
     # ================================================================== #
-    def list_samples(self, project_id: int, status: Optional[str] = None) -> list:
-        params = {}
+    def list_samples(
+        self,
+        project_id: int,
+        status: Optional[str] = None,
+        label: Optional[str] = None,
+        offset: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> list:
+        params: Dict[str, Any] = {}
         if status:
             params["status"] = status
+        if label:
+            params["label"] = label
+        if offset is not None:
+            params["offset"] = int(offset)
+        if limit is not None:
+            params["limit"] = int(limit)
         return self._get(f"/api/projects/{project_id}/samples", **params)
+
+    def get_samples_details(self, ids: List[int]) -> list:
+        return self._post("/api/samples/details", {"ids": list(ids)})
 
     def get_sample(self, sample_id: int) -> dict:
         return self._get(f"/api/samples/{sample_id}")
@@ -109,6 +131,14 @@ class ApiClient:
         if producer:
             params["producer"] = producer
         return self._delete(f"/api/samples/{sample_id}/annotations/clear", **params)
+
+    def clear_project_annotations(self, project_id: int, producer: Optional[str] = None) -> dict:
+        params = {}
+        if producer:
+            params["producer"] = producer
+        return self._delete(
+            f"/api/projects/{project_id}/annotations/clear", **params
+        )
 
     def batch_annotations(
         self,
