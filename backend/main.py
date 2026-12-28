@@ -17,7 +17,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.database import init_db
-from backend.routers import detection, export, jobs, preprocess, projects, samples, tools
+from backend.routers import (
+    detection, export, imports, jobs, preprocess, projects, samples, tools,
+)
 from backend.services.job_service import worker as job_worker
 
 
@@ -51,6 +53,7 @@ app.include_router(export.router)
 app.include_router(tools.router)
 app.include_router(preprocess.router)
 app.include_router(jobs.router)
+app.include_router(imports.router)
 
 
 @app.get("/api/health")

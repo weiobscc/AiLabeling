@@ -94,12 +94,12 @@ QListWidget#labels::item { border-bottom: 1px solid #F1F5F9; }
 
 
 _TOOL_SPECS: List[Dict[str, Any]] = [
-    {"id": "select", "icon": "hand-pointer", "style": "regular", "tip": "选择 / 移动"},
-    {"id": "rect", "icon": "square", "style": "regular", "tip": "矩形框标注"},
-    {"id": "quad", "icon": "rectangle-list", "style": "regular", "tip": "四点文本框（OCR 标注）"},
-    {"id": "polygon", "icon": "draw-polygon", "style": "solid", "tip": "多边形轮廓标注（实例分割）"},
-    {"id": "brush", "icon": "brush", "style": "", "icon_size": 20, "tip": "画笔：按住拖拽手绘区域"},
-    {"id": "eraser", "icon": "eraser", "style": "", "icon_size": 20, "tip": "橡皮擦：点击删除选中标注"},
+    {"id": "select", "icon": "hand-pointer", "style": "regular", "tip": "选择 / 编辑 (V)"},
+    {"id": "rect", "icon": "square", "style": "regular", "tip": "矩形框标注 (R)"},
+    {"id": "quad", "icon": "rectangle-list", "style": "regular", "tip": "四点文本框（OCR 标注）(Q)"},
+    {"id": "polygon", "icon": "draw-polygon", "style": "solid", "tip": "多边形轮廓标注（实例分割）(P)"},
+    {"id": "brush", "icon": "brush", "style": "", "icon_size": 20, "tip": "画笔：按住拖拽手绘区域 (B)"},
+    {"id": "eraser", "icon": "eraser", "style": "", "icon_size": 20, "tip": "橡皮擦：点击删除选中标注 (E)"},
 ]
 
 
@@ -541,6 +541,26 @@ class AnnotationWorkbench(QWidget):
                 canvas.sig_undo.connect(self._do_undo)
             if hasattr(canvas, "sig_redo"):
                 canvas.sig_redo.connect(self._do_redo)
+            if hasattr(canvas, "sig_update_annotation"):
+                canvas.sig_update_annotation.connect(self._on_update_annotation)
+            if hasattr(canvas, "sig_tool_hotkey"):
+                canvas.sig_tool_hotkey.connect(self._on_tool)
+            if hasattr(canvas, "sig_prev_sample"):
+                canvas.sig_prev_sample.connect(lambda: self._nav_sample(-1))
+            if hasattr(canvas, "sig_next_sample"):
+                canvas.sig_next_sample.connect(lambda: self._nav_sample(1))
+
+    def _nav_sample(self, delta: int) -> None:
+        step = getattr(self, "_step", None)
+        if callable(step):
+            step(delta)
+
+    def _on_update_annotation(self, annotation, coords) -> None:
+        sample = self.session.current()
+        if sample is None or not hasattr(self.session, "update_annotation"):
+            return
+        if self.session.update_annotation(sample, annotation, coords):
+            self.ws.refresh_all()
             if hasattr(canvas, "set_tool"):
                 canvas.set_tool(self.active_tool)
             self.rail.show()

@@ -45,7 +45,11 @@ class ImageCanvas(QWidget):
     sig_new_quad = pyqtSignal(str, object)  # label, [[x,y],...] (4 点)
     sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔/多边形)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
+    sig_update_annotation = pyqtSignal(object, object)  # Annotation, 新坐标
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
+    sig_prev_sample = pyqtSignal()
+    sig_next_sample = pyqtSignal()
+    sig_tool_hotkey = pyqtSignal(str)  # 工具快捷键
     sig_undo = pyqtSignal()
     sig_redo = pyqtSignal()
 
@@ -86,6 +90,16 @@ class ImageCanvas(QWidget):
         self._brushing = False
         self._last_brush_pos = QPointF()
 
+        # 已选中标注的编辑状态（移动 / 矩形控制点缩放 / 多边形顶点）
+        self._editing_overlay: Optional[Overlay] = None
+        self._edit_kind = ""
+        self._edit_handle = -1
+        self._edit_start_img = QPointF()
+        self._edit_origin_rect: Optional[QRectF] = None
+        self._edit_origin_points: List[QPointF] = []
+        self._edit_preview_rect: Optional[QRectF] = None
+        self._edit_preview_points: List[QPointF] = []
+
         self._label_provider = lambda: ""  # 供页面注入，决定新框的默认标签
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -111,6 +125,7 @@ class ImageCanvas(QWidget):
         self._poly_hover = None
         self._brush_points = []
         self._brushing = False
+        self._reset_edit()
         self._update_cursor()
         self.update()
 
@@ -140,6 +155,7 @@ class ImageCanvas(QWidget):
             self._poly_hover = None
             self._brush_points = []
             self._brushing = False
+            self._reset_edit()
             self._auto_fit = True
             self.update()
             return False
@@ -158,9 +174,19 @@ class ImageCanvas(QWidget):
         self._current_path = path
         self._pixmap = pm
         self._selected = None
+        self._reset_edit()
         self.fit_image()  # 每次切换图像都重新适应窗口
         self.update()
         return True
+
+    def _reset_edit(self) -> None:
+        self._editing_overlay = None
+        self._edit_kind = ""
+        self._edit_handle = -1
+        self._edit_origin_rect = None
+        self._edit_origin_points = []
+        self._edit_preview_rect = None
+        self._edit_preview_points = []
 
     def image_size(self) -> tuple:
         if self._pixmap is not None:
@@ -170,6 +196,8 @@ class ImageCanvas(QWidget):
     def set_overlays(self, overlays: List[Overlay]) -> None:
         """设置叠加框列表（含人工 + AI）。自动清理失效选择。"""
         self._overlays = list(overlays)
+        if self._editing_overlay is not None and self._editing_overlay not in self._overlays:
+            self._reset_edit()
         if self._selected is not None and self._selected not in self._overlays:
             self._selected = None
         self.update()
@@ -270,6 +298,177 @@ class ImageCanvas(QWidget):
             self.sig_new_poly.emit(self._label_provider() or "", coords)
 
     # ------------------------------------------------------------------ #
+    # 选中标注编辑（移动 / 缩放 / 顶点拖动）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _rect_handles(rect: QRectF) -> List[QPointF]:
+        x1, y1, x2, y2 = rect.left(), rect.top(), rect.right(), rect.bottom()
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        return [
+            QPointF(x1, y1), QPointF(cx, y1), QPointF(x2, y1),
+            QPointF(x2, cy), QPointF(x2, y2), QPointF(cx, y2),
+            QPointF(x1, y2), QPointF(x1, cy),
+        ]
+
+    def _editable(self, ov: Optional[Overlay]) -> bool:
+        return bool(
+            ov is not None
+            and not ov.locked
+            and ov.annotation is not None
+            and getattr(ov.annotation, "producer", "") == "manual"
+        )
+
+    def _hit_handle(self, ov: Overlay, pos: QPointF) -> int:
+        if ov.points:
+            for idx, pt in enumerate(ov.points):
+                if (pos - self._i2w(pt)).manhattanLength() <= 10.0:
+                    return idx
+            return -1
+        for idx, pt in enumerate(self._rect_handles(ov.rect)):
+            if (pos - self._i2w(pt)).manhattanLength() <= 10.0:
+                return idx
+        return -1
+
+    def _begin_edit(self, pos: QPointF) -> bool:
+        if self._selected is not None and self._editable(self._selected):
+            handle = self._hit_handle(self._selected, pos)
+            if handle >= 0:
+                self._editing_overlay = self._selected
+                self._edit_kind = "vertex" if self._selected.points else "resize"
+                self._edit_handle = handle
+                self._start_edit_origin(self._selected, pos)
+                return True
+        ov = self._overlay_at(pos)
+        if self._editable(ov):
+            self._selected = ov
+            self._editing_overlay = ov
+            self._edit_kind = "move"
+            self._edit_handle = -1
+            self._start_edit_origin(ov, pos)
+            self.update()
+            return True
+        return False
+
+    def _start_edit_origin(self, ov: Overlay, pos: QPointF) -> None:
+        self._edit_start_img = self._clamp_to_image(self._w2i(pos))
+        self._edit_origin_rect = QRectF(ov.rect)
+        self._edit_origin_points = [QPointF(p) for p in ov.points]
+        self._edit_preview_rect = QRectF(ov.rect)
+        self._edit_preview_points = [QPointF(p) for p in ov.points]
+        self.update()
+
+    def _update_edit(self, pos: QPointF) -> None:
+        ov = self._editing_overlay
+        if ov is None or self._edit_origin_rect is None:
+            return
+        img = self._image_rect()
+        if img is None:
+            return
+        cur = self._clamp_to_image(self._w2i(pos))
+        if self._edit_kind == "move":
+            delta = cur - self._edit_start_img
+            if ov.points:
+                base_rect = ov.rect
+                dx = max(-base_rect.left(), min(delta.x(), img.right() - base_rect.right()))
+                dy = max(-base_rect.top(), min(delta.y(), img.bottom() - base_rect.bottom()))
+                self._edit_preview_points = [
+                    QPointF(p.x() + dx, p.y() + dy) for p in self._edit_origin_points
+                ]
+                xs = [p.x() for p in self._edit_preview_points]
+                ys = [p.y() for p in self._edit_preview_points]
+                self._edit_preview_rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+            else:
+                r = self._edit_origin_rect
+                dx = max(-r.left(), min(delta.x(), img.right() - r.right()))
+                dy = max(-r.top(), min(delta.y(), img.bottom() - r.bottom()))
+                self._edit_preview_rect = r.translated(dx, dy)
+        elif self._edit_kind == "resize" and self._edit_origin_rect is not None:
+            r = self._edit_origin_rect
+            x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
+            h = self._edit_handle
+            if h in (0, 1, 2):
+                y1 = cur.y()
+            if h in (4, 5, 6):
+                y2 = cur.y()
+            if h in (0, 6, 7):
+                x1 = cur.x()
+            if h in (2, 3, 4):
+                x2 = cur.x()
+            nr = QRectF(QPointF(min(x1, x2), min(y1, y2)),
+                        QPointF(max(x1, x2), max(y1, y2))).intersected(img)
+            if nr.width() >= 2.0 and nr.height() >= 2.0:
+                self._edit_preview_rect = nr
+        elif self._edit_kind == "vertex" and self._edit_origin_points:
+            pts = [QPointF(p) for p in self._edit_origin_points]
+            if 0 <= self._edit_handle < len(pts):
+                pts[self._edit_handle] = cur
+                self._edit_preview_points = pts
+                xs = [p.x() for p in pts]
+                ys = [p.y() for p in pts]
+                self._edit_preview_rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        self.update()
+
+    def _finish_edit(self):
+        ov = self._editing_overlay
+        if ov is None:
+            return None
+        pts = self._edit_preview_points
+        rect = self._edit_preview_rect
+        origin_rect = self._edit_origin_rect
+        origin_points = self._edit_origin_points
+        changed = False
+        if ov.points:
+            n = min(len(pts), len(origin_points))
+            changed = (
+                len(pts) != len(origin_points)
+                or any(
+                    abs(pts[i].x() - origin_points[i].x()) > 1e-4
+                    or abs(pts[i].y() - origin_points[i].y()) > 1e-4
+                    for i in range(n)
+                )
+            )
+            coords = [[round(p.x(), 1), round(p.y(), 1)] for p in pts]
+        else:
+            changed = bool(rect is not None and origin_rect is not None and rect != origin_rect)
+            coords = (
+                [round(rect.x(), 1), round(rect.y(), 1),
+                 round(rect.right(), 1), round(rect.bottom(), 1)]
+                if rect is not None else []
+            )
+        ann = ov.annotation
+        self._reset_edit()
+        self.update()
+        if changed and coords:
+            return ann, coords
+        return None
+
+    def _update_hover_cursor(self, pos: QPointF) -> None:
+        if self._panning:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if self._tool != self.TOOL_SELECT:
+            self._update_cursor()
+            return
+        shape = Qt.CursorShape.ArrowCursor
+        handle = self._hit_handle(self._selected, pos) if (
+            self._selected is not None and self._editable(self._selected)
+        ) else -1
+        if handle >= 0:
+            if self._selected.points:
+                shape = Qt.CursorShape.SizeAllCursor
+            else:
+                shapes = (
+                    Qt.CursorShape.SizeFDiagCursor, Qt.CursorShape.SizeVerCursor,
+                    Qt.CursorShape.SizeBDiagCursor, Qt.CursorShape.SizeHorCursor,
+                    Qt.CursorShape.SizeFDiagCursor, Qt.CursorShape.SizeVerCursor,
+                    Qt.CursorShape.SizeBDiagCursor, Qt.CursorShape.SizeHorCursor,
+                )
+                shape = shapes[handle % len(shapes)]
+        elif self._overlay_at(pos) is not None:
+            shape = Qt.CursorShape.SizeAllCursor if self._editable(self._overlay_at(pos)) else Qt.CursorShape.PointingHandCursor
+        self.setCursor(shape)
+
+    # ------------------------------------------------------------------ #
     # 命中检测
     # ------------------------------------------------------------------ #
     def _overlay_at(self, pos: QPointF) -> Optional[Overlay]:
@@ -343,6 +542,10 @@ class ImageCanvas(QWidget):
             self.update()
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SELECT:
+            if self._pixmap is not None and self._begin_edit(event.position()):
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_QUAD:
             img = self._w2i(event.position())
             self._quad_points.append(img)
@@ -374,6 +577,10 @@ class ImageCanvas(QWidget):
             self.update()
             event.accept()
             return
+        if self._editing_overlay is not None:
+            self._update_edit(event.position())
+            event.accept()
+            return
         if self._brushing and self._tool == self.TOOL_BRUSH:
             pos = event.position()
             if (pos - self._last_brush_pos).manhattanLength() >= 2.0:
@@ -397,6 +604,8 @@ class ImageCanvas(QWidget):
                 self.update()
             event.accept()
             return
+        if self._pixmap is not None:
+            self._update_hover_cursor(event.position())
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -404,6 +613,13 @@ class ImageCanvas(QWidget):
             self._panning = False
             self._update_cursor()
             event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._editing_overlay is not None:
+            result = self._finish_edit()
+            event.accept()
+            if result is not None:
+                ann, coords = result
+                self.sig_update_annotation.emit(ann, coords)
             return
         if event.button() == Qt.MouseButton.LeftButton and self._brushing:
             self._brushing = False
@@ -475,13 +691,35 @@ class ImageCanvas(QWidget):
                 self.sig_redo.emit()
                 event.accept()
                 return
+        if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            hotkeys = {
+                Qt.Key.Key_V: self.TOOL_SELECT,
+                Qt.Key.Key_R: self.TOOL_RECT,
+                Qt.Key.Key_Q: self.TOOL_QUAD,
+                Qt.Key.Key_P: self.TOOL_POLYGON,
+                Qt.Key.Key_B: self.TOOL_BRUSH,
+                Qt.Key.Key_E: self.TOOL_ERASER,
+            }
+            if key in hotkeys:
+                self.sig_tool_hotkey.emit(hotkeys[key])
+                event.accept()
+                return
+            if key in (Qt.Key.Key_A, Qt.Key.Key_Left):
+                self.sig_prev_sample.emit()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_D, Qt.Key.Key_Right):
+                self.sig_next_sample.emit()
+                event.accept()
+                return
         if (
-            event.key() == Qt.Key.Key_Delete
+            event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
             and self._selected is not None
             and not self._selected.locked
         ):
             ann = self._selected.annotation
             self._selected = None
+            self._reset_edit()
             self.update()
             self.sig_delete_annotation.emit(ann)
             event.accept()
@@ -494,6 +732,7 @@ class ImageCanvas(QWidget):
             self._brushing = False
             self._draw_rect = None
             self._draw_start = None
+            self._reset_edit()
             self.update()
             event.accept()
             return
@@ -577,7 +816,19 @@ class ImageCanvas(QWidget):
         painter.translate(self._offset)
         painter.scale(self._scale, self._scale)
         for ov in self._overlays:
-            self._paint_overlay(painter, ov)
+            if ov is self._editing_overlay and self._edit_preview_rect is not None:
+                preview = Overlay(
+                    rect=QRectF(self._edit_preview_rect),
+                    color=ov.color,
+                    label=ov.label,
+                    locked=ov.locked,
+                    annotation=ov.annotation,
+                    points=[QPointF(p) for p in self._edit_preview_points],
+                    text=ov.text,
+                )
+                self._paint_overlay(painter, preview, selected_override=True)
+            else:
+                self._paint_overlay(painter, ov)
         if self._draw_rect is not None:
             pen = QPen(QColor("#2563EB"), 2.0 / self._scale, Qt.PenStyle.DashLine)
             painter.setPen(pen)
@@ -647,7 +898,7 @@ class ImageCanvas(QWidget):
             self.TOOL_ERASER:
                 "橡皮擦：点击人工标注删除 · 滚轮缩放 · 中键平移",
             self.TOOL_SELECT:
-                "选择：单击选中标注 · Del 删除 · 中键平移 · 滚轮缩放 · F 适应",
+                "选择：拖动框移动 · 拖控制点缩放/顶点 · A/D 切图 · Del 删除 · 中键平移",
         }
         hint = hints.get(
             self._tool,
@@ -655,8 +906,9 @@ class ImageCanvas(QWidget):
         )
         painter.drawText(10, self.height() - 8, hint)
 
-    def _paint_overlay(self, painter: QPainter, ov: Overlay) -> None:
-        selected = ov is self._selected
+    def _paint_overlay(self, painter: QPainter, ov: Overlay,
+                       selected_override: Optional[bool] = None) -> None:
+        selected = (ov is self._selected) if selected_override is None else selected_override
         color = ov.color
         if selected:
             pen = QPen(QColor("#0F172A"), 3.2 / self._scale)
@@ -668,6 +920,19 @@ class ImageCanvas(QWidget):
             painter.drawPolygon(ov.points)
         else:
             painter.drawRect(ov.rect)
+
+        # 选中可编辑标注时绘制控制点
+        if selected and self._editable(ov) and self._tool == self.TOOL_SELECT:
+            painter.setPen(QPen(QColor("#2563EB"), 1.4 / self._scale))
+            painter.setBrush(QColor("#FFFFFF"))
+            if ov.points:
+                r = 4.5 / self._scale
+                for pt in ov.points:
+                    painter.drawEllipse(pt, r, r)
+            else:
+                half = 4.0 / self._scale
+                for pt in self._rect_handles(ov.rect):
+                    painter.drawRect(QRectF(pt.x() - half, pt.y() - half, half * 2, half * 2))
 
         # 标签角标
         font = QFont("Microsoft YaHei", 11)

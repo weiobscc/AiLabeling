@@ -11,7 +11,9 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDockWidget,
+    QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -133,6 +135,11 @@ class MainWindow(QMainWindow):
         self.project_menu.project_created.connect(self._on_project_created)
         self.project_menu.project_deleted.connect(self._on_project_deleted)
         menubar.addMenu(self.project_menu)
+
+        data_menu = menubar.addMenu("数据(&D)")
+        import_act = QAction("导入已有标注数据集…", self)
+        import_act.triggered.connect(self._import_dataset)
+        data_menu.addAction(import_act)
 
         view_menu = menubar.addMenu("视图(&V)")
         self._dock_toggle = self.left_dock_toggle_action()
@@ -273,6 +280,50 @@ class MainWindow(QMainWindow):
 
     def _on_workspace_message(self, text: str, timeout: int) -> None:
         self.statusBar().showMessage(text, timeout)
+
+    def _import_dataset(self) -> None:
+        if not self._current_project:
+            self.statusBar().showMessage("请先选择或创建项目", 3000)
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择要导入的数据集目录", self._current_project.get("root_dir", "") or ""
+        )
+        if not folder:
+            return
+        formats = [
+            ("自动检测", "auto"),
+            ("YOLO（det / seg）", "yolo"),
+            ("COCO（det / seg）", "coco"),
+            ("Pascal VOC", "voc"),
+            ("PaddleOCR（det / rec）", "paddleocr"),
+        ]
+        labels = [f[0] for f in formats]
+        choice, ok = QInputDialog.getItem(
+            self, "导入标注数据集", "选择数据集格式：", labels, 0, False
+        )
+        if not ok:
+            return
+        fmt = dict(zip(labels, [f[1] for f in formats])).get(choice, "auto")
+        try:
+            report = self._pm.api.import_dataset(
+                self._current_project["id"], folder, format=fmt
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+        self._sync.flush()
+        self._workspace.session.refresh_from_api(preserve_current=True)
+        self._workspace.refresh_all()
+        self._update_title()
+        warn_lines = "\n".join(report.get("warnings", [])[:8])
+        box = QMessageBox(self)
+        box.setWindowTitle("导入完成")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(report.get("summary", "导入完成"))
+        if warn_lines:
+            box.setDetailedText(warn_lines)
+        box.exec()
+        self.statusBar().showMessage(report.get("summary", "导入完成"), 5000)
 
     def _collapse_panel(self) -> None:
         self._tool_dock.hide()

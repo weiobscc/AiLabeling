@@ -677,6 +677,25 @@ class RuntimeSession(QObject):
         sample.annotation_count = len(sample.annotations)
         return ann
 
+    def update_annotation(self, sample: Sample, ann: Annotation, coords: list) -> bool:
+        """更新人工标注坐标（拖动/缩放/顶点编辑），走统一撤销与增量同步。"""
+        if sample is None or ann is None or ann.producer != PRODUCER_MANUAL:
+            return False
+        self.ensure_sample_loaded(sample)
+        new_anns = []
+        found = False
+        for a in sample.annotations:
+            if a.ann_id == ann.ann_id:
+                data = a.to_dict()
+                data["coords"] = list(coords)
+                new_anns.append(Annotation.from_dict(data))
+                found = True
+            else:
+                new_anns.append(a)
+        if not found:
+            return False
+        return self._mutate_sample(sample, new_anns, f"编辑「{ann.label}」")
+
     def delete_annotation(self, sample: Sample, ann: Annotation) -> bool:
         if ann is None or ann.producer != PRODUCER_MANUAL:
             return False

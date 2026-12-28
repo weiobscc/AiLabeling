@@ -260,6 +260,26 @@ class ExportResponse(BaseModel):
 # ---------------------------------------------------------------------- #
 # 数据集与任务（训练池）
 # ---------------------------------------------------------------------- #
+class DatasetImportRequest(BaseModel):
+    project_id: int
+    source_path: str
+    format: str = "auto"  # auto / yolo / coco / voc / paddleocr / 具体格式
+    label_map: Dict[str, str] = {}
+    replace_existing: bool = False
+    producer: str = "manual"
+
+
+class DatasetImportResponse(BaseModel):
+    format: str = ""
+    samples_created: int = 0
+    samples_matched: int = 0
+    annotations_imported: int = 0
+    annotations_skipped: int = 0
+    labels_created: int = 0
+    warnings: List[str] = []
+    summary: str = ""
+
+
 class DatasetInfo(BaseModel):
     name: str
     path: str

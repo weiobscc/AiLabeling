@@ -270,6 +270,22 @@ class ApiClient:
     def list_datasets(self, project_id: int) -> list:
         return self._get(f"/api/export/datasets/{project_id}")
 
+    def import_dataset(
+        self,
+        project_id: int,
+        source_path: str,
+        format: str = "auto",
+        label_map: Optional[dict] = None,
+        replace_existing: bool = False,
+    ) -> dict:
+        return self._post("/api/import/dataset", {
+            "project_id": project_id,
+            "source_path": source_path,
+            "format": format,
+            "label_map": label_map or {},
+            "replace_existing": replace_existing,
+        })
+
     # ================================================================== #
     # 训练任务（训练池）
     # ================================================================== #

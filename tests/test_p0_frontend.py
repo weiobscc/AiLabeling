@@ -152,6 +152,27 @@ def main() -> int:
         wait_events(500)
         check("再次撤销回写后端", len(backend_anns(api, cur.db_id)) == 2)
 
+        # 3.1 编辑人工标注坐标（移动/缩放）→ 同步、撤销/重做
+        target = next(a for a in cur.annotations if a.ann_id == ann1.ann_id)
+        ok = session.update_annotation(cur, target, [15, 15, 105, 105])
+        edited = next(a for a in cur.annotations if a.ann_id == ann1.ann_id)
+        check("编辑标注坐标成功", ok and edited.coords == [15, 15, 105, 105], str(edited.coords))
+        wait_events(500)
+        saved = backend_anns(api, cur.db_id)
+        saved_target = next((a for a in saved if a["ann_id"] == ann1.ann_id), None)
+        check("编辑坐标同步后端",
+              saved_target is not None and saved_target["coords"] == [15, 15, 105, 105],
+              str(saved_target))
+        label = session.undo()
+        edited = next(a for a in cur.annotations if a.ann_id == ann1.ann_id)
+        check("撤销编辑恢复原坐标",
+              label is not None and edited.coords == [10, 10, 100, 100], str(edited.coords))
+        label = session.redo()
+        edited = next(a for a in cur.annotations if a.ann_id == ann1.ann_id)
+        check("重做编辑恢复新坐标",
+              label is not None and edited.coords == [15, 15, 105, 105], str(edited.coords))
+        wait_events(500)
+
         # 4. 标签索引过滤走轻量列表接口
         indices = session.indices_with_label("cat")
         check("按标签筛选样本索引", indices == [0], str(indices))

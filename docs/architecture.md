@@ -30,6 +30,7 @@ AiLabeling/
 │   │   ├── preprocess.py                 # 传统预处理执行
 │   │   ├── detection.py                  # YOLO / PaddleOCR 推理（当前 Mock 引擎）
 │   │   ├── export.py                     # 数据集导出路由、PaddleOCR 导出、数据集扫描
+│   │   ├── imports.py                    # 标准格式数据集导入（VOC/YOLO/COCO/PaddleOCR）
 │   │   ├── jobs.py                       # 训练池任务列表/创建/取消
 │   │   └── tools.py                      # 工具注册表 API
 │   ├── services/
@@ -37,6 +38,7 @@ AiLabeling/
 │   │   ├── pipeline_service.py           # pipeline_json 校验与默认参数补齐
 │   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链
 │   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射
+│   │   ├── dataset_import.py             # ★ 标准标注格式导入、标签映射、去重
 │   │   └── job_service.py                # 单 worker 训练队列
 │   └── data/
 │       └── ailabeling.db                 # 本地 SQLite 运行数据（.gitignore，启动自动创建/迁移）
@@ -88,7 +90,8 @@ AiLabeling/
 │   ├── test_e2e.py                       # 端到端 API 测试（68 条）
 │   ├── test_new_features.py              # 新功能测试（56 条）
 │   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
-│   └── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚测试（31 条）
+│   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑测试（35 条）
+│   └── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │
 ├── docs/
 │   ├── architecture.md                   # 本文档
@@ -210,6 +213,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | POST | `/api/export/dataset` | 导出 YOLO/COCO 数据集（`/api/export/yolo` 兼容别名） |
 | POST | `/api/export/paddleocr` | 导出 PaddleOCR det/rec 数据集 |
 | GET | `/api/export/datasets/{project_id}` | 扫描项目 datasets 下的数据集与 manifest |
+| POST | `/api/import/dataset` | 导入标准数据集（VOC/YOLO/COCO/PaddleOCR，支持自动识别、标签映射、跳过重复/覆盖导入） |
 
 `/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed`。
 
@@ -287,7 +291,7 @@ coco_det|coco_seg/
 
 - **公共工具面板**：悬浮在画布顶部、背景透明，使用 Font Awesome 7 轮廓图标（本地 SVG 渲染，支持正常/悬停/选中/禁用配色），可折叠/展开；
 - **公共工具集**：`select / rect / quad / polygon / brush / eraser`，各页面通过 `enabled_tool_ids` 声明启用项，未启用项灰色禁用；
-- **画布工具**：拖拽矩形、四点 OCR 框、逐点多边形（双击/点击起点/Enter 完成）、手绘多边形画笔、点击/双击/Delete 删除、橡皮擦；`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做；
+- **画布工具**：拖拽矩形、四点 OCR 框、逐点多边形（双击/点击起点/Enter 完成）、手绘多边形画笔、点击/双击/Delete 删除、橡皮擦；选择模式下拖动标注移动、矩形 8 控制点缩放、多边形/四点框顶点拖动编辑；`A/D` 切图、`V/R/Q/P/B/E` 工具快捷键、`Backspace/Delete` 删除、`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做；
 - **右侧停靠面板**：`标签管理` 公共 Tab（非标注工具可隐藏）+ 各工具专属 Tab；整体可收起/展开，宽度按布局挤压画布；
 - **画布行为**：面板折叠/展开、窗口缩放时图片保持居中；自动适应状态重新适配，手动缩放状态保持倍率居中；同路径刷新不重解码并保留缩放。
 
