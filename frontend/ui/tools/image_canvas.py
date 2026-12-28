@@ -117,10 +117,14 @@ class ImageCanvas(QWidget):
 
     sig_new_box = pyqtSignal(str, object)  # label(页面后填), QRectF
     sig_new_quad = pyqtSignal(str, object)  # label, [[x,y],...] (4 点)
+    sig_new_obb = pyqtSignal(str, object)  # label, [[x,y],...] (旋转框 4 点)
+    sig_new_keypoint = pyqtSignal(str, object)  # label, [[x,y],...] (关键点)
+    sig_new_cls = pyqtSignal(str)  # label（整图分类）
     sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔/多边形)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
     sig_update_annotation = pyqtSignal(object, object)  # Annotation, 新坐标
     sig_update_annotation_text = pyqtSignal(object, str)  # Annotation, 新文本（OCR 标签内联编辑）
+    sig_copy_annotation = pyqtSignal(object)  # Annotation
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
     sig_prev_sample = pyqtSignal()
     sig_next_sample = pyqtSignal()
@@ -128,11 +132,14 @@ class ImageCanvas(QWidget):
     sig_undo = pyqtSignal()
     sig_redo = pyqtSignal()
 
-    # 工具模式："select"（仅选择） / "rect"（拖拽画框） / "quad"（四点 OCR 框）
-    #          / "polygon"（逐点多边形） / "brush"（手绘多边形） / "eraser"（点击删除）
+    # 工具模式："select" / "rect" / "quad"（四点 OCR 框） / "obb"（旋转框）
+    #          / "keypoint"（关键点） / "cls"（整图分类） / "polygon" / "brush" / "eraser"
     TOOL_SELECT = "select"
     TOOL_RECT = "rect"
     TOOL_QUAD = "quad"
+    TOOL_OBB = "obb"
+    TOOL_KEYPOINT = "keypoint"
+    TOOL_CLS = "cls"
     TOOL_POLYGON = "polygon"
     TOOL_BRUSH = "brush"
     TOOL_ERASER = "eraser"
@@ -159,6 +166,7 @@ class ImageCanvas(QWidget):
         self._draw_start: Optional[QPointF] = None  # 图像坐标
         self._draw_rect: Optional[QRectF] = None
         self._quad_points: List[QPointF] = []
+        self._kp_points: List[QPointF] = []
         self._poly_points: List[QPointF] = []
         self._poly_hover: Optional[QPointF] = None
         self._brush_points: List[QPointF] = []
@@ -188,10 +196,11 @@ class ImageCanvas(QWidget):
         self._label_provider = provider
 
     def set_tool(self, tool: str) -> None:
-        """设置交互工具模式：'select' / 'rect' / 'quad' / 'brush' / 'eraser'。"""
+        """设置交互工具模式。"""
         if tool not in (
-            self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD,
-            self.TOOL_POLYGON, self.TOOL_BRUSH, self.TOOL_ERASER,
+            self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD, self.TOOL_OBB,
+            self.TOOL_KEYPOINT, self.TOOL_CLS, self.TOOL_POLYGON,
+            self.TOOL_BRUSH, self.TOOL_ERASER,
         ):
             return
         self._close_label_editor(commit=True)
@@ -199,6 +208,7 @@ class ImageCanvas(QWidget):
         self._draw_start = None
         self._draw_rect = None
         self._quad_points = []
+        self._kp_points = []
         self._poly_points = []
         self._poly_hover = None
         self._brush_points = []
@@ -213,6 +223,8 @@ class ImageCanvas(QWidget):
         elif self._tool == self.TOOL_SELECT:
             shape = Qt.CursorShape.ArrowCursor
         elif self._tool == self.TOOL_ERASER:
+            shape = Qt.CursorShape.PointingHandCursor
+        elif self._tool == self.TOOL_CLS:
             shape = Qt.CursorShape.PointingHandCursor
         else:
             shape = Qt.CursorShape.CrossCursor
@@ -518,6 +530,138 @@ class ImageCanvas(QWidget):
             coords = [[round(p.x(), 1), round(p.y(), 1)] for p in pts]
             self.sig_new_poly.emit(self._label_provider() or "", coords)
 
+    def _finish_keypoints(self) -> None:
+        pts = self._kp_points
+        self._kp_points = []
+        self.update()
+        if pts:
+            coords = [[round(p.x(), 1), round(p.y(), 1)] for p in pts]
+            self.sig_new_keypoint.emit(self._label_provider() or "", coords)
+
+    def _snap_point(self, pt: QPointF, exclude_ann_id: str = "") -> QPointF:
+        """拖拽/落点吸附：附近已有标注顶点与图像四角。"""
+        rect = self._image_rect()
+        if rect is None:
+            return pt
+        threshold = 10.0 / self._scale
+        candidates: List[QPointF] = [
+            QPointF(rect.left(), rect.top()),
+            QPointF(rect.right(), rect.top()),
+            QPointF(rect.right(), rect.bottom()),
+            QPointF(rect.left(), rect.bottom()),
+        ]
+        for ov in self._overlays:
+            ann = ov.annotation
+            if exclude_ann_id and getattr(ann, "ann_id", "") == exclude_ann_id:
+                continue
+            if getattr(ann, "type", "") == "cls":
+                continue
+            if ov.points:
+                candidates.extend(ov.points)
+            else:
+                candidates.extend([
+                    ov.rect.topLeft(), ov.rect.topRight(),
+                    ov.rect.bottomRight(), ov.rect.bottomLeft(),
+                ])
+        best: Optional[QPointF] = None
+        best_d = threshold
+        for cand in candidates:
+            d = math.hypot(cand.x() - pt.x(), cand.y() - pt.y())
+            if d <= best_d:
+                best_d = d
+                best = cand
+        return QPointF(best) if best is not None else pt
+
+    def _copy_source_annotation(self):
+        if self._selected is not None and self._editable(self._selected):
+            return self._selected.annotation
+        for ov in reversed(self._overlays):
+            ann = ov.annotation
+            if (
+                ann is not None
+                and getattr(ann, "producer", "") == "manual"
+                and getattr(ann, "type", "") != "cls"
+            ):
+                return ann
+        return None
+
+    def _delete_vertex_at(self, pos: QPointF) -> bool:
+        candidates: List[Overlay] = []
+        if self._selected is not None:
+            candidates.append(self._selected)
+        candidates.extend(reversed(self._overlays))
+        for ov in candidates:
+            if not self._editable(ov) or not ov.points:
+                continue
+            ann_type = getattr(ov.annotation, "type", "")
+            if ann_type not in ("poly", "keypoint"):
+                continue
+            idx = self._hit_handle(ov, pos)
+            if idx < 0:
+                continue
+            min_keep = 3 if ann_type == "poly" else 1
+            if len(ov.points) <= min_keep:
+                return False
+            coords = [
+                [round(p.x(), 1), round(p.y(), 1)]
+                for i, p in enumerate(ov.points) if i != idx
+            ]
+            self._selected = None
+            self._reset_edit()
+            self.update()
+            self.sig_update_annotation.emit(ov.annotation, coords)
+            return True
+        return False
+
+    def _insert_vertex_at(self, pos: QPointF) -> bool:
+        img = self._w2i(pos)
+        candidates: List[Overlay] = []
+        if self._selected is not None:
+            candidates.append(self._selected)
+        ov = self._overlay_at(pos)
+        if ov is not None:
+            candidates.append(ov)
+        threshold = 12.0 / self._scale
+        for cand in candidates:
+            if not self._editable(cand) or not cand.points:
+                continue
+            ann_type = getattr(cand.annotation, "type", "")
+            if ann_type != "poly" or len(cand.points) < 3:
+                continue
+            if self._hit_handle(cand, pos) >= 0:
+                continue
+            pts = cand.points
+            best_i = -1
+            best_point: Optional[QPointF] = None
+            best_d = threshold
+            n = len(pts)
+            for i in range(n):
+                a, b = pts[i], pts[(i + 1) % n]
+                dx, dy = b.x() - a.x(), b.y() - a.y()
+                len2 = dx * dx + dy * dy
+                if len2 <= 1e-9:
+                    continue
+                t = ((img.x() - a.x()) * dx + (img.y() - a.y()) * dy) / len2
+                t = max(0.0, min(1.0, t))
+                px, py = a.x() + t * dx, a.y() + t * dy
+                d = math.hypot(img.x() - px, img.y() - py)
+                if d <= best_d:
+                    best_d = d
+                    best_i = i
+                    best_point = QPointF(px, py)
+            if best_i < 0 or best_point is None:
+                continue
+            coords = [[round(p.x(), 1), round(p.y(), 1)] for p in pts]
+            coords.insert(
+                best_i + 1,
+                [round(best_point.x(), 1), round(best_point.y(), 1)],
+            )
+            self._reset_edit()
+            self.update()
+            self.sig_update_annotation.emit(cand.annotation, coords)
+            return True
+        return False
+
     # ------------------------------------------------------------------ #
     # 选中标注编辑（移动 / 缩放 / 顶点拖动）
     # ------------------------------------------------------------------ #
@@ -537,6 +681,7 @@ class ImageCanvas(QWidget):
             and not ov.locked
             and ov.annotation is not None
             and getattr(ov.annotation, "producer", "") == "manual"
+            and getattr(ov.annotation, "type", "") != "cls"
         )
 
     def _hit_handle(self, ov: Overlay, pos: QPointF) -> int:
@@ -622,7 +767,8 @@ class ImageCanvas(QWidget):
         elif self._edit_kind == "vertex" and self._edit_origin_points:
             pts = [QPointF(p) for p in self._edit_origin_points]
             if 0 <= self._edit_handle < len(pts):
-                pts[self._edit_handle] = cur
+                ann_id = getattr(getattr(ov, "annotation", None), "ann_id", "")
+                pts[self._edit_handle] = self._snap_point(cur, exclude_ann_id=ann_id)
                 self._edit_preview_points = pts
                 xs = [p.x() for p in pts]
                 ys = [p.y() for p in pts]
@@ -721,9 +867,11 @@ class ImageCanvas(QWidget):
             event.accept()
             return
         if event.button() == Qt.MouseButton.RightButton and self._tool in (
-            self.TOOL_QUAD, self.TOOL_POLYGON, self.TOOL_BRUSH,
+            self.TOOL_QUAD, self.TOOL_OBB, self.TOOL_KEYPOINT,
+            self.TOOL_POLYGON, self.TOOL_BRUSH,
         ):
             self._quad_points = []
+            self._kp_points = []
             self._poly_points = []
             self._poly_hover = None
             self._brush_points = []
@@ -748,7 +896,7 @@ class ImageCanvas(QWidget):
                 self._finish_polygon()
                 event.accept()
                 return
-            img = self._clamp_to_image(self._w2i(event.position()))
+            img = self._snap_point(self._clamp_to_image(self._w2i(event.position())))
             self._poly_points.append(img)
             self._poly_hover = img
             self.update()
@@ -765,6 +913,10 @@ class ImageCanvas(QWidget):
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SELECT:
+            if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                if self._delete_vertex_at(event.position()):
+                    event.accept()
+                    return
             label_ov = self._label_overlay_at(event.position())
             if label_ov is not None and self._editable(label_ov):
                 self._selected = label_ov
@@ -794,6 +946,41 @@ class ImageCanvas(QWidget):
                     for p in src_pts
                 ]
                 self.sig_new_quad.emit(self._label_provider() or "", pts)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_OBB:
+            if self._pixmap is None:
+                event.accept()
+                return
+            img = self._snap_point(self._clamp_to_image(self._w2i(event.position())))
+            self._quad_points.append(img)
+            self.update()
+            if len(self._quad_points) >= 4:
+                raw_pts = self._quad_points[:4]
+                self._quad_points = []
+                rect_pts = min_area_rect_points(raw_pts)
+                src_pts = rect_pts or raw_pts
+                pts = [
+                    [round(max(0.0, float(p[0])), 1), round(max(0.0, float(p[1])), 1)]
+                    for p in src_pts
+                ]
+                self.sig_new_obb.emit(self._label_provider() or "", pts)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_KEYPOINT:
+            if self._pixmap is None:
+                event.accept()
+                return
+            img = self._snap_point(self._clamp_to_image(self._w2i(event.position())))
+            self._kp_points.append(img)
+            self.update()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_CLS:
+            if self._pixmap is None:
+                event.accept()
+                return
+            self.sig_new_cls.emit(self._label_provider() or "")
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
@@ -827,7 +1014,9 @@ class ImageCanvas(QWidget):
             event.accept()
             return
         if self._tool == self.TOOL_POLYGON and self._poly_points:
-            self._poly_hover = self._clamp_to_image(self._w2i(event.position()))
+            self._poly_hover = self._snap_point(
+                self._clamp_to_image(self._w2i(event.position()))
+            )
             self.update()
             event.accept()
             return
@@ -884,9 +1073,21 @@ class ImageCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_KEYPOINT:
+            if self._pixmap is not None:
+                pt = self._snap_point(
+                    self._clamp_to_image(self._w2i(event.position()))
+                )
+                if not self._kp_points or (pt - self._kp_points[-1]).manhattanLength() > 1e-3:
+                    self._kp_points.append(pt)
+            self._finish_keypoints()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_POLYGON:
             if self._pixmap is not None and self._poly_points:
-                pt = self._clamp_to_image(self._w2i(event.position()))
+                pt = self._snap_point(
+                    self._clamp_to_image(self._w2i(event.position()))
+                )
                 if (pt - self._poly_points[-1]).manhattanLength() > 1e-3:
                     self._poly_points.append(pt)
                 self._poly_hover = None
@@ -894,6 +1095,10 @@ class ImageCanvas(QWidget):
                 self._finish_polygon()
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SELECT:
+            if self._insert_vertex_at(event.position()):
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.LeftButton and self._tool in (
             self.TOOL_SELECT, self.TOOL_RECT,
         ):
@@ -929,11 +1134,20 @@ class ImageCanvas(QWidget):
                 self.sig_redo.emit()
                 event.accept()
                 return
+            if key in (Qt.Key.Key_D, Qt.Key.Key_R):
+                ann = self._copy_source_annotation()
+                if ann is not None:
+                    self.sig_copy_annotation.emit(ann)
+                event.accept()
+                return
         if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             hotkeys = {
                 Qt.Key.Key_V: self.TOOL_SELECT,
                 Qt.Key.Key_R: self.TOOL_RECT,
                 Qt.Key.Key_Q: self.TOOL_QUAD,
+                Qt.Key.Key_O: self.TOOL_OBB,
+                Qt.Key.Key_K: self.TOOL_KEYPOINT,
+                Qt.Key.Key_C: self.TOOL_CLS,
                 Qt.Key.Key_P: self.TOOL_POLYGON,
                 Qt.Key.Key_B: self.TOOL_BRUSH,
                 Qt.Key.Key_E: self.TOOL_ERASER,
@@ -964,6 +1178,7 @@ class ImageCanvas(QWidget):
             return
         if event.key() == Qt.Key.Key_Escape:
             self._quad_points = []
+            self._kp_points = []
             self._poly_points = []
             self._poly_hover = None
             self._brush_points = []
@@ -974,9 +1189,11 @@ class ImageCanvas(QWidget):
             self.update()
             event.accept()
             return
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._tool == self.TOOL_POLYGON:
-            if len(self._poly_points) >= 3:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self._tool == self.TOOL_POLYGON and len(self._poly_points) >= 3:
                 self._finish_polygon()
+            elif self._tool == self.TOOL_KEYPOINT and self._kp_points:
+                self._finish_keypoints()
             event.accept()
             return
         if event.key() == Qt.Key.Key_F:
@@ -1112,6 +1329,12 @@ class ImageCanvas(QWidget):
                 )
                 painter.setPen(QPen(QColor("#FFFFFF"), 1.2 / self._scale))
                 painter.drawEllipse(p, r, r)
+        if self._kp_points:
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.2 / self._scale))
+            painter.setBrush(QColor("#F59E0B"))
+            r = 4.5 / self._scale
+            for p in self._kp_points:
+                painter.drawEllipse(p, r, r)
         if self._brush_points:
             poly = QPolygonF(self._brush_points)
             pen = QPen(QColor("#2563EB"), 2.0 / self._scale)
@@ -1131,6 +1354,12 @@ class ImageCanvas(QWidget):
         hints = {
             self.TOOL_QUAD:
                 "四点框：依次点击 4 个点 · 右键/Esc 取消 · 滚轮缩放 · 中键平移",
+            self.TOOL_OBB:
+                "旋转框：依次点击 4 个点（自动取最小外接旋转矩形）· 右键/Esc 取消",
+            self.TOOL_KEYPOINT:
+                "关键点：依次点击点位 · 双击/Enter 完成 · 右键/Esc 取消",
+            self.TOOL_CLS:
+                "分类：点击图像标注当前类别",
             self.TOOL_POLYGON:
                 "多边形：依次点击顶点 · 双击/点击起点/Enter 完成 · 右键/Esc 取消",
             self.TOOL_BRUSH:
@@ -1138,7 +1367,7 @@ class ImageCanvas(QWidget):
             self.TOOL_ERASER:
                 "橡皮擦：点击人工标注删除 · 滚轮缩放 · 中键平移",
             self.TOOL_SELECT:
-                "选择：拖动框移动 · 拖控制点缩放/顶点 · A/D 切图 · Del 删除 · 中键平移",
+                "选择：拖动移动 · 拖控制点/顶点 · 双击边插点 · Alt+点删点 · Ctrl+D 复制 · Del 删除",
         }
         hint = hints.get(
             self._tool,
@@ -1154,12 +1383,27 @@ class ImageCanvas(QWidget):
             pen = QPen(QColor("#0F172A"), 3.2 / self._scale)
         else:
             pen = QPen(color, 2.0 / self._scale)
-        painter.setPen(pen)
-        painter.setBrush(QColor(color.red(), color.green(), color.blue(), 34))
-        if ov.points:
-            painter.drawPolygon(ov.points)
-        else:
+        ann_type = getattr(ov.annotation, "type", "")
+        if ann_type == "keypoint":
+            painter.setPen(QPen(color, 2.0 / self._scale, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(ov.rect)
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.2 / self._scale))
+            painter.setBrush(color)
+            r = 4.0 / self._scale
+            for pt in ov.points:
+                painter.drawEllipse(pt, r, r)
+        elif ann_type == "cls":
+            painter.setPen(pen)
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 46))
+            painter.drawRoundedRect(ov.rect, 4.0 / self._scale, 4.0 / self._scale)
+        else:
+            painter.setPen(pen)
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 34))
+            if ov.points:
+                painter.drawPolygon(ov.points)
+            else:
+                painter.drawRect(ov.rect)
 
         # 选中可编辑标注时绘制控制点
         if selected and self._editable(ov) and self._tool == self.TOOL_SELECT:

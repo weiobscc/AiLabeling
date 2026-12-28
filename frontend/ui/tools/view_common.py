@@ -35,6 +35,7 @@ def build_overlays(
     if sample is None:
         return []
     overlays: List[Overlay] = []
+    cls_seq = 0
     for ann in sample.annotations:
         if only_label is not None and ann.label != only_label:
             continue
@@ -49,6 +50,9 @@ def build_overlays(
         if ann.type == "ocr_quad":
             label = ann.text or "text"
             overlay_text = ""
+        elif ann.type == "cls":
+            label = f"[分类] {ann.label or '?'}"
+            overlay_text = ""
         else:
             label = ann.label or ("AI" if is_auto else "?")
             overlay_text = getattr(ann, "text", "") or ""
@@ -56,7 +60,22 @@ def build_overlays(
         points: List[QPointF] = []
         rect: Optional[QRectF] = None
         coords = ann.coords or []
-        if ann.type in ("poly", "ocr_quad") or (coords and isinstance(coords[0], (list, tuple))):
+        if ann.type == "cls":
+            rect = QRectF(12, 12 + cls_seq * 34, 180, 26)
+            cls_seq += 1
+        elif ann.type == "keypoint":
+            pts = []
+            for p in coords:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    pts.append(QPointF(float(p[0]), float(p[1])))
+            if not pts:
+                continue
+            xs = [p.x() for p in pts]
+            ys = [p.y() for p in pts]
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            rect = QRectF(x1 - 4, y1 - 4, max(8.0, x2 - x1 + 8), max(8.0, y2 - y1 + 8))
+            points = pts
+        elif ann.type in ("poly", "ocr_quad", "obb") or (coords and isinstance(coords[0], (list, tuple))):
             pts = []
             for p in coords:
                 if isinstance(p, (list, tuple)) and len(p) >= 2:

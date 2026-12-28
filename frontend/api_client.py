@@ -214,6 +214,7 @@ class ApiClient:
         val_ratio: float = 0.2,
         test_ratio: float = 0.0,
         seed: int = 42,
+        generate_configs: bool = False,
     ) -> dict:
         return self._post("/api/export/dataset", {
             "project_id": project_id,
@@ -225,6 +226,7 @@ class ApiClient:
             "val_ratio": val_ratio,
             "test_ratio": test_ratio,
             "seed": seed,
+            "generate_configs": generate_configs,
         })
 
     def export_yolo(
@@ -238,6 +240,7 @@ class ApiClient:
         val_ratio: float = 0.2,
         test_ratio: float = 0.0,
         seed: int = 42,
+        generate_configs: bool = False,
     ) -> dict:
         return self.export_dataset(
             project_id=project_id,
@@ -249,6 +252,7 @@ class ApiClient:
             val_ratio=val_ratio,
             test_ratio=test_ratio,
             seed=seed,
+            generate_configs=generate_configs,
         )
 
     def export_paddleocr(

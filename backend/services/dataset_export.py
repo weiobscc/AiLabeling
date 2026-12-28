@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import time
+from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image
@@ -27,7 +28,19 @@ from backend.services.preprocess_service import (
 from backend.services.project_service import resolve_project_root
 from backend.tools_registry import TOOL_REGISTRY, default_params
 
-EXPORT_FORMATS = ("yolo_det", "yolo_seg", "coco_det", "coco_seg")
+EXPORT_FORMATS = (
+    "yolo_det", "yolo_seg", "yolo_obb", "yolo_pose", "yolo_cls",
+    "coco_det", "coco_seg",
+)
+_ALLOWED_TYPES = {
+    "yolo_det": ("rect",),
+    "coco_det": ("rect",),
+    "yolo_seg": ("rect", "poly", "ocr_quad", "obb"),
+    "coco_seg": ("rect", "poly", "ocr_quad", "obb"),
+    "yolo_obb": ("obb",),
+    "yolo_pose": ("keypoint",),
+    "yolo_cls": ("cls",),
+}
 
 
 def _clear_contents(path: str) -> None:
@@ -95,15 +108,7 @@ def preprocess_ops_for_project(project: ProjectModel) -> List[Tuple[str, Dict[st
     return ops
 
 
-def _annotation_points(ann: AnnotationModel, seg: bool) -> Optional[List[Tuple[float, float]]]:
-    if not ann.label:
-        return None
-    if seg:
-        if ann.type not in ("rect", "poly", "ocr_quad"):
-            return None
-    elif ann.type != "rect":
-        return None
-    coords = _load_json(ann.coords_json, [])
+def _coords_to_points(coords) -> Optional[List[Tuple[float, float]]]:
     if not isinstance(coords, list) or not coords:
         return None
     if isinstance(coords[0], (list, tuple)):
@@ -112,11 +117,20 @@ def _annotation_points(ann: AnnotationModel, seg: bool) -> Optional[List[Tuple[f
             for p in coords
             if isinstance(p, (list, tuple)) and len(p) >= 2
         ]
-        return pts if len(pts) >= 3 else None
+        return pts or None
     if len(coords) >= 4:
         x1, y1, x2, y2 = [float(v) for v in coords[:4]]
         return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
     return None
+
+
+def _points_in_bounds(pts: List[Tuple[float, float]], w: int, h: int) -> bool:
+    if w <= 0 or h <= 0:
+        return True
+    for x, y in pts:
+        if x < -0.5 or y < -0.5 or x > w + 0.5 or y > h + 0.5:
+            return False
+    return True
 
 
 def _clamp_point(pt: Tuple[float, float], w: int, h: int) -> Tuple[float, float]:
@@ -149,6 +163,10 @@ def _build_records(
     image_source: str,
 ) -> Dict[str, Any]:
     seg = fmt.endswith("_seg")
+    cls_task = fmt == "yolo_cls"
+    pose_task = fmt == "yolo_pose"
+    obb_task = fmt == "yolo_obb"
+    allowed_types = _ALLOWED_TYPES.get(fmt, ("rect",))
     use_preprocessed = image_source == "preprocessed"
     ops = preprocess_ops_for_project(project) if use_preprocessed else []
     effective_source = "preprocessed" if (use_preprocessed and ops) else "original"
@@ -156,24 +174,39 @@ def _build_records(
         "流程中未配置预处理节点，已回退为原图导出"
         if use_preprocessed and not ops else ""
     )
+    project_labels = {lb.name for lb in project.labels if lb.name}
 
     records: List[Dict[str, Any]] = []
     labels: set = set()
+    issues: List[Dict[str, Any]] = []
     skipped_empty = 0
     skipped_no_size = 0
 
+    def add_issue(code: str, sm: SampleModel, message: str,
+                  ann: Optional[AnnotationModel] = None) -> None:
+        issues.append({
+            "code": code,
+            "level": "warning",
+            "sample_id": int(getattr(sm, "id", 0) or 0),
+            "sample_path": sm.path,
+            "ann_id": getattr(ann, "ann_id", "") if ann is not None else "",
+            "message": message,
+        })
+
     for sm in sorted(project.samples, key=lambda s: s.path):
-        raw: List[Tuple[AnnotationModel, List[Tuple[float, float]]]] = []
+        raw: List[AnnotationModel] = []
         for ann in sm.annotations:
             if not include_auto and ann.producer != "manual":
                 continue
-            pts = _annotation_points(ann, seg)
-            if pts is not None:
-                raw.append((ann, pts))
+            if ann.type not in allowed_types:
+                continue
+            raw.append(ann)
         if not raw:
             skipped_empty += 1
+            add_issue("empty_annotation", sm, f"样本没有适用于 {fmt} 的有效标注")
             continue
 
+        orig_w, orig_h = _sample_size(sm)
         processed_img: Optional[Image.Image] = None
         affine: Affine = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
         if effective_source == "preprocessed":
@@ -188,31 +221,114 @@ def _build_records(
                 skipped_no_size += 1
                 continue
         else:
-            w, h = _sample_size(sm)
+            w, h = orig_w, orig_h
             if w <= 0 or h <= 0:
                 skipped_no_size += 1
                 continue
+        vw = orig_w if orig_w > 0 else w
+        vh = orig_h if orig_h > 0 else h
 
         anns_out: List[Dict[str, Any]] = []
-        for ann, pts in raw:
+        for ann in raw:
+            label = str(ann.label or "").strip()
+            if not label:
+                add_issue("invalid_label", sm, "标注类别为空", ann)
+                continue
+            if project_labels and label not in project_labels:
+                add_issue("invalid_label", sm, f"类别「{label}」未在项目标签中声明", ann)
+            if cls_task:
+                anns_out.append({
+                    "kind": "cls", "label": label,
+                    "bbox": None, "poly": None, "points": None,
+                })
+                labels.add(label)
+                continue
+
+            coords = _load_json(ann.coords_json, [])
+            raw_pts = _coords_to_points(coords)
+            if raw_pts is None:
+                add_issue("invalid_box", sm, f"标注「{label}」坐标无效", ann)
+                continue
+            if not _points_in_bounds(raw_pts, vw, vh):
+                add_issue(
+                    "out_of_bounds", sm,
+                    f"标注「{label}」坐标超出图像范围 {vw}x{vh}", ann,
+                )
             mapped = [
-                _clamp_point(apply_affine_point(affine, p), w, h) for p in pts
+                _clamp_point(apply_affine_point(affine, p), w, h) for p in raw_pts
             ]
-            x1, y1, x2, y2 = _bbox_of(mapped)
-            bw, bh = x2 - x1, y2 - y1
-            if bw <= 1e-6 or bh <= 1e-6:
-                continue
-            poly = mapped
-            if seg and (len(poly) < 3 or _poly_area(poly) <= 1e-6):
-                continue
-            anns_out.append({
-                "label": ann.label,
-                "bbox": (x1, y1, bw, bh),
-                "poly": poly if seg else None,
-            })
-            labels.add(ann.label)
+
+            if pose_task:
+                meta = _load_json(ann.meta_json, {}) or {}
+                bbox_meta = meta.get("bbox") if isinstance(meta, dict) else None
+                if (
+                    isinstance(bbox_meta, (list, tuple)) and len(bbox_meta) >= 4
+                ):
+                    bx1, by1, bx2, by2 = [float(v) for v in bbox_meta[:4]]
+                    corners = [
+                        _clamp_point(apply_affine_point(affine, p), w, h)
+                        for p in ((bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2))
+                    ]
+                    x1, y1, x2, y2 = _bbox_of(corners)
+                else:
+                    x1, y1, x2, y2 = _bbox_of(mapped)
+                bw, bh = x2 - x1, y2 - y1
+                if bw < 2.0:
+                    x1 = max(0.0, x1 - 2.0)
+                    x2 = min(float(w), x2 + 2.0)
+                    bw = x2 - x1
+                if bh < 2.0:
+                    y1 = max(0.0, y1 - 2.0)
+                    y2 = min(float(h), y2 + 2.0)
+                    bh = y2 - y1
+                if not mapped or bw <= 1e-6 or bh <= 1e-6:
+                    add_issue("tiny_box", sm, f"关键点标注「{label}」范围过小", ann)
+                    continue
+                visibility = meta.get("visibility") if isinstance(meta, dict) else None
+                vis = [int(v) for v in visibility] if isinstance(visibility, list) else []
+                while len(vis) < len(mapped):
+                    vis.append(2)
+                anns_out.append({
+                    "kind": "keypoint", "label": label,
+                    "bbox": (x1, y1, bw, bh), "poly": None,
+                    "points": mapped, "visibility": vis[:len(mapped)],
+                })
+            elif obb_task:
+                if len(mapped) < 4:
+                    add_issue("invalid_box", sm, f"旋转框「{label}」需要 4 个角点", ann)
+                    continue
+                pts4 = mapped[:4]
+                x1, y1, x2, y2 = _bbox_of(pts4)
+                bw, bh = x2 - x1, y2 - y1
+                if bw < 2.0 or bh < 2.0:
+                    add_issue("tiny_box", sm, f"旋转框「{label}」{bw:.1f}x{bh:.1f} 过小", ann)
+                    continue
+                anns_out.append({
+                    "kind": "obb", "label": label,
+                    "bbox": (x1, y1, bw, bh), "poly": None,
+                    "points": pts4,
+                })
+            else:
+                x1, y1, x2, y2 = _bbox_of(mapped)
+                bw, bh = x2 - x1, y2 - y1
+                if bw <= 1e-6 or bh <= 1e-6:
+                    continue
+                if bw < 2.0 or bh < 2.0:
+                    add_issue("tiny_box", sm, f"标注「{label}」{bw:.1f}x{bh:.1f} 过小", ann)
+                    continue
+                poly = mapped
+                if seg and (len(poly) < 3 or _poly_area(poly) <= 1e-6):
+                    continue
+                anns_out.append({
+                    "kind": "seg" if seg else "det",
+                    "label": label,
+                    "bbox": (x1, y1, bw, bh),
+                    "poly": poly if seg else None,
+                })
+            labels.add(label)
         if not anns_out:
             skipped_empty += 1
+            add_issue("empty_annotation", sm, "样本没有可导出的有效标注")
             continue
         records.append({
             "sample": sm,
@@ -222,6 +338,7 @@ def _build_records(
             "anns": anns_out,
         })
 
+    counts = dict(Counter(i["code"] for i in issues))
     return {
         "records": records,
         "classes": sorted(labels),
@@ -230,6 +347,8 @@ def _build_records(
         "image_source": effective_source,
         "fallback_note": fallback_note,
         "ops": ops if effective_source == "preprocessed" else [],
+        "issues": issues,
+        "validation_counts": counts,
     }
 
 
@@ -271,16 +390,31 @@ def _split_records(
     return out
 
 
-def _write_yolo_meta(output_dir: str, classes: List[str], has_test: bool) -> None:
+def _write_yolo_meta(
+    output_dir: str, classes: List[str], has_test: bool,
+    task: str = "det", kpt_count: int = 0,
+) -> None:
     names = "\n".join(f"  {i}: {lb}" for i, lb in enumerate(classes))
-    lines = [
-        "# AiLabeling YOLO 格式导出",
-        f"path: {os.path.abspath(output_dir)}",
-        "train: images/train",
-        "val: images/val",
-    ]
-    if has_test:
-        lines.append("test: images/test")
+    if task == "cls":
+        lines = [
+            "# AiLabeling YOLO 分类格式导出",
+            f"path: {os.path.abspath(output_dir)}",
+            "train: train",
+            "val: val",
+        ]
+        if has_test:
+            lines.append("test: test")
+    else:
+        lines = [
+            f"# AiLabeling YOLO ({task}) 格式导出",
+            f"path: {os.path.abspath(output_dir)}",
+            "train: images/train",
+            "val: images/val",
+        ]
+        if has_test:
+            lines.append("test: images/test")
+        if task == "pose" and kpt_count > 0:
+            lines.append(f"kpt_shape: [{kpt_count}, 3]")
     lines += [f"nc: {len(classes)}", "names:", names, ""]
     with open(os.path.join(output_dir, "data.yaml"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -293,9 +427,10 @@ def _write_yolo_split(
     split: str,
     records: List[Dict[str, Any]],
     cls_map: Dict[str, int],
-    seg: bool,
+    task: str,
     copy_images: bool,
     image_source: str,
+    kpt_count: int = 0,
 ) -> Tuple[int, int, int]:
     img_dir = os.path.join(output_dir, "images", split)
     lbl_dir = os.path.join(output_dir, "labels", split)
@@ -335,13 +470,45 @@ def _write_yolo_split(
         lines: List[str] = []
         for ann in rec["anns"]:
             cls_id = cls_map[ann["label"]]
-            if seg:
+            if task == "seg":
                 coords: List[str] = []
                 for px, py in ann["poly"]:
                     coords.append(f"{max(0.0, min(1.0, px / w)):.6f}")
                     coords.append(f"{max(0.0, min(1.0, py / h)):.6f}")
                 if len(coords) >= 6:
                     lines.append(f"{cls_id} " + " ".join(coords))
+            elif task == "obb":
+                pts = (ann.get("points") or [])[:4]
+                if len(pts) < 4:
+                    continue
+                coords = []
+                for px, py in pts:
+                    coords.append(f"{max(0.0, min(1.0, px / w)):.6f}")
+                    coords.append(f"{max(0.0, min(1.0, py / h)):.6f}")
+                lines.append(f"{cls_id} " + " ".join(coords))
+            elif task == "pose":
+                x1, y1, bw, bh = ann["bbox"]
+                cx = (x1 + bw / 2.0) / w
+                cy = (y1 + bh / 2.0) / h
+                parts = [
+                    str(cls_id), f"{cx:.6f}", f"{cy:.6f}",
+                    f"{bw / w:.6f}", f"{bh / h:.6f}",
+                ]
+                pts = ann.get("points") or []
+                vis = ann.get("visibility") or []
+                total_k = max(1, int(kpt_count or len(pts)))
+                for i in range(total_k):
+                    if i < len(pts):
+                        px, py = pts[i]
+                        v = int(vis[i]) if i < len(vis) else 2
+                        parts.extend([
+                            f"{max(0.0, min(1.0, px / w)):.6f}",
+                            f"{max(0.0, min(1.0, py / h)):.6f}",
+                            str(v),
+                        ])
+                    else:
+                        parts.extend(["0", "0", "0"])
+                lines.append(" ".join(parts))
             else:
                 x1, y1, bw, bh = ann["bbox"]
                 cx = (x1 + bw / 2.0) / w
@@ -354,6 +521,47 @@ def _write_yolo_split(
         exported += 1
         total_shapes += len(lines)
     return exported, total_shapes, copied
+
+
+def _write_yolo_cls_split(
+    output_dir: str,
+    split: str,
+    records: List[Dict[str, Any]],
+    copy_images: bool,
+    image_source: str,
+) -> Tuple[int, int, int]:
+    split_dir = os.path.join(output_dir, split)
+    os.makedirs(split_dir, exist_ok=True)
+    exported = 0
+    copied = 0
+    for rec in records:
+        sm: SampleModel = rec["sample"]
+        anns = rec["anns"]
+        label = anns[0]["label"] if anns else "class"
+        folder = str(label).replace("/", "_").replace("\\", "_") or "class"
+        dest_dir = os.path.join(split_dir, folder)
+        os.makedirs(dest_dir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(sm.path))[0]
+        ext = ".jpg" if image_source == "preprocessed" else (
+            os.path.splitext(sm.path)[1].lower() or ".png"
+        )
+        name = f"{stem}{ext}"
+        k = 1
+        while os.path.exists(os.path.join(dest_dir, name)):
+            name = f"{stem}_{k}{ext}"
+            k += 1
+        if image_source == "preprocessed":
+            rec["image"].save(os.path.join(dest_dir, name), format="JPEG", quality=95)
+            copied += 1
+        elif copy_images and os.path.isfile(sm.path):
+            try:
+                shutil.copyfile(sm.path, os.path.join(dest_dir, name))
+                copied += 1
+            except OSError:
+                pass
+        rec["file_name"] = f"{split}/{folder}/{name}"
+        exported += 1
+    return exported, exported, copied
 
 
 def _write_coco_split(
@@ -453,6 +661,54 @@ def _write_coco_split(
     return exported, total_shapes, copied
 
 
+def _write_coco_configs(out_dir: str, classes: List[str], has_test: bool) -> List[str]:
+    configs_dir = os.path.join(out_dir, "configs")
+    os.makedirs(configs_dir, exist_ok=True)
+    names = "\n".join(f"  {i}: {lb}" for i, lb in enumerate(classes))
+    yolo_lines = [
+        "# Ultralytics YOLO 数据集配置（COCO 标注目录配套说明）",
+        f"path: {os.path.abspath(out_dir)}",
+        "train: images/train",
+        "val: images/val",
+    ]
+    if has_test:
+        yolo_lines.append("test: images/test")
+    yolo_lines += [f"nc: {len(classes)}", "names:", names, ""]
+    ultralytics_path = os.path.join(configs_dir, "ultralytics_coco.yaml")
+    with open(ultralytics_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(yolo_lines))
+    readme_path = os.path.join(configs_dir, "mmdetection_README.md")
+    class_list = ", ".join(f"'{c}'" for c in classes)
+    readme = (
+        "# COCO 导出目录与训练框架配置说明\n\n"
+        f"- 图片目录：`images/train`、`images/val`"
+        + ("、`images/test`" if has_test else "")
+        + "\n"
+        "- 标注目录：`annotations/instances_train.json`、`instances_val.json`"
+        + ("、`instances_test.json`" if has_test else "")
+        + "\n"
+        f"- 类别（{len(classes)}）：{class_list}\n\n"
+        "## Ultralytics\n\n"
+        "可直接使用同目录 `ultralytics_coco.yaml`，或在训练脚本中指定 `data=configs/ultralytics_coco.yaml`。\n"
+        "注意：Ultralytics 默认从 YOLO txt 标签读取；若直接用 COCO JSON 训练，"
+        "需先转换为 YOLO 格式，或将 `annotations/` 提供给支持 COCO 的训练框架。\n\n"
+        "## MMDetection\n\n"
+        "在 dataset 配置中使用 `CocoDataset`：\n\n"
+        "```python\n"
+        "data_root = r'" + os.path.abspath(out_dir) + "'\n"
+        "ann_file = 'annotations/instances_train.json'\n"
+        "data_prefix = dict(img='images/train/')\n"
+        f"metainfo = dict(classes={tuple(classes)!r})\n"
+        "```\n"
+    )
+    with open(readme_path, "w", encoding="utf-8") as f:
+        f.write(readme)
+    return [
+        os.path.relpath(ultralytics_path, out_dir).replace("\\", "/"),
+        os.path.relpath(readme_path, out_dir).replace("\\", "/"),
+    ]
+
+
 def export_dataset(
     db: Session,
     project: ProjectModel,
@@ -465,16 +721,26 @@ def export_dataset(
     val_ratio: float = 0.2,
     test_ratio: float = 0.0,
     seed: int = 42,
+    generate_configs: bool = False,
 ) -> Dict[str, Any]:
     fmt = fmt if fmt in EXPORT_FORMATS else "yolo_det"
     out_dir = _resolve_output_dir(project, output_dir, fmt)
 
-    images_root = os.path.join(out_dir, "images")
-    labels_root = os.path.join(out_dir, "labels")
-    ann_root = os.path.join(out_dir, "annotations")
-    for d in (images_root, labels_root, ann_root):
-        os.makedirs(d, exist_ok=True)
-        _clear_contents(d)
+    if fmt == "yolo_cls":
+        for split in ("train", "val", "test"):
+            split_dir = os.path.join(out_dir, split)
+            if os.path.isdir(split_dir):
+                shutil.rmtree(split_dir, ignore_errors=True)
+    else:
+        images_root = os.path.join(out_dir, "images")
+        labels_root = os.path.join(out_dir, "labels")
+        ann_root = os.path.join(out_dir, "annotations")
+        for d in (images_root, labels_root, ann_root):
+            os.makedirs(d, exist_ok=True)
+            _clear_contents(d)
+        configs_root = os.path.join(out_dir, "configs")
+        if fmt.startswith("coco") and generate_configs and os.path.isdir(configs_root):
+            shutil.rmtree(configs_root, ignore_errors=True)
 
     built = _build_records(project, fmt, include_auto, image_source)
     records = built["records"]
@@ -489,20 +755,53 @@ def export_dataset(
     exported_images = 0
     total_shapes = 0
     copied_images = 0
+    has_test = bool(split_records.get("test"))
 
-    if fmt.startswith("yolo"):
+    if fmt == "yolo_cls":
         for split in ("train", "val", "test"):
             items = split_records.get(split, [])
             if split == "test" and not items:
                 continue
-            exp, shapes, copied = _write_yolo_split(
-                out_dir, split, items, cls_map, seg, copy_images, effective_source
+            exp, shapes, copied = _write_yolo_cls_split(
+                out_dir, split, items, copy_images, effective_source
             )
             exported_images += exp
             total_shapes += shapes
             copied_images += copied
             split_files[split] = [r["file_name"] for r in items]
-        _write_yolo_meta(out_dir, classes, bool(split_records.get("test")))
+        _write_yolo_meta(out_dir, classes, has_test, task="cls")
+    elif fmt.startswith("yolo"):
+        task = (
+            "seg" if seg else
+            "obb" if fmt == "yolo_obb" else
+            "pose" if fmt == "yolo_pose" else
+            "det"
+        )
+        kpt_count = 0
+        if task == "pose":
+            kpt_count = max(
+                (
+                    len(ann.get("points") or [])
+                    for rec in records for ann in rec["anns"]
+                    if ann.get("kind") == "keypoint"
+                ),
+                default=0,
+            )
+        for split in ("train", "val", "test"):
+            items = split_records.get(split, [])
+            if split == "test" and not items:
+                continue
+            exp, shapes, copied = _write_yolo_split(
+                out_dir, split, items, cls_map, task,
+                copy_images, effective_source, kpt_count=kpt_count,
+            )
+            exported_images += exp
+            total_shapes += shapes
+            copied_images += copied
+            split_files[split] = [r["file_name"] for r in items]
+        _write_yolo_meta(
+            out_dir, classes, has_test, task=task, kpt_count=kpt_count
+        )
     else:
         for split in ("train", "val", "test"):
             items = split_records.get(split, [])
@@ -516,6 +815,36 @@ def export_dataset(
             total_shapes += shapes
             copied_images += copied
             split_files[split] = [r["file_name"] for r in items]
+
+    config_files: List[str] = []
+    if fmt.startswith("coco") and generate_configs:
+        config_files = _write_coco_configs(out_dir, classes, has_test)
+
+    validation_counts = dict(built.get("validation_counts", {}))
+    validation_issues = list(built.get("issues", []))
+    validation_path = os.path.join(out_dir, "validation.json")
+    with open(validation_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "format": fmt,
+            "counts": validation_counts,
+            "total": len(validation_issues),
+            "issues": validation_issues,
+        }, f, ensure_ascii=False, indent=2)
+    log_path = os.path.join(out_dir, "export_log.txt")
+    log_lines = [
+        f"AiLabeling export log",
+        f"format: {fmt}",
+        f"output: {out_dir}",
+        f"images: {exported_images}, shapes: {total_shapes}",
+        f"validation issues: {len(validation_issues)} ({validation_counts})",
+    ]
+    for issue in validation_issues:
+        log_lines.append(
+            f"[{issue['code']}] sample_id={issue['sample_id']} "
+            f"ann_id={issue['ann_id']} path={issue['sample_path']} :: {issue['message']}"
+        )
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(log_lines) + "\n")
 
     manifest = {
         "name": os.path.basename(os.path.normpath(out_dir)),
@@ -533,6 +862,10 @@ def export_dataset(
             "counts": split_counts,
             "files": split_files,
         },
+        "validation": {
+            "total": len(validation_issues),
+            "counts": validation_counts,
+        },
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "source_project": project.name,
     }
@@ -542,6 +875,8 @@ def export_dataset(
     else:
         manifest["image_root"] = "images"
         manifest["annotations_dir"] = "annotations"
+    if config_files:
+        manifest["configs"] = config_files
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
@@ -562,6 +897,14 @@ def export_dataset(
         summary_parts.append(f"跳过(无有效标注)：{skipped_empty} 张")
     if skipped_no_size:
         summary_parts.append(f"跳过(缺尺寸/处理失败)：{skipped_no_size} 张")
+    if validation_issues:
+        summary_parts.append(
+            f"校验：发现 {len(validation_issues)} 个问题"
+            f"（{', '.join(f'{k} x{v}' for k, v in validation_counts.items())}），"
+            "详见 validation.json / export_log.txt"
+        )
+    if config_files:
+        summary_parts.append("训练框架配置：" + "、".join(config_files))
     return {
         "output_dir": out_dir,
         "task_type": fmt,
@@ -574,5 +917,11 @@ def export_dataset(
         "skipped_empty": skipped_empty,
         "skipped_no_size": skipped_no_size,
         "splits": split_counts,
+        "validation": {
+            "total": len(validation_issues),
+            "counts": validation_counts,
+            "report_path": validation_path,
+            "log_path": log_path,
+        },
         "summary": "\n".join(summary_parts),
     }

@@ -94,7 +94,7 @@ def _resolve_image(source: str, ref: Optional[str], stem: str,
 
 
 def _add_ann(entry: Dict[str, Any], label: str, coords: List[Any],
-             ann_type: str, text: str = "") -> None:
+             ann_type: str, text: str = "", meta: Optional[Dict[str, Any]] = None) -> None:
     if ann_type == "ocr_quad":
         label = "text"
     label = str(label or "").strip() or "object"
@@ -103,6 +103,7 @@ def _add_ann(entry: Dict[str, Any], label: str, coords: List[Any],
         "label": label,
         "coords": coords,
         "text": text or "",
+        "meta": dict(meta or {}),
     })
 
 
@@ -186,7 +187,23 @@ def _yolo_class_names(source: str, txt_files: List[str]) -> List[str]:
     return []
 
 
-def _parse_yolo(source: str, warnings: List[str]) -> Tuple[Dict[str, Dict[str, Any]], str]:
+def _yolo_kpt_shape(source: str) -> Optional[int]:
+    for name in ("data.yaml", "data.yml"):
+        path = os.path.join(source, name)
+        if not os.path.isfile(path):
+            continue
+        for line in _read_text(path).splitlines():
+            s = line.strip()
+            if not s.startswith("kpt_shape"):
+                continue
+            val = s.split(":", 1)[1] if ":" in s else ""
+            parts = [p.strip() for p in val.strip().strip("[]").split(",") if p.strip()]
+            if parts and parts[0].isdigit():
+                return int(parts[0])
+    return None
+
+
+def _parse_yolo(source: str, warnings: List[str], task: str = "") -> Tuple[Dict[str, Dict[str, Any]], str]:
     images = _iter_files(source, IMAGE_EXTS)
     images_by_stem: Dict[str, List[str]] = {}
     images_by_name: Dict[str, str] = {}
@@ -207,8 +224,11 @@ def _parse_yolo(source: str, warnings: List[str]) -> Tuple[Dict[str, Dict[str, A
         raise ValueError("未找到 YOLO 标注文件（labels/*.txt）")
 
     names = _yolo_class_names(source, label_files)
+    kpt_count = _yolo_kpt_shape(source)
     entries: Dict[str, Dict[str, Any]] = {}
     seg_found = False
+    pose_found = False
+    obb_found = False
 
     for tf in label_files:
         stem = os.path.splitext(os.path.basename(tf))[0]
@@ -256,7 +276,46 @@ def _parse_yolo(source: str, warnings: List[str]) -> Tuple[Dict[str, Dict[str, A
             except ValueError:
                 warnings.append(f"YOLO 数值无效：{os.path.basename(tf)} 第 {line_no} 行")
                 continue
-            if len(vals) >= 6 and len(vals) % 2 == 0:
+            is_pose = task == "pose" or (
+                task == "" and kpt_count is not None
+                and len(vals) == 4 + 3 * kpt_count
+            )
+            if is_pose and len(vals) >= 7:
+                cx, cy, bw, bh = vals[:4]
+                rest = vals[4:]
+                triples = len(rest) // 3
+                kpts: List[List[float]] = []
+                visibility: List[int] = []
+                for i in range(triples):
+                    px, py, v = rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2]
+                    if v > 0:
+                        kpts.append([
+                            round(max(0.0, min(1.0, px)) * w, 1),
+                            round(max(0.0, min(1.0, py)) * h, 1),
+                        ])
+                        visibility.append(int(round(v)))
+                x1 = max(0.0, min(1.0, cx - bw / 2.0)) * w
+                x2 = max(0.0, min(1.0, cx + bw / 2.0)) * w
+                y1 = max(0.0, min(1.0, cy - bh / 2.0)) * h
+                y2 = max(0.0, min(1.0, cy + bh / 2.0)) * h
+                meta: Dict[str, Any] = {
+                    "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                    "visibility": visibility,
+                }
+                if kpt_count:
+                    meta["keypoints_total"] = int(kpt_count)
+                if kpts:
+                    _add_ann(entry, label, kpts, "keypoint", meta=meta)
+                    pose_found = True
+            elif task == "obb" and len(vals) >= 8:
+                pts = []
+                for i in range(0, 8, 2):
+                    px = max(0.0, min(1.0, vals[i])) * w
+                    py = max(0.0, min(1.0, vals[i + 1])) * h
+                    pts.append([round(px, 1), round(py, 1)])
+                _add_ann(entry, label, pts, "obb")
+                obb_found = True
+            elif len(vals) >= 6 and len(vals) % 2 == 0:
                 pts = []
                 for i in range(0, len(vals), 2):
                     px = max(0.0, min(1.0, vals[i])) * w
@@ -275,7 +334,35 @@ def _parse_yolo(source: str, warnings: List[str]) -> Tuple[Dict[str, Dict[str, A
                     _add_ann(entry, label, [
                         round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)
                     ], "rect")
+    if pose_found:
+        return entries, "yolo_pose"
+    if obb_found:
+        return entries, "yolo_obb"
     return entries, ("yolo_seg" if seg_found else "yolo_det")
+
+
+def _parse_yolo_cls(source: str, warnings: List[str]) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    """解析 YOLO 分类目录（train/val/<类别>/图片 或 <类别>/图片）。"""
+    images = _iter_files(source, IMAGE_EXTS)
+    entries: Dict[str, Dict[str, Any]] = {}
+    split_names = {"train", "val", "test", "valid"}
+    for img in images:
+        rel = os.path.relpath(img, source).replace("\\", "/")
+        parts = rel.split("/")
+        if len(parts) < 2:
+            warnings.append(f"分类图片缺少类别目录：{rel}")
+            continue
+        parent = parts[-2]
+        if parent.lower() in split_names:
+            if len(parts) < 3:
+                warnings.append(f"分类图片缺少类别目录：{rel}")
+                continue
+            parent = parts[-3]
+        entry = _ensure_entry(entries, img)
+        _add_ann(entry, parent, [], "cls")
+    if not entries:
+        raise ValueError("未找到 YOLO 分类目录（应为 train/val/<类别>/图片）")
+    return entries, "yolo_cls"
 
 
 # ---------------------------------------------------------------------- #
@@ -490,8 +577,11 @@ def _parse_paddleocr(source: str, mode: str,
                             pts.append([round(float(p[0]), 1), round(float(p[1]), 1)])
                     if len(pts) < 3:
                         continue
+                    meta: Dict[str, Any] = {}
+                    if item.get("difficult") or item.get("ignore"):
+                        meta["difficult"] = True
                     _add_ann(entry, "text", pts, "ocr_quad",
-                             str(item.get("transcription") or ""))
+                             str(item.get("transcription") or ""), meta=meta)
         return entries, "paddleocr_det"
 
     files = []
@@ -510,7 +600,14 @@ def _parse_paddleocr(source: str, mode: str,
             line = line.strip()
             if not line or "\t" not in line:
                 continue
-            rel_path, text = line.split("\t", 1)
+            cols = line.split("\t")
+            rel_path = cols[0]
+            text = cols[1] if len(cols) > 1 else ""
+            meta: Dict[str, Any] = {}
+            if len(cols) > 2 and cols[2].strip().lower() in (
+                "1", "true", "yes", "difficult", "ignore",
+            ):
+                meta["difficult"] = True
             stem = os.path.splitext(os.path.basename(rel_path))[0]
             img = _resolve_image(source, rel_path, stem, images_by_stem, images_by_name)
             if img is None:
@@ -520,17 +617,32 @@ def _parse_paddleocr(source: str, mode: str,
             w, h = entry["width"], entry["height"]
             if w > 0 and h > 0:
                 pts = [[0.0, 0.0], [float(w), 0.0], [float(w), float(h)], [0.0, float(h)]]
-                _add_ann(entry, "text", pts, "ocr_quad", text)
+                _add_ann(entry, "text", pts, "ocr_quad", text, meta=meta)
     return entries, "paddleocr_rec"
 
 
 # ---------------------------------------------------------------------- #
 # 统一入口
 # ---------------------------------------------------------------------- #
+def _manifest_format(source: str) -> str:
+    path = os.path.join(source, "manifest.json")
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return str(data.get("format") or data.get("task_type") or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
 def _detect_format(source: str) -> str:
-    for fn in ("label.txt", "rec_gt.txt"):
-        if os.path.isfile(os.path.join(source, fn)):
-            return "paddleocr"
+    if os.path.isfile(os.path.join(source, "label.txt")):
+        return "paddleocr"
+    if os.path.isfile(os.path.join(source, "rec_gt.txt")):
+        return "paddleocr_rec"
     xmls = _iter_files(source, (".xml",))
     if xmls:
         # 粗略判断 VOC：存在 annotation 根节点
@@ -553,6 +665,11 @@ def _detect_format(source: str) -> str:
                 return "coco"
         except Exception:  # noqa: BLE001
             continue
+    if _yolo_kpt_shape(source) is not None:
+        if os.path.exists(os.path.join(source, "data.yaml")) or os.path.exists(
+            os.path.join(source, "data.yml")
+        ):
+            return "yolo_pose"
     has_yolo_labels = any(
         os.path.basename(os.path.dirname(f)).lower() == "labels"
         or os.path.exists(os.path.join(source, "classes.txt"))
@@ -561,6 +678,9 @@ def _detect_format(source: str) -> str:
     )
     if has_yolo_labels or os.path.exists(os.path.join(source, "data.yaml")):
         return "yolo"
+    images = _iter_files(source, IMAGE_EXTS)
+    if any("/" in os.path.relpath(p, source).replace("\\", "/") for p in images):
+        return "yolo_cls"
     return "auto"
 
 
@@ -570,13 +690,21 @@ def parse_dataset(source_path: str, fmt: str = "auto") -> Tuple[List[Dict[str, A
         raise ValueError(f"导入目录不存在：{source_path}")
     warnings: List[str] = []
     fmt = (fmt or "auto").lower()
+    known_yolo = ("yolo", "yolo_det", "yolo_seg", "yolo_obb", "yolo_pose", "yolo_cls")
+    if fmt in ("auto", "") and _manifest_format(source) in known_yolo:
+        fmt = _manifest_format(source)
     if fmt in ("auto", "", "yolo", "coco", "voc", "paddleocr"):
-        family = _detect_format(source) if fmt == "auto" else fmt
+        family = _detect_format(source) if fmt in ("auto", "") else fmt
         if family == "auto":
             raise ValueError("无法识别数据集格式（支持 YOLO / COCO / Pascal VOC / PaddleOCR）")
         fmt = family
-    if fmt in ("yolo", "yolo_det", "yolo_seg"):
-        entries, real_fmt = _parse_yolo(source, warnings)
+    if fmt in ("yolo", "yolo_det", "yolo_seg", "yolo_obb", "yolo_pose"):
+        task = {
+            "yolo_seg": "seg", "yolo_obb": "obb", "yolo_pose": "pose",
+        }.get(fmt, "")
+        entries, real_fmt = _parse_yolo(source, warnings, task)
+    elif fmt == "yolo_cls":
+        entries, real_fmt = _parse_yolo_cls(source, warnings)
     elif fmt in ("coco", "coco_det", "coco_seg"):
         entries, real_fmt = _parse_coco(source, warnings)
     elif fmt in ("voc", "pascal_voc"):
@@ -678,6 +806,7 @@ def import_dataset(
                 label = "text"
             coords = raw.get("coords") or []
             text = str(raw.get("text") or "")
+            meta = dict(raw.get("meta") or {})
             sig = _coords_signature(ann_type, label, coords, text)
             if sig in signatures:
                 annotations_skipped += 1
@@ -691,7 +820,7 @@ def import_dataset(
                 text=text,
                 producer=producer,
                 locked=False,
-                meta_json="{}",
+                meta_json=json.dumps(meta, ensure_ascii=False),
                 sample_id=sample.id,
             )
             db.add(ann)

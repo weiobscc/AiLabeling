@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 from fastapi import APIRouter, Depends, HTTPException
@@ -135,12 +136,18 @@ def preview_export(
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
 
-    is_paddle = str(format).startswith("paddleocr")
-    seg = str(format).endswith("_seg")
+    fmt = str(format)
+    is_paddle = fmt.startswith("paddleocr")
     if is_paddle:
         allowed_types = ("ocr_quad", "poly", "rect")
-    elif seg:
-        allowed_types = ("rect", "poly", "ocr_quad")
+    elif fmt == "yolo_cls":
+        allowed_types = ("cls",)
+    elif fmt == "yolo_pose":
+        allowed_types = ("keypoint",)
+    elif fmt == "yolo_obb":
+        allowed_types = ("obb",)
+    elif fmt.endswith("_seg"):
+        allowed_types = ("rect", "poly", "ocr_quad", "obb")
     else:
         allowed_types = ("rect",)
     images = 0
@@ -158,7 +165,15 @@ def preview_export(
             if not include_auto and ann.producer != "manual":
                 continue
             coords = json.loads(ann.coords_json) if ann.coords_json else []
-            if len(coords) >= 3:
+            if ann.type == "cls":
+                labels.add(ann.label)
+                shape_count += 1
+                continue
+            if ann.type == "keypoint":
+                ok = len(coords) >= 1
+            else:
+                ok = len(coords) >= 3
+            if ok:
                 labels.add(ann.label)
                 shape_count += 1
         if shape_count == 0:
@@ -198,6 +213,7 @@ def _export_dataset(body: ExportRequest, db: Session):
         val_ratio=body.val_ratio,
         test_ratio=body.test_ratio,
         seed=body.seed,
+        generate_configs=body.generate_configs,
     )
 
 
@@ -219,6 +235,77 @@ def _ocr_points(ann: AnnotationModel) -> List[List[float]]:
         x1, y1, x2, y2 = [float(v) for v in coords[:4]]
         pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
     return pts
+
+
+def _order_quad_points(pts: List[List[float]]) -> List[List[float]]:
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    ordered = sorted(pts, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
+    start = min(range(len(ordered)), key=lambda i: ordered[i][0] + ordered[i][1])
+    return ordered[start:] + ordered[:start]
+
+
+def _solve_linear(matrix: List[List[float]], rhs: List[float]) -> List[float]:
+    n = len(rhs)
+    aug = [list(matrix[i]) + [rhs[i]] for i in range(n)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[pivot][col]) < 1e-12:
+            raise ValueError("singular matrix")
+        aug[col], aug[pivot] = aug[pivot], aug[col]
+        div = aug[col][col]
+        aug[col] = [v / div for v in aug[col]]
+        for r in range(n):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if factor:
+                aug[r] = [aug[r][c] - factor * aug[col][c] for c in range(n + 1)]
+    return [aug[i][n] for i in range(n)]
+
+
+def _perspective_crop(img: Image.Image, pts: List[List[float]]) -> Optional[Image.Image]:
+    """四点透视变换裁剪文本行（输出矫正后的矩形文本图）。"""
+    ordered = _order_quad_points(pts[:4])
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = ordered
+    width = max(1, int(round(max(
+        math.hypot(x1 - x0, y1 - y0), math.hypot(x2 - x3, y2 - y3),
+    ))))
+    height = max(1, int(round(max(
+        math.hypot(x3 - x0, y3 - y0), math.hypot(x2 - x1, y2 - y1),
+    ))))
+    dst = [(0.0, 0.0), (float(width), 0.0), (float(width), float(height)), (0.0, float(height))]
+    matrix: List[List[float]] = []
+    rhs: List[float] = []
+    for (X, Y), (x, y) in zip(dst, ordered):
+        matrix.append([X, Y, 1.0, 0.0, 0.0, 0.0, -X * x, -Y * x])
+        rhs.append(x)
+        matrix.append([0.0, 0.0, 0.0, X, Y, 1.0, -X * y, -Y * y])
+        rhs.append(y)
+    try:
+        coeffs = _solve_linear(matrix, rhs)
+        resampling = getattr(Image, "Resampling", Image).BICUBIC
+        return img.transform(
+            (width, height), Image.Transform.PERSPECTIVE, coeffs, resample=resampling
+        )
+    except Exception:  # noqa: BLE001
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        box = (
+            max(0, int(min(xs))), max(0, int(min(ys))),
+            min(img.width, int(max(xs))), min(img.height, int(max(ys))),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        return img.crop(box)
+
+
+def _ann_difficult(ann: AnnotationModel) -> bool:
+    try:
+        meta = json.loads(ann.meta_json) if ann.meta_json else {}
+    except (ValueError, TypeError):
+        meta = {}
+    return bool(isinstance(meta, dict) and (meta.get("difficult") or meta.get("ignore")))
 
 
 @router.post("/paddleocr", response_model=ExportResponse)
@@ -278,34 +365,34 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
                     copied_images += 1
                 except OSError:
                     pass
-            entries = [
-                {"transcription": ann.text or "", "points": pts}
-                for ann, pts in anns
-            ]
+            entries = []
+            for ann, pts in anns:
+                item: Dict[str, Any] = {
+                    "transcription": ann.text or "",
+                    "points": pts,
+                }
+                if _ann_difficult(ann):
+                    item["difficult"] = True
+                entries.append(item)
             label_lines.append(f"{rel_path}\t{json.dumps(entries, ensure_ascii=False)}")
             total_texts += len(entries)
             exported_images += 1
         else:
-            # rec：按四点框裁剪文本区域，每条文本生成一张裁剪图
+            # rec：按四点透视变换裁剪文本行，每条文本生成一张矫正后的裁剪图
             try:
                 with Image.open(sm.path) as img:
                     img = img.convert("RGB")
                     for idx, (ann, pts) in enumerate(anns):
-                        xs = [p[0] for p in pts]
-                        ys = [p[1] for p in pts]
-                        box = (
-                            max(0, int(min(xs))),
-                            max(0, int(min(ys))),
-                            min(img.width, int(max(xs))),
-                            min(img.height, int(max(ys))),
-                        )
-                        if box[2] <= box[0] or box[3] <= box[1]:
+                        crop = _perspective_crop(img, pts)
+                        if crop is None or crop.width <= 0 or crop.height <= 0:
                             continue
-                        crop = img.crop(box)
                         stem = os.path.splitext(os.path.basename(sm.path))[0]
                         rel_name = _unique_name(f"{stem}_{idx}", ".png")
                         crop.save(os.path.join(images_dir, rel_name))
-                        label_lines.append(f"images/{rel_name}\t{ann.text or ''}")
+                        suffix = "\t1" if _ann_difficult(ann) else ""
+                        label_lines.append(
+                            f"images/{rel_name}\t{ann.text or ''}{suffix}"
+                        )
                         total_texts += 1
                         exported_images += 1
             except Exception:  # noqa: BLE001

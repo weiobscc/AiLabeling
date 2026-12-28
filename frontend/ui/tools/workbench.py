@@ -97,6 +97,9 @@ _TOOL_SPECS: List[Dict[str, Any]] = [
     {"id": "select", "icon": "hand-pointer", "style": "regular", "tip": "选择 / 编辑 (V)"},
     {"id": "rect", "icon": "square", "style": "regular", "tip": "矩形框标注 (R)"},
     {"id": "quad", "icon": "rectangle-list", "style": "regular", "tip": "四点文本框（OCR 标注）(Q)"},
+    {"id": "obb", "icon": "object-ungroup", "style": "regular", "tip": "旋转框标注（OBB）(O)"},
+    {"id": "keypoint", "icon": "circle-dot", "style": "regular", "tip": "关键点标注 (K)"},
+    {"id": "cls", "icon": "list-alt", "style": "regular", "tip": "图像分类标注 (C)"},
     {"id": "polygon", "icon": "draw-polygon", "style": "solid", "tip": "多边形轮廓标注（实例分割）(P)"},
     {"id": "brush", "icon": "brush", "style": "", "icon_size": 20, "tip": "画笔：按住拖拽手绘区域 (B)"},
     {"id": "eraser", "icon": "eraser", "style": "", "icon_size": 20, "tip": "橡皮擦：点击删除选中标注 (E)"},
@@ -567,6 +570,8 @@ class AnnotationWorkbench(QWidget):
                 canvas.sig_redo.connect(self._do_redo)
             if hasattr(canvas, "sig_update_annotation"):
                 canvas.sig_update_annotation.connect(self._on_update_annotation)
+            if hasattr(canvas, "sig_copy_annotation"):
+                canvas.sig_copy_annotation.connect(self._on_copy_annotation)
             if hasattr(canvas, "sig_tool_hotkey"):
                 canvas.sig_tool_hotkey.connect(self._on_tool)
             if hasattr(canvas, "sig_prev_sample"):
@@ -595,6 +600,14 @@ class AnnotationWorkbench(QWidget):
             return
         if self.session.update_annotation(sample, annotation, coords):
             self.ws.refresh_all()
+
+    def _on_copy_annotation(self, annotation) -> None:
+        sample = self.session.current()
+        if sample is None or not hasattr(self.session, "duplicate_annotation"):
+            return
+        if self.session.duplicate_annotation(sample, annotation):
+            self.ws.refresh_all()
+            self.ws.message("已复制标注", 1500)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.canvas and event.type() in (

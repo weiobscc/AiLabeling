@@ -113,10 +113,11 @@ def _load_defaults() -> None:
         "export_yolo": {
             "id": "export_yolo", "name": "生成数据集", "group": "通用工具",
             "category": "导出", "kind": KIND_EXPORT, "page": "export", "env": "common",
-            "description": "导出为 YOLO / COCO 数据集（检测/实例分割，含训练验证划分）",
+            "description": "导出为 YOLO / COCO 数据集（检测/分割/OBB/姿态/分类，含训练验证划分）",
             "params": [
                 {"key": "format", "label": "导出格式", "type": "combo", "default": "yolo_det",
-                 "options": ["yolo_det", "yolo_seg", "coco_det", "coco_seg"]},
+                 "options": ["yolo_det", "yolo_seg", "yolo_obb", "yolo_pose", "yolo_cls",
+                             "coco_det", "coco_seg"]},
                 {"key": "image_source", "label": "图片来源", "type": "combo", "default": "original",
                  "options": ["original", "preprocessed"]},
                 {"key": "val_ratio", "label": "验证集比例", "type": "float", "default": 0.2, "min": 0.0, "max": 0.9},
@@ -125,6 +126,7 @@ def _load_defaults() -> None:
                 {"key": "output_dir", "label": "输出目录", "type": "str", "default": ""},
                 {"key": "include_auto", "label": "包含AI预标注", "type": "bool", "default": False},
                 {"key": "copy_images", "label": "复制图片", "type": "bool", "default": True},
+                {"key": "generate_configs", "label": "生成训练框架配置(COCO)", "type": "bool", "default": False},
             ],
         },
         "export_paddleocr": {

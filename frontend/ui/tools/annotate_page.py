@@ -50,7 +50,9 @@ QListWidget::item:selected { background: #F0FDF4; color: #0F766E; }
 class AnnotatePage(AnnotationWorkbench):
     """人工矩形框标注页。"""
 
-    enabled_tool_ids = frozenset({"select", "rect", "polygon", "brush", "eraser"})
+    enabled_tool_ids = frozenset({
+        "select", "rect", "obb", "keypoint", "cls", "polygon", "brush", "eraser",
+    })
     default_active_tool = "rect"
 
     def __init__(self, ws, parent=None) -> None:
@@ -115,6 +117,9 @@ class AnnotatePage(AnnotationWorkbench):
         self.canvas.set_label_provider(self._current_label)
         self.canvas.sig_new_box.connect(self._on_new_box)
         self.canvas.sig_new_poly.connect(self._on_new_poly)
+        self.canvas.sig_new_obb.connect(self._on_new_obb)
+        self.canvas.sig_new_keypoint.connect(self._on_new_keypoint)
+        self.canvas.sig_new_cls.connect(self._on_new_cls)
         self.canvas.sig_delete_annotation.connect(self._on_delete)
         self.btn_prev.clicked.connect(lambda: self._step(-1))
         self.btn_next.clicked.connect(lambda: self._step(1))
@@ -297,6 +302,43 @@ class AnnotatePage(AnnotationWorkbench):
         self.session.observe_labels([label])
         self.ws.update_active_node_params({"label": label})
         self.ws.refresh_all()
+
+    def _on_new_obb(self, label: str, pts: list) -> None:
+        sample = self._current()
+        if sample is None or len(pts) < 3:
+            return
+        self.session.add_manual_annotation(
+            sample, label=label, coords=pts, ann_type="obb"
+        )
+        self.session.observe_labels([label])
+        self.ws.update_active_node_params({"label": label})
+        self.ws.refresh_all()
+
+    def _on_new_keypoint(self, label: str, pts: list) -> None:
+        sample = self._current()
+        if sample is None or not pts:
+            return
+        self.session.add_manual_annotation(
+            sample, label=label, coords=pts, ann_type="keypoint"
+        )
+        self.session.observe_labels([label])
+        self.ws.update_active_node_params({"label": label})
+        self.ws.refresh_all()
+
+    def _on_new_cls(self, label: str) -> None:
+        sample = self._current()
+        if sample is None:
+            return
+        for ann in list(sample.annotations):
+            if ann.producer == PRODUCER_MANUAL and ann.type == "cls":
+                self.session.delete_annotation(sample, ann)
+        self.session.add_manual_annotation(
+            sample, label=label, coords=[], ann_type="cls"
+        )
+        self.session.observe_labels([label])
+        self.ws.update_active_node_params({"label": label})
+        self.ws.refresh_all()
+        self.ws.message(f"已标注图像分类：{label}", 2000)
 
     def _on_delete(self, annotation) -> None:
         sample = self._current()

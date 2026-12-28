@@ -90,7 +90,9 @@ AiLabeling/
 │   ├── test_new_features.py              # 新功能测试（56 条）
 │   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
 │   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑测试（35 条）
-│   └── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
+│   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
+│   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
+│   └── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制测试（10 条）
 │
 ├── docs/
 │   ├── architecture.md                   # 本文档
@@ -123,10 +125,11 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | `projects.labels` | 标签关系表，持久化类别 |
 | `samples.width/height` | 按需读取并缓存；未读取前可为 0，后端导出/推理会懒加载 |
 | `samples.meta_json` | 扩展元数据（如预处理派生图路径） |
-| `annotations.type` | `rect` / `poly` / `ocr_quad` 等 |
-| `annotations.coords_json` | 坐标：矩形 `[x1,y1,x2,y2]`；多边形/四点框 `[[x,y],...]` |
+| `annotations.type` | `rect` / `poly` / `ocr_quad` / `obb` / `keypoint` / `cls` 等 |
+| `annotations.coords_json` | 坐标：矩形 `[x1,y1,x2,y2]`；多边形/四点框/OBB `[[x,y],...]`；关键点 `[[x,y],...]`；分类 `[]` |
 | `annotations.label` | 类别标签；OCR 标注固定为 `text`（类型标记，不进入项目标签库） |
 | `annotations.text` | OCR 识别文本；对文本标注而言文本即标注内容 |
+| `annotations.meta_json` | 关键点 `bbox/visibility`、OCR `difficult` 等扩展字段 |
 | `annotations.producer` | `manual` 或 `auto:<tool_id>...` |
 | `annotations.locked` | AI 标注默认锁定，避免人工误删 |
 | `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/output_dir` |
@@ -211,11 +214,11 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 |------|------|------|
 | GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`；PaddleOCR 含 `texts` 统计） |
 | POST | `/api/export/dataset` | 导出 YOLO/COCO 数据集（`/api/export/yolo` 兼容别名） |
-| POST | `/api/export/paddleocr` | 导出 PaddleOCR det/rec 数据集 |
+| POST | `/api/export/paddleocr` | 导出 PaddleOCR det/rec 数据集（rec 按四点透视裁剪并支持 difficult） |
 | GET | `/api/export/datasets/{project_id}` | 扫描项目 datasets 下的数据集与 manifest |
-| POST | `/api/import/dataset` | 导入标准数据集（VOC/YOLO/COCO/PaddleOCR，支持自动识别、标签映射、跳过重复/覆盖导入） |
+| POST | `/api/import/dataset` | 导入标准数据集（VOC/YOLO(det/seg/OBB/Pose/Classify)/COCO/PaddleOCR rec，支持自动识别、标签映射、跳过重复/覆盖导入） |
 
-`/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed`。
+`/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|yolo_obb|yolo_pose|yolo_cls|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed, generate_configs`。
 
 ### 5.6 训练池
 
@@ -236,6 +239,9 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 输出根目录/
 ├── yolo_det/     # YOLO 检测
 ├── yolo_seg/     # YOLO 实例分割
+├── yolo_obb/     # YOLO 旋转框
+├── yolo_pose/    # YOLO 姿态关键点
+├── yolo_cls/     # YOLO 图像分类
 ├── coco_det/     # COCO 检测
 ├── coco_seg/     # COCO 实例分割
 ├── paddleocr_det/
@@ -247,12 +253,19 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 ### 6.2 YOLO 结构
 
 ```
-yolo_det|yolo_seg/
+yolo_det|yolo_seg|yolo_obb|yolo_pose/
 ├── images/{train,val,test}/
-├── labels/{train,val,test}/     # det: class cx cy w h；seg: class x1 y1 x2 y2 ...
-├── data.yaml                    # train: images/train, val: images/val, test 可选
+├── labels/{train,val,test}/     # det: class cx cy w h；seg: class x1 y1 ...；
+│                                # obb: class x1 y1 x2 y2 x3 y3 x4 y4；pose: class cx cy w h + 关键点 x y v...
+├── data.yaml                    # train/val/test 路径、nc/names；pose 含 kpt_shape: [K, 3]
 ├── classes.txt
-└── manifest.json                # 格式、图片源、划分、类别、预处理链
+├── validation.json / export_log.txt  # 导出前校验报告与可定位到样本的日志
+└── manifest.json                # 格式、图片源、划分、类别、预处理链、校验摘要
+
+yolo_cls/
+├── {train,val,test}/<类别>/图片
+├── data.yaml / classes.txt
+└── manifest.json
 ```
 
 ### 6.3 COCO 结构
@@ -264,11 +277,16 @@ coco_det|coco_seg/
 │   ├── instances_train.json
 │   ├── instances_val.json
 │   └── instances_test.json      # 有测试集时生成
+├── configs/                     # generate_configs=true 时生成
+│   ├── ultralytics_coco.yaml
+│   └── mmdetection_README.md
+├── validation.json / export_log.txt
 └── manifest.json
 ```
 
 - `file_name` 为相对 `images/` 的 `split/文件名`；
-- `coco_seg` 输出 `bbox`、`segmentation`、`area`、`iscrowd` 等标准字段。
+- `coco_seg` 输出 `bbox`、`segmentation`、`area`、`iscrowd` 等标准字段；
+- 导出前校验覆盖空标注、坐标越界、非法类别（未声明标签）与极小框，问题以 `validation.json` 记录样本路径/标注 ID，并在 `export_log.txt` 按样本可定位输出。
 
 ### 6.4 划分与预处理图
 
@@ -291,8 +309,8 @@ coco_det|coco_seg/
 ### 7.2 标注工作台（`AnnotationWorkbench`）
 
 - **公共工具面板**：悬浮在画布顶部、背景透明，使用 Font Awesome 7 轮廓图标（本地 SVG 渲染，支持正常/悬停/选中/禁用配色），可折叠/展开；
-- **公共工具集**：`select / rect / quad / polygon / brush / eraser`，各页面通过 `enabled_tool_ids` 声明启用项，未启用项灰色禁用；
-- **画布工具**：拖拽矩形、四点 OCR 框、逐点多边形（双击/点击起点/Enter 完成）、手绘多边形画笔、点击/双击/Delete 删除、橡皮擦；选择模式下拖动标注移动、矩形 8 控制点缩放、多边形/四点框顶点拖动编辑；`A/D` 切图、`V/R/Q/P/B/E` 工具快捷键、`Backspace/Delete` 删除、`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做；
+- **公共工具集**：`select / rect / quad / obb / keypoint / cls / polygon / brush / eraser`，各页面通过 `enabled_tool_ids` 声明启用项，未启用项灰色禁用；
+- **画布工具**：拖拽矩形、四点 OCR 框（自动转最小外接旋转矩形）、OBB 旋转框（四点取最小外接旋转矩形）、关键点（逐点点击，双击/Enter 完成）、图像分类（点击标注当前类别）、逐点多边形（双击/点击起点/Enter 完成）、手绘多边形画笔、点击/双击/Delete 删除、橡皮擦；选择模式下拖动标注移动、矩形 8 控制点缩放、多边形/四点框/OBB/关键点顶点拖动编辑、双击边插入顶点、`Alt+点击顶点` 删除顶点、落点/顶点吸附已有顶点与图像四角；`A/D` 切图、`V/R/Q/O/K/C/P/B/E` 工具快捷键、`Ctrl+D/Ctrl+R` 复制上一个标注、`Backspace/Delete` 删除、`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做；
 - **右侧停靠面板**：`标签管理` 公共 Tab（非标注工具及 OCR 文本标注可隐藏）+ 各工具专属 Tab；整体可收起/展开，宽度按布局挤压画布；
 - **OCR 文本标注**：只有单一「文本」输入项（文本即标注内容），不维护类别标签；页面隐藏标签管理 Tab，标注列表与画布角标直接显示文本；四点框点选完成后先计算四点最小面积外接旋转矩形，以旋转矩形四角作为标注坐标显示并保存；随后自动在标注框标签位置打开内联输入框，Enter/失焦提交并同步，Esc 取消；选择或四点框模式下点击已有 OCR 标签可再次编辑；右侧文本列表可点击选中/再次点击取消，选中项文本作为新画四点框的内联默认文本（未选中时为空），且「选择」工具下画布只显示选中文本的标注（未选中显示全部）；OCR 标注不计入项目标签列表、标签统计与标签过滤；
 - **标签筛选视图**：人工标注页右侧类别列表同样支持点击选中/再次点击取消；「选择」工具下只显示选中类别的标注，未选中或切换绘制工具时显示全部；

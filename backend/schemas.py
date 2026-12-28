@@ -216,13 +216,15 @@ class ExportRequest(BaseModel):
     output_dir: str = ""
     include_auto: bool = False
     copy_images: bool = True
-    # yolo_det / yolo_seg / coco_det / coco_seg
+    # yolo_det / yolo_seg / yolo_obb / yolo_pose / yolo_cls / coco_det / coco_seg
     format: str = "yolo_det"
     # original / preprocessed（按项目流程中的预处理节点链生成图片并映射坐标）
     image_source: str = "original"
     val_ratio: float = 0.2
     test_ratio: float = 0.0
     seed: int = 42
+    # COCO 导出时额外生成训练框架配置/说明
+    generate_configs: bool = False
 
 
 class ExportPaddleOCRRequest(BaseModel):
@@ -254,6 +256,7 @@ class ExportResponse(BaseModel):
     skipped_empty: int = 0
     skipped_no_size: int = 0
     splits: Dict[str, int] = {}
+    validation: Dict[str, Any] = {}
     summary: str = ""
 
 

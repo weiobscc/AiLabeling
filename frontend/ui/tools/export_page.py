@@ -75,8 +75,12 @@ class ExportPage(QWidget):
         self.chk_copy = QCheckBox("复制图片到数据集目录")
         self.chk_copy.setChecked(True)
         self.chk_copy.setStyleSheet("font-size: 12px; color: #475569;")
+        self.chk_configs = QCheckBox("生成训练框架配置(COCO)")
+        self.chk_configs.setStyleSheet("font-size: 12px; color: #475569;")
+        self.chk_configs.setVisible(False)
         opt.addWidget(self.chk_auto)
         opt.addWidget(self.chk_copy)
+        opt.addWidget(self.chk_configs)
         self.mode_label = QLabel("OCR模式：")
         self.mode_label.setStyleSheet("font-size: 12px; color: #475569;")
         opt.addWidget(self.mode_label)
@@ -105,6 +109,9 @@ class ExportPage(QWidget):
         for label, value in (
             ("YOLO 检测", "yolo_det"),
             ("YOLO 实例分割", "yolo_seg"),
+            ("YOLO 旋转框 OBB", "yolo_obb"),
+            ("YOLO 姿态 Pose", "yolo_pose"),
+            ("YOLO 分类 Classify", "yolo_cls"),
             ("COCO 检测", "coco_det"),
             ("COCO 实例分割", "coco_seg"),
         ):
@@ -191,6 +198,7 @@ class ExportPage(QWidget):
 
         self.chk_auto.toggled.connect(self._on_option_changed)
         self.chk_copy.toggled.connect(self._on_option_changed)
+        self.chk_configs.toggled.connect(self._on_option_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_option_changed)
         self.format_combo.currentIndexChanged.connect(self._on_option_changed)
         self.source_combo.currentIndexChanged.connect(self._on_option_changed)
@@ -264,6 +272,10 @@ class ExportPage(QWidget):
                 self.seed_spin.setValue(int(params.get("seed", 42) or 0))
             self.chk_auto.setChecked(bool(params.get("include_auto", False)))
             self.chk_copy.setChecked(bool(params.get("copy_images", True)))
+            self.chk_configs.setChecked(bool(params.get("generate_configs", False)))
+            self.chk_configs.setVisible(
+                not is_ocr and self._format().startswith("coco")
+            )
             out = str(params.get("output_dir") or "").strip()
             self._manual_dir = bool(out)
             self._last_output_dir = ""
@@ -279,6 +291,9 @@ class ExportPage(QWidget):
             return
         if not self._manual_dir:
             self._update_dir_display()
+        self.chk_configs.setVisible(
+            self._tool_id != "export_paddleocr" and self._format().startswith("coco")
+        )
         self.ws.update_active_node_params(self._collect_params())
         self.refresh()
 
@@ -297,6 +312,7 @@ class ExportPage(QWidget):
                 "val_ratio": float(self.val_spin.value()),
                 "test_ratio": float(self.test_spin.value()),
                 "seed": int(self.seed_spin.value()),
+                "generate_configs": self.chk_configs.isChecked(),
             })
         return params
 
@@ -403,6 +419,7 @@ class ExportPage(QWidget):
                     val_ratio=float(self.val_spin.value()),
                     test_ratio=float(self.test_spin.value()),
                     seed=int(self.seed_spin.value()),
+                    generate_configs=self.chk_configs.isChecked(),
                 )
         except Exception as exc:  # noqa: BLE001
             self.log.appendPlainText(f"[错误] 写入失败：{exc}")
@@ -416,6 +433,7 @@ class ExportPage(QWidget):
             "",
             "生成产物：",
             f"  {report_dir}",
+            "  ├─ validation.json · export_log.txt",
             "  ├─ manifest.json",
         ]
         if self._tool_id == "export_paddleocr":
@@ -424,11 +442,17 @@ class ExportPage(QWidget):
             lines.append("  └─ images/*")
         else:
             fmt = report.get("format") or self._format()
-            if fmt.startswith("coco"):
+            if fmt == "yolo_cls":
+                lines.append("  ├─ train/ · val/（按类别子目录存放图片）")
+                lines.append("  ├─ data.yaml / classes.txt")
+                lines.append("  └─ manifest.json")
+            elif fmt.startswith("coco"):
                 lines.append("  ├─ annotations/instances_train.json · instances_val.json")
                 lines.append("  ├─ images/train · images/val")
                 if (report.get("splits") or {}).get("test"):
                     lines.append("  │  └─ images/test")
+                if fmt.startswith("coco") and self.chk_configs.isChecked():
+                    lines.append("  ├─ configs/ultralytics_coco.yaml · mmdetection_README.md")
                 lines.append("  └─ manifest.json")
             else:
                 lines.append("  ├─ data.yaml / classes.txt")

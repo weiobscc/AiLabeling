@@ -732,6 +732,48 @@ class RuntimeSession(QObject):
             sample, new_anns, f"编辑文本「{text or '空文本'}」"
         )
 
+    def duplicate_annotation(
+        self, sample: Sample, ann: Annotation, offset: float = 10.0
+    ) -> Optional[Annotation]:
+        """复制标注（Ctrl+D / Ctrl+R），坐标偏移后进入撤销与增量同步。"""
+        if sample is None or ann is None or ann.producer != PRODUCER_MANUAL:
+            return None
+        ann_type = getattr(ann, "type", "rect")
+        if ann_type == "cls":
+            return None
+        self.ensure_sample_loaded(sample)
+        coords = ann.coords or []
+        new_coords: list = []
+        if coords and isinstance(coords[0], (list, tuple)):
+            new_coords = [
+                [round(float(p[0]) + offset, 1), round(float(p[1]) + offset, 1)]
+                for p in coords
+                if isinstance(p, (list, tuple)) and len(p) >= 2
+            ]
+        elif len(coords) >= 4:
+            new_coords = [
+                round(float(coords[0]) + offset, 1),
+                round(float(coords[1]) + offset, 1),
+                round(float(coords[2]) + offset, 1),
+                round(float(coords[3]) + offset, 1),
+            ]
+        if not new_coords:
+            return None
+        new_ann = Annotation.new(
+            label=ann.label,
+            coords=new_coords,
+            producer=PRODUCER_MANUAL,
+            ann_type=ann_type,
+            text=ann.text,
+            meta=dict(ann.meta or {}),
+        )
+        new_anns = list(sample.annotations) + [new_ann]
+        if not self._mutate_sample(sample, new_anns, f"复制「{ann.label}」"):
+            return None
+        if ann_type != "ocr_quad":
+            self._ensure_label_persisted(ann.label)
+        return new_ann
+
     def delete_annotation(self, sample: Sample, ann: Annotation) -> bool:
         if ann is None or ann.producer != PRODUCER_MANUAL:
             return False

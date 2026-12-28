@@ -452,6 +452,7 @@ class FlowWorkspace(QWidget):
                             val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
                             test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
                             seed=int(params.get("seed", 42) or 0),
+                            generate_configs=bool(params.get("generate_configs", False)),
                         )
                     parts.append(name)
                 elif kind == "train":
