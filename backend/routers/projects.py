@@ -36,6 +36,7 @@ from backend.services.project_service import (
     ensure_project_dirs,
     safe_remove_project_dir,
 )
+from backend.services.templates import build_template_pipeline, get_template
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -101,18 +102,36 @@ def create_project(body: ProjectCreate, db: Session = Depends(get_db)):
     root_dir = body.root_dir.strip() if body.root_dir else default_project_root(name)
     root_dir = ensure_project_dirs(root_dir)
 
+    template = None
+    if body.template:
+        try:
+            template = get_template(body.template)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    task_type = (template or {}).get("task_type") or body.task_type or "yolo_detect"
+    pipeline = (
+        build_template_pipeline(template) if template is not None else EMPTY_PIPELINE
+    )
+    labels = list(dict.fromkeys((template or {}).get("labels") or ["object"]))
+    settings = {}
+    if template is not None:
+        settings = {"template": template["id"], "template_name": template["name"]}
+
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     project = ProjectModel(
         name=name,
         created_at=now,
         updated_at=now,
         root_dir=root_dir,
-        task_type=body.task_type or "yolo_detect",
-        pipeline_json=json.dumps(EMPTY_PIPELINE, ensure_ascii=False),
+        task_type=task_type,
+        pipeline_json=json.dumps(pipeline, ensure_ascii=False),
+        settings_json=json.dumps(settings, ensure_ascii=False),
     )
     db.add(project)
     db.flush()
-    db.add(LabelModel(name="object", project_id=project.id))
+    for lb in labels:
+        db.add(LabelModel(name=lb, project_id=project.id))
     db.commit()
     db.refresh(project)
     return _project_to_response(project)

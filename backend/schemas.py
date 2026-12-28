@@ -14,6 +14,7 @@ class ProjectCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     root_dir: str = ""
     task_type: str = "yolo_detect"
+    template: str = ""
 
 
 class ProjectUpdate(BaseModel):

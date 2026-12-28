@@ -216,6 +216,48 @@ def check_environment(names: Union[str, Iterable[str]]) -> Dict[str, Any]:
     return {"ok": not missing, "environments": env_names, "missing": missing}
 
 
+def environment_report(
+    names: Optional[Union[str, Iterable[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """返回每个环境的依赖就绪情况、缺失列表与安装目录（用于环境检查 UI / 脚本）。"""
+    env_names = list(_available_groups().keys()) if names is None else _as_names(names)
+    meta_all = list_environments()
+    report: List[Dict[str, Any]] = []
+    for env_name in env_names:
+        info = next((e for e in meta_all if e["name"] == env_name), None)
+        if info is None:
+            continue
+        req_file = info.get("requirements")
+        reqs = get_requirements(env_name) if req_file else []
+        installed = _installed_distributions(info["site_packages"])
+        req_dists = [
+            _normalize_name(dist)
+            for req in reqs
+            if (dist := _distribution_name(req))
+        ]
+        missing: List[str] = []
+        for req in reqs:
+            dist = _distribution_name(req)
+            if dist is None:
+                continue
+            if _normalize_name(dist) not in installed and req not in missing:
+                missing.append(req)
+        report.append({
+            "name": env_name,
+            "label": info["label"],
+            "description": info["description"],
+            "requirements_path": str(req_file) if req_file else "",
+            "site_packages": str(info["site_packages"]),
+            "requirements_count": len(req_dists),
+            "installed_count": sum(
+                1 for d in set(req_dists) if d in installed
+            ),
+            "missing": missing,
+            "ok": not missing,
+        })
+    return report
+
+
 def install_requirements(
     names: Union[str, Iterable[str]],
     python: Optional[str] = None,
@@ -303,8 +345,9 @@ def _cli(argv: List[str]) -> int:
     usage = (
         "用法:\n"
         "  python -m envmanger list\n"
+        "  python -m envmanger status [环境...]\n"
         "  python -m envmanger check <环境...>\n"
-        "  python -m envmanger install <环境...>\n"
+        "  python -m envmanger install <环境...>|all\n"
         "  python -m envmanger requirements <环境...>"
     )
     if not argv or argv[0] in ("-h", "--help"):
@@ -316,6 +359,15 @@ def _cli(argv: List[str]) -> int:
         for env in list_environments():
             print(f"{env['name']}\t{env['label']}\t{env['description']}")
         return 0
+    if cmd == "status":
+        report = environment_report(args or None)
+        for item in report:
+            if item["ok"]:
+                state = "OK"
+            else:
+                state = f"MISSING: {', '.join(item['missing'])}"
+            print(f"{item['name']}\t{item['label']}\t{state}")
+        return 0 if all(i["ok"] for i in report) else 1
     if not args:
         print(usage)
         return 2
@@ -325,7 +377,10 @@ def _cli(argv: List[str]) -> int:
             print("OK" if report["ok"] else f"MISSING: {', '.join(report['missing'])}")
             return 0 if report["ok"] else 1
         if cmd == "install":
-            install_requirements(args)
+            targets = args
+            if len(args) == 1 and args[0].lower() == "all":
+                targets = [n for n in _available_groups() if n != "cuda"]
+            install_requirements(targets)
             return 0
         if cmd == "requirements":
             for line in collect_requirements(args):

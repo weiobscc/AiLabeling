@@ -25,19 +25,20 @@ AiLabeling/
 │   ├── schemas.py                        # Pydantic 请求/响应模型
 │   ├── tools_registry.py                 # ★ 节点/工具定义 —— 单一数据源
 │   ├── routers/
-│   │   ├── projects.py                   # 项目 CRUD、标签与统计、pipeline、项目目录删除
+│   │   ├── projects.py                   # 项目 CRUD、标签与统计、pipeline、项目目录删除、模板创建
 │   │   ├── samples.py                    # 轻量样本索引/批量详情、标注增删与幂等批量同步
 │   │   ├── preprocess.py                 # 传统预处理执行
 │   │   ├── detection.py                  # YOLO / PaddleOCR 推理（当前 Mock 引擎）
 │   │   ├── export.py                     # 数据集导出路由、PaddleOCR 导出、数据集扫描
 │   │   ├── imports.py                    # 标准格式数据集导入（VOC/YOLO/COCO/PaddleOCR）
 │   │   ├── jobs.py                       # 训练池任务列表/创建/取消
-│   │   └── tools.py                      # 工具注册表 API
+│   │   └── tools.py                      # 工具注册表与模板 API
 │   ├── services/
 │   │   ├── project_service.py            # 项目目录骨架、根目录解析与安全目录删除
 │   │   ├── pipeline_service.py           # pipeline_json 校验与默认参数补齐
+│   │   ├── templates.py                  # ★ 项目与流程模板（空白/YOLO/OCR）
 │   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链
-│   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射
+│   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射、校验报告
 │   │   ├── dataset_import.py             # ★ 标准标注格式导入、标签映射、去重
 │   │   └── job_service.py                # 单 worker 训练队列
 │   └── data/
@@ -57,7 +58,7 @@ AiLabeling/
 │   └── ui/
 │       ├── main/
 │       │   ├── main_window.py            # ★ 主窗口：项目切换、流程面板、同步队列
-│       │   └── startup_page.py           # 主窗口内嵌启动首页（软件信息 + 项目列表 + 新建/删除按钮）
+│       │   └── startup_page.py           # 主窗口内嵌启动首页（软件信息 + 项目列表 + 环境准备 + 新建项目模板对话框）
 │       ├── parts/
 │       │   └── flow_workspace.py         # ★ 工作区：节点路由、切图、流程执行
 │       ├── common/
@@ -92,7 +93,10 @@ AiLabeling/
 │   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑测试（35 条）
 │   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
-│   └── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制测试（10 条）
+│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制测试（10 条）
+│   └── test_p4_prepare.py                # P4 envmanger 报告、模板 API、首页环境面板测试（16 条）
+│
+├── start.py / start.bat / start.sh       # 统一启动脚本（检查/安装环境 + 启动后端与桌面前端）
 │
 ├── docs/
 │   ├── architecture.md                   # 本文档
@@ -172,6 +176,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/tools/groups` | 工具分组 |
 | GET | `/api/tools/registry` | 完整工具注册表 |
+| GET | `/api/tools/templates` | 项目/流程模板列表（空白、检测、分割、OBB、姿态、分类、OCR） |
 | GET | `/api/tools/{tool_id}` | 单个工具定义 |
 
 ### 5.2 项目 / 流程 / 标签
@@ -179,7 +184,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | 方法 | 路由 | 说明 |
 |------|------|------|
 | GET | `/api/projects` | 项目列表 |
-| POST | `/api/projects` | 创建项目（支持自定义 `root_dir` 并创建目录骨架） |
+| POST | `/api/projects` | 创建项目（支持自定义 `root_dir` 并创建目录骨架；可传 `template` 带出任务类型、标签与流程节点） |
 | GET/PUT/DELETE | `/api/projects/{id}` | 项目详情/更新/删除；DELETE 支持 `delete_files=false`（默认，保留本地目录）/`true`（经安全校验后删除 `root_dir`） |
 | GET/PUT | `/api/projects/{id}/pipeline` | 读取/保存规范化流程 |
 | GET/POST | `/api/projects/{id}/labels` | 标签列表/新增 |
@@ -300,7 +305,8 @@ coco_det|coco_seg/
 
 ### 7.1 主窗口布局
 
-- 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 删除项目」左右按钮，右侧为预留区域；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；
+- 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 删除项目」左右按钮，右侧为「环境准备」面板（各环境依赖就绪状态、重新检查、勾选后一键安装缺失依赖，CUDA 默认不勾选）；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；
+- 新建项目对话框：输入项目名称并选择项目/流程模板（空白、YOLO 检测/分割/OBB/姿态/分类、OCR），创建时由后端带出任务类型、标签与流程节点；
 - 菜单栏最前面的「主页」可随时保存待同步数据并返回启动首页；菜单栏不再单独提供「项目管理」菜单；
 - 打开项目后切换为工作区，左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、流程节点视图；启动首页时隐藏该 Dock；
 - 右侧 `FlowWorkspace`：按节点 `kind/page` 路由到对应工具页；
@@ -350,22 +356,29 @@ coco_det|coco_seg/
 ```powershell
 cd d:\Projects\AiLabeling
 python -m envmanger list
+python -m envmanger status              # 检查全部环境依赖（含缺失列表）
 python -m envmanger check common ui
 python -m envmanger install common ui
 python -m envmanger install others/yolo
+python -m envmanger install all          # 一键安装除 cuda 外的缺失环境
+python start.py --check-env              # 统一启动脚本：检查环境
+python start.py --install-env            # 统一启动脚本：一键安装除 cuda 外缺失依赖
 ```
 
-每个环境独立 `site-packages/`，由 `envmanger` 注入 `sys.path`；缺失依赖默认自动安装（`ENVMANGER_AUTO_INSTALL=0` 可关闭）。
+每个环境独立 `site-packages/`，由 `envmanger` 注入 `sys.path`；缺失依赖默认自动安装（`ENVMANGER_AUTO_INSTALL=0` 可关闭）。启动首页右侧环境面板同样基于 `environment_report()` 展示状态并可勾选一键安装（后台线程执行，不阻塞界面）。
 
-### 9.2 启动后端
+### 9.2 统一启动（推荐）
+
+```powershell
+python start.py                 # 确保 common/ui 环境 → 启动后端(127.0.0.1:8100) → 打开桌面前端
+python start.py --port 8120     # 自定义端口（通过 AILABELING_API_URL 传给前端）
+start.bat                       # Windows 快捷入口
+```
+
+### 9.3 分别启动后端 / 前端（开发调试）
 
 ```powershell
 python -m backend.main --host 127.0.0.1 --port 8100 --reload
-```
-
-### 9.3 启动前端
-
-```powershell
 python -m frontend.main
 ```
 
@@ -383,6 +396,10 @@ python tests\test_e2e.py
 python tests\test_new_features.py
 python tests\test_p0_features.py
 python tests\test_p0_frontend.py
+python tests\test_p1_import.py
+python tests\test_p1_complete.py
+python tests\test_p1_canvas.py
+python tests\test_p4_prepare.py
 ```
 
 ---

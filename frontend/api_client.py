@@ -1,11 +1,14 @@
 """前端 API 客户端 —— 通过 HTTP 与后端 FastAPI 通信。"""
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 
 import httpx
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8100"
+DEFAULT_BASE_URL = os.environ.get(
+    "AILABELING_API_URL", "http://127.0.0.1:8100"
+)
 
 
 class ApiClient:
@@ -44,8 +47,13 @@ class ApiClient:
     def list_projects(self) -> list:
         return self._get("/api/projects")
 
-    def create_project(self, name: str) -> dict:
-        return self._post("/api/projects", {"name": name})
+    def create_project(self, name: str, template: str = "", root_dir: str = "") -> dict:
+        body: Dict[str, Any] = {"name": name}
+        if template:
+            body["template"] = template
+        if root_dir:
+            body["root_dir"] = root_dir
+        return self._post("/api/projects", body)
 
     def get_project(self, project_id: int) -> dict:
         return self._get(f"/api/projects/{project_id}")
@@ -322,6 +330,9 @@ class ApiClient:
 
     def list_tool_registry(self) -> dict:
         return self._get("/api/tools/registry")
+
+    def list_templates(self) -> list:
+        return self._get("/api/tools/templates")
 
     def get_tool(self, tool_id: str) -> dict:
         return self._get(f"/api/tools/{tool_id}")

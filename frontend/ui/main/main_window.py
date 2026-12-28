@@ -29,7 +29,7 @@ from frontend.project_manager import ProjectManager, is_valid_name
 from frontend.tools_registry import get_tool, init_from_api
 from frontend.ui.common.tool_flow_view import ToolFlowView
 from frontend.ui.common.tool_panel import ToolPanel
-from frontend.ui.main.startup_page import StartupPage
+from frontend.ui.main.startup_page import NewProjectDialog, StartupPage
 from frontend.ui.parts.flow_workspace import FlowWorkspace
 
 _STYLE = """
@@ -524,10 +524,15 @@ class MainWindow(QMainWindow):
             self._loading_project = False
 
     def _create_project_from_home(self) -> None:
-        name, ok = QInputDialog.getText(self, "新建项目", "请输入项目名称：")
-        if not ok:
+        templates = []
+        try:
+            templates = self._pm.api.list_templates() or []
+        except Exception:  # noqa: BLE001
+            templates = []
+        dlg = NewProjectDialog(templates, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        name = (name or "").strip()
+        name = dlg.project_name()
         if not name:
             return
         if not is_valid_name(name):
@@ -538,14 +543,16 @@ class MainWindow(QMainWindow):
         if self._pm.exists(name):
             QMessageBox.information(self, "提示", f"项目「{name}」已存在。")
             return
+        template_id = dlg.template_id()
         try:
-            project = self._pm.create_project(name)
+            project = self._pm.create_project(name, template=template_id)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", f"创建项目失败：{exc}")
             return
         self._refresh_home_projects(select=project["name"])
+        tpl_tail = f"（模板：{template_id}）" if template_id else ""
         self.statusBar().showMessage(
-            f"已创建项目「{name}」，双击左侧项目进入工作区", 4000
+            f"已创建项目「{name}」{tpl_tail}，双击左侧项目进入工作区", 4000
         )
 
     def _delete_project_from_home(self, name: str) -> None:
