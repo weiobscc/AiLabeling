@@ -19,7 +19,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QVBoxLayout,
@@ -29,7 +28,7 @@ from PyQt6.QtWidgets import (
 from frontend.schema import PRODUCER_MANUAL, Sample
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, label_color, sample_summary
-from frontend.ui.tools.workbench import AnnotationWorkbench
+from frontend.ui.tools.workbench import AnnotationWorkbench, ToggleListWidget
 
 _BTN = """
 QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
@@ -60,6 +59,7 @@ class AnnotatePage(AnnotationWorkbench):
         self._node_id = ""
         self._tool_id = "rect_label"
         self._labels_synced = 0
+        self._selected_label: Optional[str] = None
         # 先建面板页（含 label_combo），供 _build_content 填充类别建议使用
         self.populate_param_panel(self.param_body)
         self._build_content()
@@ -161,10 +161,16 @@ class AnnotatePage(AnnotationWorkbench):
         lb_row.addWidget(self.label_combo, 1)
         lay.addLayout(lb_row)
 
-        self.label_list = QListWidget()
+        self.label_list = ToggleListWidget()
         self.label_list.setStyleSheet(_LIST_STYLE)
-        self.label_list.setToolTip("当前样本各类别的框数量（点击设为激活类别）")
+        self.label_list.setToolTip(
+            "当前样本各类别的框数量（点击设为激活类别）；"
+            "再次点击已选类别取消，「选择」模式下只显示选中类别的标注"
+        )
         self.label_list.itemClicked.connect(self._on_label_row)
+        self.label_list.itemSelectionChanged.connect(
+            self._on_label_selection_changed
+        )
         lay.addWidget(self.label_list, 1)
 
         tabs.addTab(page, "标注")
@@ -174,6 +180,33 @@ class AnnotatePage(AnnotationWorkbench):
         text = item.data(Qt.ItemDataRole.UserRole)
         if text:
             self.label_combo.setCurrentText(text)
+
+    def _on_label_selection_changed(self) -> None:
+        item = self.label_list.currentItem()
+        if item is not None and item.isSelected():
+            self._selected_label = item.data(Qt.ItemDataRole.UserRole)
+        else:
+            self._selected_label = None
+        self._update_overlays()
+
+    def on_tool_changed(self, tool_id: str) -> None:
+        self._update_overlays()
+
+    def _overlay_label_filter(self) -> Optional[str]:
+        if self.active_tool == "select":
+            return self._selected_label
+        return None
+
+    def _update_overlays(self) -> None:
+        sample = self._current()
+        if sample is None:
+            return
+        self.canvas.set_overlays(build_overlays(
+            sample,
+            show_manual=True,
+            show_auto=self.show_auto.isChecked(),
+            only_label=self._overlay_label_filter(),
+        ))
 
     # ------------------------------------------------------------------ #
     # 数据访问
@@ -205,23 +238,38 @@ class AnnotatePage(AnnotationWorkbench):
         self._fill_label_suggestions()
 
     def _populate_label_list(self) -> None:
-        """按当前样本重建右侧类别列表（色块 + 类名 + 数量）。"""
+        """按当前样本重建右侧类别列表（色块 + 类名 + 数量），保留选中态。"""
         sample = self._current()
-        self.label_list.clear()
-        if sample is None:
-            return
-        counts: dict = {}
-        for ann in sample.annotations:
-            counts[ann.label] = counts.get(ann.label, 0) + 1
-        for lb in self.session.labels:
-            if lb not in counts:
-                continue
-            cnt = counts[lb]
-            item = QListWidgetItem(f"● {lb}　{cnt}")
-            color = label_color(lb)
-            item.setForeground(color)
-            item.setData(Qt.ItemDataRole.UserRole, lb)
-            self.label_list.addItem(item)
+        self.label_list.blockSignals(True)
+        try:
+            self.label_list.clear()
+            if sample is None:
+                self._selected_label = None
+                return
+            counts: dict = {}
+            for ann in sample.annotations:
+                counts[ann.label] = counts.get(ann.label, 0) + 1
+            selected_row = -1
+            for lb in self.session.labels:
+                if lb not in counts:
+                    continue
+                cnt = counts[lb]
+                item = QListWidgetItem(f"● {lb}　{cnt}")
+                color = label_color(lb)
+                item.setForeground(color)
+                item.setData(Qt.ItemDataRole.UserRole, lb)
+                self.label_list.addItem(item)
+                if lb == self._selected_label:
+                    selected_row = self.label_list.count() - 1
+            if selected_row >= 0:
+                self.label_list.setCurrentRow(selected_row)
+                item = self.label_list.item(selected_row)
+                if item is not None:
+                    item.setSelected(True)
+            elif self._selected_label not in counts:
+                self._selected_label = None
+        finally:
+            self.label_list.blockSignals(False)
 
     # ------------------------------------------------------------------ #
     # 标注操作
@@ -283,11 +331,9 @@ class AnnotatePage(AnnotationWorkbench):
         if not ok:
             self.sample_info.setText(f"无法加载图像：{sample.path}")
             return
-        self.canvas.set_overlays(
-            build_overlays(sample, show_manual=True, show_auto=self.show_auto.isChecked())
-        )
         self._sync_label_combo()
         self._populate_label_list()
+        self._update_overlays()
         self.sample_info.setText(
             f"{sample.name}（{sample.width}×{sample.height}）\n{sample_summary(sample)}"
         )

@@ -181,19 +181,19 @@ def main() -> int:
         check("VOC 导入 1 样本 1 标注",
               rep.get("samples_created") == 1 and rep.get("annotations_imported") == 1, str(rep))
 
-        # 5. PaddleOCR det 导出再导入 + 标签映射
+        # 5. PaddleOCR det 导出再导入（文本即内容，不生成类别标签）
         r = client.post("/api/export/paddleocr", json={
             "project_id": pid, "output_dir": os.path.join(tmp, "exp_ocr"),
             "mode": "det", "include_auto": False, "copy_images": True,
         })
         ocr_dir = r.json()["output_dir"]
         tpid5 = new_target_project("imp_ocr")
-        rep = import_dir(tpid5, ocr_dir, label_map={"text": "ocr_text"})
+        rep = import_dir(tpid5, ocr_dir)
         check("PaddleOCR det 自动识别", rep.get("format") == "paddleocr_det", str(rep))
-        check("PaddleOCR 导入全部文本框（4 条）",
-              rep.get("annotations_imported") == 4 and rep.get("labels_created") == 1, str(rep))
+        check("PaddleOCR 导入全部文本框（4 条）且不生成标签",
+              rep.get("annotations_imported") == 4 and rep.get("labels_created") == 0, str(rep))
         labels = client.get(f"/api/projects/{tpid5}/labels").json()
-        check("标签映射生效", "ocr_text" in labels, str(labels))
+        check("OCR 文本不写入项目标签", "text" not in labels, str(labels))
         ss = client.get(f"/api/projects/{tpid5}/samples").json()
         all_anns = []
         if ss:
@@ -205,6 +205,7 @@ def main() -> int:
         ocr_ann = next((a for a in all_anns if a.get("text") == "HELLO"), None)
         check("导入 OCR 文本与四点保留",
               ocr_ann is not None and ocr_ann.get("type") == "ocr_quad"
+              and ocr_ann.get("label") == "text"
               and len(ocr_ann.get("coords", [])) == 4, str(ocr_ann))
 
         # 6. 非法路径/格式

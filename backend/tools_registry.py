@@ -100,12 +100,9 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "env": "others/paddleocr",
         "produces": ["ocr_quad"],
         "interactive": True,
-        "description": "四点框选文本区域并录入识别文本，用于 PaddleOCR 检测/识别标注。",
+        "description": "四点框选文本区域并录入识别文本（文本即标注内容）。",
         "dependencies": ["tool_base"],
-        "params": [
-            {"key": "label", "label": "默认标签", "type": "str", "default": "text"},
-            {"key": "text", "label": "默认文本", "type": "str", "default": ""},
-        ],
+        "params": [],
     },
     "preprocess_resize": {
         "id": "preprocess_resize",

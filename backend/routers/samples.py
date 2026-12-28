@@ -131,6 +131,7 @@ def list_samples(
             .where(
                 SampleModel.project_id == project_id,
                 AnnotationModel.label == label,
+                AnnotationModel.type != "ocr_quad",
             )
         )
         q = q.filter(SampleModel.id.in_(label_samples))
@@ -311,7 +312,7 @@ def create_annotation(
     ann = AnnotationModel(
         ann_id=new_ann_id(),
         type=body.ann_type,
-        label=body.label,
+        label="text" if body.ann_type == "ocr_quad" else body.label,
         coords_json=json.dumps(body.coords, ensure_ascii=False),
         text=body.text or "",
         producer=body.producer,
@@ -375,7 +376,7 @@ def sync_annotations_batch(
             db.add(ann)
             by_ann_id[ann.ann_id] = ann
         ann.type = item.type
-        ann.label = item.label
+        ann.label = "text" if item.type == "ocr_quad" else item.label
         ann.coords_json = json.dumps(item.coords, ensure_ascii=False)
         ann.text = item.text or ""
         ann.producer = item.producer

@@ -103,6 +103,25 @@ _TOOL_SPECS: List[Dict[str, Any]] = [
 ]
 
 
+class ToggleListWidget(QListWidget):
+    """点击已选中项可取消选择的列表控件。"""
+
+    def mousePressEvent(self, event) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        item = self.item(idx.row()) if idx.isValid() else None
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and item is not None
+            and self.currentRow() == idx.row()
+            and item.isSelected()
+        ):
+            self.clearSelection()
+            self.setCurrentRow(-1)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class AnnotationWorkbench(QWidget):
     """标注工具工作台（通用外壳）。"""
 
@@ -303,6 +322,11 @@ class AnnotationWorkbench(QWidget):
             btn.setChecked(tid == tool_id)
         if self.canvas is not None and hasattr(self.canvas, "set_tool"):
             self.canvas.set_tool(tool_id)
+        if self.canvas is not None:
+            self.on_tool_changed(tool_id)
+
+    def on_tool_changed(self, tool_id: str) -> None:
+        """工具切换后的钩子（子类可据此更新叠加层过滤等）。"""
 
     # ------------------------------------------------------------------ #
     # 最右参数面板（QTabWidget：首 Tab「标签管理」共享 + 子类追加页）
@@ -549,11 +573,21 @@ class AnnotationWorkbench(QWidget):
                 canvas.sig_prev_sample.connect(lambda: self._nav_sample(-1))
             if hasattr(canvas, "sig_next_sample"):
                 canvas.sig_next_sample.connect(lambda: self._nav_sample(1))
+            if hasattr(canvas, "set_tool"):
+                canvas.set_tool(self.active_tool)
+            self.rail.show()
+            self.rail.raise_()
+            self._position_floating_toolbar()
 
     def _nav_sample(self, delta: int) -> None:
         step = getattr(self, "_step", None)
         if callable(step):
             step(delta)
+
+    def _step(self, delta: int) -> None:
+        """通用上/下一张导航（各工具页可复用）。"""
+        if self.session.step(delta):
+            self.ws.set_current_sample_index(self.session.current_index)
 
     def _on_update_annotation(self, annotation, coords) -> None:
         sample = self.session.current()
@@ -561,11 +595,6 @@ class AnnotationWorkbench(QWidget):
             return
         if self.session.update_annotation(sample, annotation, coords):
             self.ws.refresh_all()
-            if hasattr(canvas, "set_tool"):
-                canvas.set_tool(self.active_tool)
-            self.rail.show()
-            self.rail.raise_()
-            self._position_floating_toolbar()
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.canvas and event.type() in (

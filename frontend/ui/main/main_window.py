@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QAction, QCursor, QKeySequence
@@ -18,17 +19,17 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from frontend.core.sync import SyncQueue
-from frontend.project_manager import ProjectManager
+from frontend.project_manager import ProjectManager, is_valid_name
 from frontend.tools_registry import get_tool, init_from_api
 from frontend.ui.common.tool_flow_view import ToolFlowView
 from frontend.ui.common.tool_panel import ToolPanel
-from frontend.ui.main.project_dialog import ProjectStartupDialog
-from frontend.ui.main.project_menu import ProjectMenu
+from frontend.ui.main.startup_page import StartupPage
 from frontend.ui.parts.flow_workspace import FlowWorkspace
 
 _STYLE = """
@@ -130,11 +131,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _build_menu(self) -> None:
         menubar = self.menuBar()
-        self.project_menu = ProjectMenu(self._pm, self)
-        self.project_menu.project_switched.connect(self._on_project_switched)
-        self.project_menu.project_created.connect(self._on_project_created)
-        self.project_menu.project_deleted.connect(self._on_project_deleted)
-        menubar.addMenu(self.project_menu)
+        home_act = QAction("主页", self)
+        home_act.triggered.connect(self._go_home)
+        menubar.addAction(home_act)
 
         data_menu = menubar.addMenu("数据(&D)")
         import_act = QAction("导入已有标注数据集…", self)
@@ -151,13 +150,27 @@ class MainWindow(QMainWindow):
         help_menu.addAction(about_act)
 
     # ------------------------------------------------------------------ #
-    # 右侧工作区
+    # 中央区域：启动首页 / 工作区
     # ------------------------------------------------------------------ #
     def _build_central(self) -> None:
+        self._home_page = StartupPage()
+        self._home_page.project_open_requested.connect(self._on_home_open_project)
+        self._home_page.project_create_requested.connect(
+            self._create_project_from_home
+        )
+        self._home_page.project_delete_requested.connect(
+            self._delete_project_from_home
+        )
+
         self._workspace = FlowWorkspace()
         self._workspace.sig_message.connect(self._on_workspace_message)
         self._workspace.sig_source_changed.connect(self._on_source_changed)
-        self.setCentralWidget(self._workspace)
+
+        self._central_stack = QStackedWidget()
+        self._central_stack.addWidget(self._home_page)
+        self._central_stack.addWidget(self._workspace)
+        self._central_stack.setCurrentWidget(self._home_page)
+        self.setCentralWidget(self._central_stack)
 
     # ------------------------------------------------------------------ #
     # 左侧可折叠面板
@@ -418,24 +431,55 @@ class MainWindow(QMainWindow):
             return
         self._on_project_switched(name)
 
-    def _init_project(self) -> None:
+    def _refresh_home_projects(self, select: Optional[str] = None) -> None:
         try:
             self._projects = self._pm.list_projects()
         except Exception:
             self._projects = []
+        self._home_page.set_projects(self._projects, select=select)
 
-        if not self._projects:
-            dlg = ProjectStartupDialog(self._pm, self)
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                name = dlg.selected_project()
-                if name:
-                    self._on_project_switched(name)
-            else:
-                self._reload_project_combo()
-                return
-        else:
-            name = self._projects[0]["name"]
-            self._on_project_switched(name)
+    def _show_home(self) -> None:
+        self._central_stack.setCurrentWidget(self._home_page)
+        self._tool_dock.hide()
+        self._dock_toggle.setEnabled(False)
+        self.add_tool_btn.setEnabled(False)
+        self.save_status_label.setText("")
+        self.setWindowTitle("AI 标注训练软件")
+        self.statusBar().showMessage(
+            "请选择项目：双击左侧列表进入，或点击下方「＋ 新建项目」创建", 4000
+        )
+
+    def _go_home(self) -> None:
+        self._workspace.flush_pending()
+        self._sync.flush()
+        current_name = (
+            self._current_project.get("name") if self._current_project else None
+        )
+        self._refresh_home_projects(select=current_name)
+        if self._current_project is not None:
+            self._current_project = None
+            self._workspace.reset()
+            self.tool_flow_view.set_pipeline({"schema_version": 1, "nodes": []})
+            self.add_tool_btn.setEnabled(False)
+        self._show_home()
+
+    def _show_workspace(self) -> None:
+        self._central_stack.setCurrentWidget(self._workspace)
+        self._tool_dock.show()
+        self._dock_toggle.setEnabled(True)
+        if not self._dock_toggle.isChecked():
+            self._dock_toggle.blockSignals(True)
+            self._dock_toggle.setChecked(True)
+            self._dock_toggle.blockSignals(False)
+
+    def _on_home_open_project(self, name: str) -> None:
+        self._on_project_switched(name)
+
+    def _init_project(self) -> None:
+        self._refresh_home_projects()
+        self._current_project = None
+        self._update_title()
+        self._show_home()
 
     def _on_project_switched(self, name: str) -> None:
         # 切换项目前先保存旧项目的待同步流程修改与标注增量
@@ -453,7 +497,6 @@ class MainWindow(QMainWindow):
         try:
             self._current_project = project
             self.add_tool_btn.setEnabled(True)
-            self.project_menu.set_current(name)
             self._reload_project_combo(selected=name)
 
             pipeline = project.get("pipeline") or {}
@@ -474,37 +517,101 @@ class MainWindow(QMainWindow):
                 source_folder=project.get("source_folder", ""),
                 root_dir=project.get("root_dir", ""),
             )
+            self._show_workspace()
             self._update_title()
             self.statusBar().showMessage(f"已切换到项目：{name}", 3000)
         finally:
             self._loading_project = False
 
-    def _on_project_created(self, name: str) -> None:
+    def _create_project_from_home(self) -> None:
+        name, ok = QInputDialog.getText(self, "新建项目", "请输入项目名称：")
+        if not ok:
+            return
+        name = (name or "").strip()
+        if not name:
+            return
+        if not is_valid_name(name):
+            QMessageBox.warning(
+                self, "提示", "项目名称不能包含 \\ / : * ? \" < > | 等字符。"
+            )
+            return
+        if self._pm.exists(name):
+            QMessageBox.information(self, "提示", f"项目「{name}」已存在。")
+            return
         try:
-            self._projects = self._pm.list_projects()
-        except Exception:
-            self._projects = []
-        self._on_project_switched(name)
+            project = self._pm.create_project(name)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "失败", f"创建项目失败：{exc}")
+            return
+        self._refresh_home_projects(select=project["name"])
+        self.statusBar().showMessage(
+            f"已创建项目「{name}」，双击左侧项目进入工作区", 4000
+        )
 
-    def _on_project_deleted(self, project_id: int) -> None:
-        self._sync.flush()
-        if self._current_project and self._current_project.get("id") == project_id:
+    def _delete_project_from_home(self, name: str) -> None:
+        try:
+            projects = self._pm.list_projects()
+        except Exception:  # noqa: BLE001
+            projects = []
+        proj = next((p for p in projects if p.get("name") == name), None)
+        if not proj:
+            QMessageBox.warning(self, "提示", f"未找到项目「{name}」。")
+            self._refresh_home_projects()
+            return
+        pid = int(proj.get("id") or 0)
+        root_dir = str(proj.get("root_dir") or "").strip()
+
+        ret = QMessageBox.question(
+            self,
+            "删除项目",
+            f"确定要删除项目「{name}」吗？\n"
+            "项目记录及其标签、流程配置与标注数据将一并删除，且无法恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("删除项目")
+        box.setText(
+            f"请选择项目「{name}」的本地目录处理方式：\n"
+            f"{root_dir or '（未记录本地目录）'}"
+        )
+        keep_btn = box.addButton(
+            "仅删除项目记录（保留本地目录）", QMessageBox.ButtonRole.AcceptRole
+        )
+        rm_btn = None
+        if root_dir and os.path.isdir(os.path.abspath(root_dir)):
+            rm_btn = box.addButton(
+                "同时删除本地目录（不可恢复）", QMessageBox.ButtonRole.DestructiveRole
+            )
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is None or clicked is cancel_btn:
+            return
+        delete_files = rm_btn is not None and clicked is rm_btn
+
+        try:
+            self._pm.delete_project(pid, delete_files=delete_files)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "删除失败", f"删除项目失败：{exc}")
+            return
+
+        if self._current_project and self._current_project.get("id") == pid:
+            self._sync.flush()
             self._current_project = None
-            self.project_menu.set_current(None)
             self._workspace.reset()
             self.tool_flow_view.set_pipeline({"schema_version": 1, "nodes": []})
             self.add_tool_btn.setEnabled(False)
-            self._update_title()
             self.save_status_label.setText("")
-        try:
-            self._projects = self._pm.list_projects()
-        except Exception:
-            self._projects = []
-        if self._projects:
-            self._on_project_switched(self._projects[0]["name"])
-        else:
-            self._reload_project_combo()
-            self.statusBar().showMessage("项目已删除，可新建项目", 3000)
+            self._update_title()
+        self._refresh_home_projects()
+        self.statusBar().showMessage(f"项目「{name}」已删除", 3000)
 
     def _on_source_changed(self, folder: str) -> None:
         if self._current_project:

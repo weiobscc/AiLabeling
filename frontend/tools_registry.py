@@ -72,10 +72,7 @@ def _load_defaults() -> None:
             "id": "ocr_label", "name": "OCR文本标注", "group": "Paddle工具",
             "category": "OCR", "kind": KIND_ANNOTATE, "page": "ocr_label", "env": "others/paddleocr",
             "description": "四点框选文本区域并录入识别文本",
-            "params": [
-                {"key": "label", "label": "默认标签", "type": "str", "default": "text"},
-                {"key": "text", "label": "默认文本", "type": "str", "default": ""},
-            ],
+            "params": [],
         },
         "preprocess_resize": {
             "id": "preprocess_resize", "name": "图像缩放", "group": "预处理工具",

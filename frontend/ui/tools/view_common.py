@@ -29,18 +29,29 @@ def build_overlays(
     sample: Optional[Sample],
     show_manual: bool = True,
     show_auto: bool = True,
+    only_label: Optional[str] = None,
+    only_text: Optional[str] = None,
 ) -> List[Overlay]:
     if sample is None:
         return []
     overlays: List[Overlay] = []
     for ann in sample.annotations:
+        if only_label is not None and ann.label != only_label:
+            continue
+        if only_text is not None and (ann.text or "") != only_text:
+            continue
         is_auto = ann.is_auto
         if is_auto and not show_auto:
             continue
         if not is_auto and not show_manual:
             continue
         color = AUTO_COLOR if is_auto else MANUAL_COLOR
-        label = ann.label or ("AI" if is_auto else "?")
+        if ann.type == "ocr_quad":
+            label = ann.text or "text"
+            overlay_text = ""
+        else:
+            label = ann.label or ("AI" if is_auto else "?")
+            overlay_text = getattr(ann, "text", "") or ""
 
         points: List[QPointF] = []
         rect: Optional[QRectF] = None
@@ -70,7 +81,7 @@ def build_overlays(
                 locked=ann.locked or is_auto,
                 annotation=ann,
                 points=points,
-                text=getattr(ann, "text", "") or "",
+                text=overlay_text,
             )
         )
     return overlays

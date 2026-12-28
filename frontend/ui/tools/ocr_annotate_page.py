@@ -6,11 +6,8 @@ from typing import Optional
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QVBoxLayout,
@@ -20,7 +17,7 @@ from PyQt6.QtWidgets import (
 from frontend.schema import PRODUCER_MANUAL, Sample
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, label_color, sample_summary
-from frontend.ui.tools.workbench import AnnotationWorkbench
+from frontend.ui.tools.workbench import AnnotationWorkbench, ToggleListWidget
 
 _BTN = """
 QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
@@ -37,17 +34,18 @@ QPushButton:disabled { background: #CBD5E1; }
 
 
 class OcrAnnotatePage(AnnotationWorkbench):
-    """OCR 四点框文本标注页。"""
+    """OCR 四点框文本标注页（文本即标注内容，不维护类别标签）。"""
 
     enabled_tool_ids = frozenset({"select", "quad", "eraser"})
     default_active_tool = "quad"
+    show_label_tab = False
 
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)
         self._node_id = ""
         self._tool_id = "ocr_label"
         self._loading_node = False
-        self._labels_sig = None
+        self._selected_text = None
         self._build_content()
         self.populate_param_panel(self.param_body)
         self.refresh()
@@ -80,6 +78,7 @@ class OcrAnnotatePage(AnnotationWorkbench):
         self.canvas.set_label_provider(self._current_label)
         self.canvas.sig_new_quad.connect(self._on_new_quad)
         self.canvas.sig_delete_annotation.connect(self._on_delete)
+        self.canvas.sig_update_annotation_text.connect(self._on_update_text)
         self.btn_prev.clicked.connect(lambda: self._step(-1))
         self.btn_next.clicked.connect(lambda: self._step(1))
         self.show_auto.toggled.connect(self.refresh)
@@ -98,45 +97,25 @@ class OcrAnnotatePage(AnnotationWorkbench):
         )
         lay.addWidget(self.sample_info)
 
-        lb_row = QHBoxLayout()
-        lb_row.setSpacing(6)
-        lb_row.addWidget(QLabel("标签："))
-        self.label_combo = QComboBox()
-        self.label_combo.setEditable(True)
-        self.label_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
-        lb_row.addWidget(self.label_combo, 1)
-        lay.addLayout(lb_row)
-
-        txt_row = QHBoxLayout()
-        txt_row.setSpacing(6)
-        txt_row.addWidget(QLabel("文本："))
-        self.text_edit = QLineEdit()
-        self.text_edit.setPlaceholderText("输入识别文本内容")
-        self.text_edit.setStyleSheet(
-            "QLineEdit { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
-        txt_row.addWidget(self.text_edit, 1)
-        lay.addLayout(txt_row)
-
         hint = QLabel(
-            "操作：选择顶部工具行「四」四点框，依次点击 4 个点圈出文本区域，"
-            "框选完成后自动保存当前文本；「擦」可点击删除人工框。"
+            "操作：四点框依次点击 4 个点圈出文本区域，在框标签上输入文本，"
+            "Enter/失焦提交；右侧列表点击选中可复用该文本作为新框默认文本，"
+            "「选择」模式下只显示选中文本的标注，再次点击取消选中。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 11px; color: #94A3B8;")
         lay.addWidget(hint)
 
-        self.ocr_list = QListWidget()
+        self.ocr_list = ToggleListWidget()
         self.ocr_list.setStyleSheet(
             "QListWidget { border: 1px solid #E2E8F0; border-radius: 6px;"
             " background: #FFFFFF; outline: none; }"
             "QListWidget::item { padding: 4px 6px; font-size: 12px; color: #1E293B;"
             " border-bottom: 1px solid #F1F5F9; }"
+            "QListWidget::item:hover { background: #F8FAFC; }"
+            "QListWidget::item:selected { background: #CCFBF1; color: #0F766E; }"
         )
+        self.ocr_list.itemSelectionChanged.connect(self._on_ocr_selection_changed)
         lay.addWidget(self.ocr_list, 1)
 
         self.btn_delete_sel = QPushButton("删除选中标注")
@@ -153,51 +132,31 @@ class OcrAnnotatePage(AnnotationWorkbench):
         self._tool_id = tool_id
         if meta.get("name"):
             self.title.setText(meta["name"])
-        self._loading_node = True
-        try:
-            if token := (params.get("label") or ""):
-                if self.label_combo.findText(token) < 0:
-                    self.label_combo.addItem(token)
-                self.label_combo.setCurrentText(token)
-            if "text" in params:
-                self.text_edit.setText(str(params.get("text") or ""))
-        finally:
-            self._loading_node = False
 
     def _current(self) -> Optional[Sample]:
         return self.session.current()
 
     def _current_label(self) -> str:
-        text = self.label_combo.currentText().strip()
-        return text or "text"
-
-    def _sync_label_combo(self) -> None:
-        labels = tuple(self.session.labels)
-        if labels == self._labels_sig:
-            return
-        self._labels_sig = labels
-        current = self.label_combo.currentText()
-        self.label_combo.blockSignals(True)
-        self.label_combo.clear()
-        for lb in self.session.labels:
-            self.label_combo.addItem(lb)
-        if not self.label_combo.count():
-            self.label_combo.addItem("text")
-        self.label_combo.setCurrentText(current or self.session.labels[0] if self.session.labels else "text")
-        self.label_combo.blockSignals(False)
+        return "text"
 
     # ------------------------------------------------------------------ #
     def _on_new_quad(self, label: str, pts: list) -> None:
         sample = self._current()
         if sample is None or len(pts) < 4:
             return
-        text = self.text_edit.text().strip()
-        self.session.add_manual_annotation(
-            sample, label=label or "text", coords=pts,
-            ann_type="ocr_quad", text=text,
+        text = self._selected_text or ""
+        ann = self.session.add_manual_annotation(
+            sample, label="text", coords=pts, ann_type="ocr_quad", text=text,
         )
-        self.session.observe_labels([label or "text"])
         self.ws.refresh_all()
+        self.canvas.start_label_edit(ann)
+
+    def _on_update_text(self, annotation, text: str) -> None:
+        sample = self._current()
+        if sample is None:
+            return
+        if self.session.update_annotation_text(sample, annotation, text):
+            self.ws.refresh_all()
 
     def _on_delete(self, annotation) -> None:
         sample = self._current()
@@ -217,20 +176,71 @@ class OcrAnnotatePage(AnnotationWorkbench):
         if ann is not None:
             self._on_delete(ann)
 
-    def _populate_ocr_list(self) -> None:
+    @staticmethod
+    def _item_text(item: Optional[QListWidgetItem]) -> str:
+        if item is None:
+            return ""
+        ann = item.data(Qt.ItemDataRole.UserRole)
+        return str(getattr(ann, "text", "") or "")
+
+    def _on_ocr_selection_changed(self) -> None:
+        item = self.ocr_list.currentItem()
+        if item is not None and item.isSelected():
+            self._selected_text = self._item_text(item)
+        else:
+            self._selected_text = None
+        self._update_overlays()
+
+    def on_tool_changed(self, tool_id: str) -> None:
+        self._update_overlays()
+
+    def _overlay_text_filter(self) -> Optional[str]:
+        if self.active_tool == "select":
+            return self._selected_text
+        return None
+
+    def _update_overlays(self) -> None:
         sample = self._current()
-        self.ocr_list.clear()
         if sample is None:
             return
-        for ann in sample.annotations:
-            if ann.type not in ("ocr_quad", "poly"):
-                continue
-            prefix = "AI" if ann.is_auto else "人工"
-            text = ann.text or "（无文本）"
-            item = QListWidgetItem(f"● [{prefix}] {ann.label}：{text}")
-            item.setForeground(label_color(ann.label))
-            item.setData(Qt.ItemDataRole.UserRole, ann)
-            self.ocr_list.addItem(item)
+        self.canvas.set_overlays(build_overlays(
+            sample,
+            show_manual=True,
+            show_auto=self.show_auto.isChecked(),
+            only_text=self._overlay_text_filter(),
+        ))
+
+    def _populate_ocr_list(self) -> None:
+        sample = self._current()
+        selected_text = self._selected_text
+        self.ocr_list.blockSignals(True)
+        try:
+            self.ocr_list.clear()
+            if sample is None:
+                self._selected_text = None
+                return
+            selected_row = -1
+            for ann in sample.annotations:
+                if ann.type not in ("ocr_quad", "poly"):
+                    continue
+                prefix = "AI" if ann.is_auto else "人工"
+                label_text = ann.text or "（无文本）"
+                item = QListWidgetItem(f"● [{prefix}] {label_text}")
+                item.setForeground(label_color("text"))
+                item.setData(Qt.ItemDataRole.UserRole, ann)
+                self.ocr_list.addItem(item)
+                if selected_text is not None and (ann.text or "") == selected_text:
+                    if selected_row < 0:
+                        selected_row = self.ocr_list.count() - 1
+            if selected_row >= 0:
+                self.ocr_list.setCurrentRow(selected_row)
+                item = self.ocr_list.item(selected_row)
+                if item is not None:
+                    item.setSelected(True)
+            else:
+                self._selected_text = None
+        finally:
+            self.ocr_list.blockSignals(False)
 
     def _step(self, delta: int) -> None:
         if self.session.step(delta):
@@ -238,7 +248,6 @@ class OcrAnnotatePage(AnnotationWorkbench):
 
     def refresh(self) -> None:
         super().refresh()
-        self._sync_label_combo()
         sample = self._current()
         if sample is None:
             self.canvas.set_image_path("")
@@ -249,10 +258,8 @@ class OcrAnnotatePage(AnnotationWorkbench):
         if not ok:
             self.sample_info.setText(f"无法加载图像：{sample.path}")
             return
-        self.canvas.set_overlays(
-            build_overlays(sample, show_manual=True, show_auto=self.show_auto.isChecked())
-        )
         self._populate_ocr_list()
+        self._update_overlays()
         self.sample_info.setText(
             f"{sample.name}（{sample.width}×{sample.height}）\n{sample_summary(sample)}"
         )

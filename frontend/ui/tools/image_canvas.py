@@ -11,18 +11,92 @@
 """
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap, QPolygonF
+from PyQt6.QtWidgets import QLineEdit, QWidget
 
 _BG = QColor("#F1F5F9")
 _MIN_SCALE = 0.02
 _MAX_SCALE = 64.0
 _PIXMAP_CACHE_MAX = 4
+
+
+def _convex_hull(points: List[QPointF]) -> List[QPointF]:
+    pts = sorted(points, key=lambda p: (p.x(), p.y()))
+    unique: List[QPointF] = []
+    for p in pts:
+        if not unique or abs(p.x() - unique[-1].x()) > 1e-9 or abs(p.y() - unique[-1].y()) > 1e-9:
+            unique.append(p)
+    if len(unique) <= 2:
+        return unique
+
+    def cross(o: QPointF, a: QPointF, b: QPointF) -> float:
+        return (a.x() - o.x()) * (b.y() - o.y()) - (a.y() - o.y()) * (b.x() - o.x())
+
+    lower: List[QPointF] = []
+    for p in unique:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 1e-9:
+            lower.pop()
+        lower.append(p)
+    upper: List[QPointF] = []
+    for p in reversed(unique):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 1e-9:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def min_area_rect_points(points) -> List[List[float]]:
+    """四点/多边形最小面积外接旋转矩形；返回 4 个角点（从左上起顺时针）。"""
+    pts: List[QPointF] = []
+    for p in points or []:
+        if isinstance(p, QPointF):
+            pts.append(QPointF(p))
+        else:
+            try:
+                pts.append(QPointF(float(p[0]), float(p[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+    hull = _convex_hull(pts)
+    if len(hull) < 3:
+        return []
+    best_area = float("inf")
+    best_corners: List[QPointF] = []
+    n = len(hull)
+    for i in range(n):
+        p1, p2 = hull[i], hull[(i + 1) % n]
+        dx, dy = p2.x() - p1.x(), p2.y() - p1.y()
+        length = math.hypot(dx, dy)
+        if length <= 1e-9:
+            continue
+        ux, uy = dx / length, dy / length
+        vx, vy = -uy, ux
+        us = [p.x() * ux + p.y() * uy for p in hull]
+        vs = [p.x() * vx + p.y() * vy for p in hull]
+        u_min, u_max = min(us), max(us)
+        v_min, v_max = min(vs), max(vs)
+        area = (u_max - u_min) * (v_max - v_min)
+        if area < best_area - 1e-9:
+            best_area = area
+            best_corners = [
+                QPointF(u * ux + v * vx, u * uy + v * vy)
+                for u, v in ((u_min, v_min), (u_max, v_min), (u_max, v_max), (u_min, v_max))
+            ]
+    if len(best_corners) != 4:
+        return []
+    cx = sum(p.x() for p in best_corners) / 4.0
+    cy = sum(p.y() for p in best_corners) / 4.0
+    ordered = sorted(
+        best_corners, key=lambda p: math.atan2(p.y() - cy, p.x() - cx)
+    )
+    start = min(range(4), key=lambda i: ordered[i].x() + ordered[i].y())
+    ordered = ordered[start:] + ordered[:start]
+    return [[round(p.x(), 1), round(p.y(), 1)] for p in ordered]
 
 
 @dataclass
@@ -46,6 +120,7 @@ class ImageCanvas(QWidget):
     sig_new_poly = pyqtSignal(str, object)  # label, [[x,y],...] (画笔/多边形)
     sig_delete_annotation = pyqtSignal(object)  # Annotation
     sig_update_annotation = pyqtSignal(object, object)  # Annotation, 新坐标
+    sig_update_annotation_text = pyqtSignal(object, str)  # Annotation, 新文本（OCR 标签内联编辑）
     sig_zoom_changed = pyqtSignal(float)  # 缩放倍率变化（用于工具条显示 %）
     sig_prev_sample = pyqtSignal()
     sig_next_sample = pyqtSignal()
@@ -101,6 +176,8 @@ class ImageCanvas(QWidget):
         self._edit_preview_points: List[QPointF] = []
 
         self._label_provider = lambda: ""  # 供页面注入，决定新框的默认标签
+        self._label_editor: Optional[QLineEdit] = None
+        self._label_edit_overlay: Optional[Overlay] = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
@@ -117,6 +194,7 @@ class ImageCanvas(QWidget):
             self.TOOL_POLYGON, self.TOOL_BRUSH, self.TOOL_ERASER,
         ):
             return
+        self._close_label_editor(commit=True)
         self._tool = tool
         self._draw_start = None
         self._draw_rect = None
@@ -146,6 +224,7 @@ class ImageCanvas(QWidget):
     def set_image_path(self, path: str) -> bool:
         """加载图像；失败返回 False（保留原图）。"""
         if not path:
+            self._close_label_editor(commit=False)
             self._pixmap = None
             self._current_path = ""
             self._overlays = []
@@ -161,6 +240,7 @@ class ImageCanvas(QWidget):
             return False
         if path == self._current_path and self._pixmap is not None:
             return True
+        self._close_label_editor(commit=True)
         pm = self._pixmap_cache.pop(path, None)
         if pm is None or pm.isNull():
             pm = QPixmap(path)
@@ -200,7 +280,148 @@ class ImageCanvas(QWidget):
             self._reset_edit()
         if self._selected is not None and self._selected not in self._overlays:
             self._selected = None
+        if self._label_editor is not None:
+            ann = getattr(self._label_edit_overlay, "annotation", None)
+            ann_id = getattr(ann, "ann_id", "")
+            fresh = next(
+                (ov for ov in self._overlays
+                 if getattr(ov.annotation, "ann_id", "") == ann_id),
+                None,
+            ) if ann_id else None
+            if fresh is None:
+                self._close_label_editor(commit=False)
+            else:
+                self._label_edit_overlay = fresh
+                self._position_label_editor()
         self.update()
+
+    # ------------------------------------------------------------------ #
+    # OCR 标签内联编辑
+    # ------------------------------------------------------------------ #
+    def _overlay_label_rect(self, ov: Overlay) -> QRectF:
+        font = QFont("Microsoft YaHei", 11)
+        fm = QFontMetrics(font)
+        text = ov.label or "?"
+        if ov.text:
+            text = f"{text}: {ov.text}"
+        tw = fm.horizontalAdvance(text) + 16.0 / self._scale
+        th = fm.height()
+        label_rect = QRectF(
+            ov.rect.x(), ov.rect.y() - th + 4.0 / self._scale,
+            max(tw, ov.rect.width()), th,
+        )
+        if label_rect.y() < 0:
+            label_rect.moveTop(ov.rect.y() + 4.0 / self._scale)
+        return label_rect
+
+    def _label_rect_widget(self, ov: Overlay) -> QRectF:
+        rect = self._overlay_label_rect(ov)
+        top_left = self._i2w(rect.topLeft())
+        bottom_right = self._i2w(rect.bottomRight())
+        return QRectF(top_left, bottom_right).normalized()
+
+    def _label_overlay_at(self, pos: QPointF) -> Optional[Overlay]:
+        if self._pixmap is None:
+            return None
+        for ov in reversed(self._overlays):
+            ann = ov.annotation
+            if ann is None or getattr(ann, "type", "") != "ocr_quad":
+                continue
+            if self._label_rect_widget(ov).adjusted(-2, -2, 2, 2).contains(pos):
+                return ov
+        return None
+
+    def start_label_edit(self, annotation) -> bool:
+        """打开指定 OCR 标注的标签内联文本编辑框。"""
+        ann_id = getattr(annotation, "ann_id", "")
+        if not ann_id:
+            return False
+        ov = next(
+            (o for o in self._overlays
+             if getattr(o.annotation, "ann_id", "") == ann_id),
+            None,
+        )
+        if ov is None:
+            return False
+        self._selected = ov
+        self._open_label_editor(ov)
+        return self._label_editor is not None
+
+    def _open_label_editor(self, ov: Overlay) -> None:
+        ann = ov.annotation
+        if ann is None or getattr(ann, "type", "") != "ocr_quad":
+            return
+        if not self._editable(ov):
+            return
+        if self._label_editor is not None:
+            self._close_label_editor(commit=True)
+            ann_id = getattr(ann, "ann_id", "")
+            ov = next(
+                (o for o in self._overlays
+                 if getattr(o.annotation, "ann_id", "") == ann_id),
+                None,
+            )
+            if ov is None:
+                return
+            ann = ov.annotation
+        self._label_edit_overlay = ov
+        ed = QLineEdit(self)
+        ed.setText(str(getattr(ann, "text", "") or ""))
+        ed.setPlaceholderText("输入文本，Enter 完成")
+        ed.setStyleSheet(
+            "QLineEdit { background: #FFFFFF; border: 2px solid #14B8A6;"
+            " border-radius: 3px; padding: 0 6px; font-size: 12px;"
+            " color: #0F172A; }"
+        )
+        ed.installEventFilter(self)
+        ed.returnPressed.connect(lambda: self._close_label_editor(commit=True))
+        ed.editingFinished.connect(lambda: self._close_label_editor(commit=True))
+        self._label_editor = ed
+        self._position_label_editor()
+        ed.show()
+        ed.raise_()
+        ed.setFocus(Qt.FocusReason.OtherFocusReason)
+        ed.selectAll()
+        self.update()
+
+    def _position_label_editor(self) -> None:
+        ed = self._label_editor
+        ov = self._label_edit_overlay
+        if ed is None or ov is None:
+            return
+        rect = self._label_rect_widget(ov)
+        max_w = max(100.0, float(self.width()) - 8.0)
+        width = min(max(160.0, rect.width()), max_w)
+        height = max(24.0, min(max(rect.height(), 24.0), 32.0))
+        x = max(4.0, min(rect.x(), max(4.0, self.width() - width - 4.0)))
+        y = max(4.0, min(rect.y(), max(4.0, self.height() - height - 4.0)))
+        ed.setGeometry(int(x), int(y), int(width), int(height))
+
+    def _close_label_editor(self, commit: bool) -> None:
+        ed = self._label_editor
+        if ed is None:
+            return
+        ov = self._label_edit_overlay
+        ann = getattr(ov, "annotation", None)
+        new_text = ed.text().strip()
+        self._label_editor = None
+        self._label_edit_overlay = None
+        ed.removeEventFilter(self)
+        ed.hide()
+        ed.deleteLater()
+        self.update()
+        if not commit or ann is None:
+            return
+        old_text = str(getattr(ann, "text", "") or "")
+        if new_text != old_text:
+            self.sig_update_annotation_text.emit(ann, new_text)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._label_editor and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self._close_label_editor(commit=False)
+                return True
+        return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------ #
     # 视图变换
@@ -493,6 +714,7 @@ class ImageCanvas(QWidget):
     def mousePressEvent(self, event) -> None:
         self.setFocus()
         if event.button() == Qt.MouseButton.MiddleButton:
+            self._close_label_editor(commit=True)
             self._panning = True
             self._last_pos = event.position()
             self._update_cursor()
@@ -543,19 +765,34 @@ class ImageCanvas(QWidget):
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SELECT:
+            label_ov = self._label_overlay_at(event.position())
+            if label_ov is not None and self._editable(label_ov):
+                self._selected = label_ov
+                self._open_label_editor(label_ov)
+                event.accept()
+                return
             if self._pixmap is not None and self._begin_edit(event.position()):
                 event.accept()
                 return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_QUAD:
+            label_ov = self._label_overlay_at(event.position())
+            if label_ov is not None and self._editable(label_ov):
+                self._selected = label_ov
+                self._open_label_editor(label_ov)
+                event.accept()
+                return
             img = self._w2i(event.position())
             self._quad_points.append(img)
             self.update()
             if len(self._quad_points) >= 4:
-                pts = [
-                    [round(max(0.0, p.x()), 1), round(max(0.0, p.y()), 1)]
-                    for p in self._quad_points[:4]
-                ]
+                raw_pts = self._quad_points[:4]
                 self._quad_points = []
+                rect_pts = min_area_rect_points(raw_pts)
+                src_pts = rect_pts or raw_pts
+                pts = [
+                    [round(max(0.0, float(p[0])), 1), round(max(0.0, float(p[1])), 1)]
+                    for p in src_pts
+                ]
                 self.sig_new_quad.emit(self._label_provider() or "", pts)
             event.accept()
             return
@@ -668,6 +905,7 @@ class ImageCanvas(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:
+        self._close_label_editor(commit=True)
         if self._pixmap is None:
             event.accept()
             return
@@ -765,6 +1003,8 @@ class ImageCanvas(QWidget):
             self.fit_image()
         else:
             self._center_image()
+        if self._label_editor is not None:
+            self._position_label_editor()
 
     # ------------------------------------------------------------------ #
     # 内部
@@ -940,14 +1180,7 @@ class ImageCanvas(QWidget):
         text = ov.label or "?"
         if ov.text:
             text = f"{text}: {ov.text}"
-        tw = painter.fontMetrics().horizontalAdvance(text) + 16.0 / self._scale
-        th = painter.fontMetrics().height()
-        label_rect = QRectF(
-            ov.rect.x(), ov.rect.y() - th + 4.0 / self._scale,
-            max(tw, ov.rect.width()), th,
-        )
-        if label_rect.y() < 0:
-            label_rect.moveTop(ov.rect.y() + 4.0 / self._scale)
+        label_rect = self._overlay_label_rect(ov)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
         painter.drawRoundedRect(label_rect, 2, 2)

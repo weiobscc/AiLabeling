@@ -232,6 +232,7 @@ def get_labels(project_id: int, db: Session = Depends(get_db)):
         .filter(
             SampleModel.project_id == project_id,
             AnnotationModel.label != "",
+            AnnotationModel.type != "ocr_quad",
         )
         .distinct()
         .all()
@@ -248,7 +249,10 @@ def get_label_stats(project_id: int, db: Session = Depends(get_db)):
     rows = (
         db.query(AnnotationModel.label, func.count(AnnotationModel.id))
         .join(SampleModel, AnnotationModel.sample_id == SampleModel.id)
-        .filter(SampleModel.project_id == project_id)
+        .filter(
+            SampleModel.project_id == project_id,
+            AnnotationModel.type != "ocr_quad",
+        )
         .group_by(AnnotationModel.label)
         .all()
     )
@@ -291,6 +295,7 @@ def delete_label(
         removed = db.query(AnnotationModel).filter(
             AnnotationModel.sample_id.in_(sample_ids),
             AnnotationModel.label == name,
+            AnnotationModel.type != "ocr_quad",
         ).delete(synchronize_session=False)
         manual_exists = select(AnnotationModel.id).where(
             AnnotationModel.sample_id == SampleModel.id,

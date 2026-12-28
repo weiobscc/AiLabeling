@@ -95,6 +95,8 @@ def _resolve_image(source: str, ref: Optional[str], stem: str,
 
 def _add_ann(entry: Dict[str, Any], label: str, coords: List[Any],
              ann_type: str, text: str = "") -> None:
+    if ann_type == "ocr_quad":
+        label = "text"
     label = str(label or "").strip() or "object"
     entry["annotations"].append({
         "type": ann_type,
@@ -672,6 +674,8 @@ def import_dataset(
         for raw in entry.get("annotations", []):
             ann_type = raw.get("type") or "rect"
             label = str(label_map.get(raw.get("label", ""), raw.get("label", ""))).strip() or "object"
+            if ann_type == "ocr_quad":
+                label = "text"
             coords = raw.get("coords") or []
             text = str(raw.get("text") or "")
             sig = _coords_signature(ann_type, label, coords, text)
@@ -693,7 +697,8 @@ def import_dataset(
             db.add(ann)
             annotations_imported += 1
             sample_imported += 1
-            if label not in existing_labels and label not in new_labels:
+            if (ann_type != "ocr_quad" and label not in existing_labels
+                    and label not in new_labels):
                 new_labels.add(label)
                 db.add(LabelModel(name=label, project_id=project.id))
         if sample_imported and producer == "manual":

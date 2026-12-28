@@ -371,6 +371,8 @@ class RuntimeSession(QObject):
             if not s.annotations_loaded:
                 continue
             for a in s.annotations:
+                if a.type == "ocr_quad":
+                    continue
                 if a.label and a.label not in self.labels:
                     self.labels.append(a.label)
                     self._label_counts.setdefault(a.label, 0)
@@ -431,7 +433,7 @@ class RuntimeSession(QObject):
         indices = [
             i for i, sm in enumerate(self.samples)
             if sm.annotations_loaded
-            and any(a.label == label for a in sm.annotations)
+            and any(a.type != "ocr_quad" and a.label == label for a in sm.annotations)
         ]
         self._label_indices[label] = indices
         return list(indices)
@@ -502,8 +504,14 @@ class RuntimeSession(QObject):
             self._queue_diff(sample.db_id, before_snap, after_snap)
 
     def _adjust_label_counts(self, before_snap: List[dict], after_snap: List[dict]) -> None:
-        before = Counter(str(d.get("label", "")) for d in before_snap)
-        after = Counter(str(d.get("label", "")) for d in after_snap)
+        before = Counter(
+            str(d.get("label", "")) for d in before_snap
+            if d.get("type") != "ocr_quad"
+        )
+        after = Counter(
+            str(d.get("label", "")) for d in after_snap
+            if d.get("type") != "ocr_quad"
+        )
         for lb in set(before) | set(after):
             if not lb:
                 continue
@@ -647,13 +655,16 @@ class RuntimeSession(QObject):
         text: str = "",
     ) -> Annotation:
         self.ensure_sample_loaded(sample)
+        if ann_type == "ocr_quad":
+            label = "text"
         ann = Annotation.new(
             label=label, coords=list(coords), producer=PRODUCER_MANUAL,
             ann_type=ann_type, text=text or "",
         )
         new_anns = list(sample.annotations) + [ann]
         self._mutate_sample(sample, new_anns, f"添加「{label}」")
-        self._ensure_label_persisted(label)
+        if ann_type != "ocr_quad":
+            self._ensure_label_persisted(label)
         return ann
 
     def add_auto(
@@ -695,6 +706,31 @@ class RuntimeSession(QObject):
         if not found:
             return False
         return self._mutate_sample(sample, new_anns, f"编辑「{ann.label}」")
+
+    def update_annotation_text(self, sample: Sample, ann: Annotation, text: str) -> bool:
+        """更新 OCR 标注文本（标签内联编辑），走统一撤销与增量同步。"""
+        if sample is None or ann is None or ann.producer != PRODUCER_MANUAL:
+            return False
+        if getattr(ann, "type", "") != "ocr_quad":
+            return False
+        self.ensure_sample_loaded(sample)
+        text = str(text or "")
+        new_anns = []
+        found = False
+        for a in sample.annotations:
+            if a.ann_id == ann.ann_id:
+                data = a.to_dict()
+                data["text"] = text
+                data["label"] = "text"
+                new_anns.append(Annotation.from_dict(data))
+                found = True
+            else:
+                new_anns.append(a)
+        if not found:
+            return False
+        return self._mutate_sample(
+            sample, new_anns, f"编辑文本「{text or '空文本'}」"
+        )
 
     def delete_annotation(self, sample: Sample, ann: Annotation) -> bool:
         if ann is None or ann.producer != PRODUCER_MANUAL:
