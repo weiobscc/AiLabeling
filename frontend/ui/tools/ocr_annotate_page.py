@@ -15,21 +15,29 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.schema import PRODUCER_MANUAL, Sample
+from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, label_color, sample_summary
 from frontend.ui.tools.workbench import AnnotationWorkbench, ToggleListWidget
 
 _BTN = """
-QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
-  padding: 3px 10px; font-size: 12px; color: #334155; }
-QPushButton:hover { background: #F1F5F9; }
-QPushButton:disabled { color: #CBD5E1; }
+QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+  padding: 5px 12px; font-size: 12px; color: #334155; }
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton:pressed { background: #F1F5F9; }
+QPushButton:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
 """
 _PRIMARY = """
-QPushButton { background: #14B8A6; color: #FFFFFF; border: none; border-radius: 6px;
-  padding: 4px 12px; font-size: 12px; font-weight: 600; }
-QPushButton:hover { background: #0D9488; }
-QPushButton:disabled { background: #CBD5E1; }
+QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px;
+  padding: 5px 14px; font-size: 12px; font-weight: 600; }
+QPushButton:hover { background: #1D4ED8; }
+QPushButton:pressed { background: #1E40AF; }
+QPushButton:disabled { background: #BFDBFE; color: #FFFFFF; }
+"""
+_DANGER = """
+QPushButton { background: #FFFFFF; color: #B91C1C; border: 1px solid #FECACA;
+  border-radius: 8px; padding: 5px 12px; font-size: 12px; }
+QPushButton:hover { background: #FEF2F2; border-color: #FCA5A5; }
 """
 
 
@@ -53,14 +61,16 @@ class OcrAnnotatePage(AnnotationWorkbench):
     def _build_content(self) -> None:
         lay = self.content_lay
         self.title = QLabel("OCR文本标注")
-        self.title.setStyleSheet("font-size: 13px; font-weight: 700; color: #1E293B;")
+        self.title.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(self.title)
         bar.addStretch()
-        self.btn_prev = QPushButton("◀ 上一张")
-        self.btn_next = QPushButton("下一张 ▶")
+        self.btn_prev = QPushButton("上一张")
+        self.btn_next = QPushButton("下一张")
+        self.btn_prev.setIcon(fa_icon("chevron-left", size=15))
+        self.btn_next.setIcon(fa_icon("chevron-right", size=15))
         for b in (self.btn_prev, self.btn_next):
             b.setStyleSheet(_BTN)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -93,33 +103,49 @@ class OcrAnnotatePage(AnnotationWorkbench):
         self.sample_info.setWordWrap(True)
         self.sample_info.setStyleSheet(
             "font-size: 12px; color: #475569; background: #F8FAFC;"
-            " border: 1px solid #E2E8F0; border-radius: 6px; padding: 6px;"
+            " border: 1px solid #E6EAF2; border-radius: 10px; padding: 9px;"
         )
         lay.addWidget(self.sample_info)
 
+        tip_row = QHBoxLayout()
+        tip_row.setSpacing(6)
+        tip_icon = QLabel()
+        tip_icon.setPixmap(icon_pixmap("info", color="#3B82F6", size=14))
+        tip_icon.setAlignment(Qt.AlignmentFlag.AlignTop)
+        tip_row.addWidget(tip_icon)
         hint = QLabel(
-            "操作：四点框依次点击 4 个点圈出文本区域，在框标签上输入文本，"
-            "Enter/失焦提交；右侧列表点击选中可复用该文本作为新框默认文本，"
-            "「选择」模式下只显示选中文本的标注，再次点击取消选中。"
+            "四点框依次点击 4 个点圈出文本区域，在框标签上输入文本，Enter"
+            " / 失焦提交；右侧列表选中文本可作为新框默认文本，「选择」模式下"
+            "只显示选中文本的标注。"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 11px; color: #94A3B8;")
-        lay.addWidget(hint)
+        hint.setStyleSheet("font-size: 11px; color: #475569;")
+        tip_row.addWidget(hint, 1)
+        tip_box = QWidget()
+        tip_box.setObjectName("ocrTip")
+        tip_box.setLayout(tip_row)
+        tip_box.setStyleSheet(
+            "QWidget#ocrTip { background: #EFF6FF; border: 1px solid #BFDBFE;"
+            " border-radius: 10px; }"
+        )
+        tip_row.setContentsMargins(8, 8, 8, 8)
+        lay.addWidget(tip_box)
 
         self.ocr_list = ToggleListWidget()
         self.ocr_list.setStyleSheet(
-            "QListWidget { border: 1px solid #E2E8F0; border-radius: 6px;"
-            " background: #FFFFFF; outline: none; }"
-            "QListWidget::item { padding: 4px 6px; font-size: 12px; color: #1E293B;"
-            " border-bottom: 1px solid #F1F5F9; }"
+            "QListWidget { border: 1px solid #E6EAF2; border-radius: 10px;"
+            " background: #FFFFFF; outline: none; padding: 3px; }"
+            "QListWidget::item { padding: 6px 8px; font-size: 12px; color: #334155;"
+            " border-radius: 7px; margin: 1px 0; }"
             "QListWidget::item:hover { background: #F8FAFC; }"
-            "QListWidget::item:selected { background: #CCFBF1; color: #0F766E; }"
+            "QListWidget::item:selected { background: #EFF6FF; color: #1D4ED8; }"
         )
         self.ocr_list.itemSelectionChanged.connect(self._on_ocr_selection_changed)
         lay.addWidget(self.ocr_list, 1)
 
         self.btn_delete_sel = QPushButton("删除选中标注")
-        self.btn_delete_sel.setStyleSheet(_BTN)
+        self.btn_delete_sel.setIcon(fa_icon("trash", normal="#DC2626", active="#B91C1C", size=14))
+        self.btn_delete_sel.setStyleSheet(_DANGER)
         self.btn_delete_sel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_delete_sel.clicked.connect(self._delete_selected)
         lay.addWidget(self.btn_delete_sel)
@@ -225,7 +251,7 @@ class OcrAnnotatePage(AnnotationWorkbench):
                     continue
                 prefix = "AI" if ann.is_auto else "人工"
                 label_text = ann.text or "（无文本）"
-                item = QListWidgetItem(f"● [{prefix}] {label_text}")
+                item = QListWidgetItem(f"[{prefix}] {label_text}")
                 item.setForeground(label_color("text"))
                 item.setData(Qt.ItemDataRole.UserRole, ann)
                 self.ocr_list.addItem(item)

@@ -27,22 +27,33 @@ from PyQt6.QtWidgets import (
 from frontend.api_client import get_api_client
 from frontend.tools_registry import get_tool
 from frontend.schema import PRODUCER_MANUAL, Sample
+from frontend.ui.common.fa_icons import fa_icon
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, sample_summary
 from frontend.ui.tools.workbench import AnnotationWorkbench
 
 _BTN = """
-QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
-  padding: 3px 10px; font-size: 12px; color: #334155; }
-QPushButton:hover { background: #F1F5F9; }
-QPushButton:disabled { color: #CBD5E1; }
+QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+  padding: 5px 12px; font-size: 12px; color: #334155; }
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton:pressed { background: #F1F5F9; }
+QPushButton:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
 """
 
 _RUN_BTN = """
-QPushButton { background: #F59E0B; color: #FFFFFF; border: none; border-radius: 6px;
-  padding: 4px 14px; font-size: 12px; font-weight: 600; }
-QPushButton:hover { background: #D97706; }
-QPushButton:pressed { background: #B45309; }
+QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px;
+  padding: 5px 14px; font-size: 12px; font-weight: 600; }
+QPushButton:hover { background: #1D4ED8; }
+QPushButton:pressed { background: #1E40AF; }
+QPushButton:disabled { background: #BFDBFE; color: #FFFFFF; }
+"""
+
+_SOFT_BTN = """
+QPushButton { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE;
+  border-radius: 8px; padding: 5px 14px; font-size: 12px; font-weight: 600; }
+QPushButton:hover { background: #DBEAFE; border-color: #93C5FD; }
+QPushButton:pressed { background: #BFDBFE; }
+QPushButton:disabled { background: #F1F5F9; color: #94A3B8; border-color: #E2E8F0; }
 """
 
 # 本工具写入样本的 auto 前缀（清除/刷新时使用，人工标注不受影响）
@@ -87,7 +98,7 @@ class DetectPage(AnnotationWorkbench):
 
         self.title = QLabel("目标检测（Mock 引擎 · 数据流演示）")
         self.title.setStyleSheet(
-            "font-size: 13px; font-weight: 700; color: #1E293B;"
+            "font-size: 14px; font-weight: 700; color: #0F172A;"
         )
         self.title.setToolTip("AI 推理预标注（当前 Mock）：生成候选框供人工参考/修改")
 
@@ -95,24 +106,21 @@ class DetectPage(AnnotationWorkbench):
         bar.setSpacing(8)
         bar.addWidget(self.title)
         bar.addStretch()
-        bar.addWidget(QLabel("模型："))
+        _lbl = "font-size: 12px; color: #475569;"
+        lbl_model = QLabel("模型：")
+        lbl_model.setStyleSheet(_lbl)
+        bar.addWidget(lbl_model)
         self.model_combo = QComboBox()
         for m in models:
             self.model_combo.addItem(f"{m}（模拟）")
-        self.model_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         bar.addWidget(self.model_combo)
-        bar.addWidget(QLabel("置信度："))
+        lbl_conf = QLabel("置信度：")
+        lbl_conf.setStyleSheet(_lbl)
+        bar.addWidget(lbl_conf)
         self.conf_spin = QDoubleSpinBox()
         self.conf_spin.setRange(0.0, 0.99)
         self.conf_spin.setSingleStep(0.05)
         self.conf_spin.setValue(float(conf_default))
-        self.conf_spin.setStyleSheet(
-            "QDoubleSpinBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 2px 4px; font-size: 12px; background: #FFFFFF; }"
-        )
         bar.addWidget(self.conf_spin)
         lay.addLayout(bar)
 
@@ -122,18 +130,21 @@ class DetectPage(AnnotationWorkbench):
         self.btn_one = QPushButton("检测当前图")
         self.btn_all = QPushButton("检测全部图片")
         self.btn_clear = QPushButton("清除本工具结果")
-        for b in (self.btn_one, self.btn_all):
-            b.setStyleSheet(_RUN_BTN)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_one.setStyleSheet(_RUN_BTN)
+        self.btn_one.setIcon(fa_icon("scan-search", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
+        self.btn_all.setStyleSheet(_SOFT_BTN)
+        self.btn_all.setIcon(fa_icon("play", normal="#1D4ED8", active="#1E40AF", on="#1D4ED8", size=14))
         self.btn_clear.setStyleSheet(_BTN)
-        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear.setIcon(fa_icon("trash", size=14))
+        for b in (self.btn_one, self.btn_all, self.btn_clear):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
         actions.addWidget(self.btn_one)
         actions.addWidget(self.btn_all)
         actions.addWidget(self.btn_clear)
 
         self.show_manual = QCheckBox("显示人工标注")
         self.show_manual.setChecked(True)
-        self.show_manual.setStyleSheet("font-size: 12px; color: #475569;")
+        self.show_manual.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
         actions.addWidget(self.show_manual)
         actions.addStretch()
         lay.addLayout(actions)
@@ -172,21 +183,19 @@ class DetectPage(AnnotationWorkbench):
         self.sample_info.setWordWrap(True)
         self.sample_info.setStyleSheet(
             "font-size: 12px; color: #475569; background: #F8FAFC;"
-            " border: 1px solid #E2E8F0; border-radius: 6px; padding: 6px;"
+            " border: 1px solid #E6EAF2; border-radius: 10px; padding: 9px;"
         )
         lay.addWidget(self.sample_info)
 
         lb_row = QHBoxLayout()
         lb_row.setSpacing(6)
-        lb_row.addWidget(QLabel("标注类别："))
+        lb_title = QLabel("标注类别：")
+        lb_title.setStyleSheet("font-size: 12px; color: #475569;")
+        lb_row.addWidget(lb_title)
         self.label_combo = QComboBox()
         self.label_combo.setEditable(True)
         self.label_combo.setMinimumWidth(110)
         self.label_combo.setToolTip("手工绘制矩形/画笔时使用的类别")
-        self.label_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         lb_row.addWidget(self.label_combo, 1)
         lay.addLayout(lb_row)
 
@@ -194,7 +203,10 @@ class DetectPage(AnnotationWorkbench):
             "检测结果按“auto:yolo_detect”写入样本，红色叠加显示，仅供人工参考。"
         )
         self.detect_note.setWordWrap(True)
-        self.detect_note.setStyleSheet("font-size: 12px; color: #94A3B8;")
+        self.detect_note.setStyleSheet(
+            "font-size: 11px; color: #475569; background: #EFF6FF;"
+            " border: 1px solid #BFDBFE; border-radius: 10px; padding: 8px;"
+        )
         lay.addWidget(self.detect_note)
         lay.addStretch()
 

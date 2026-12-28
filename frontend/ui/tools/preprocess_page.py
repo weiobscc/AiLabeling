@@ -15,21 +15,24 @@ from PyQt6.QtWidgets import (
 
 from frontend.api_client import get_api_client
 from frontend.schema import Sample
+from frontend.ui.common.fa_icons import fa_icon
 from frontend.ui.common.schema_form import SchemaFormWidget
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.workbench import AnnotationWorkbench
 
 _RUN_STYLE = """
-QPushButton { background: #0EA5E9; color: #FFFFFF; border: none; border-radius: 6px;
-  padding: 4px 14px; font-size: 12px; font-weight: 600; }
-QPushButton:hover { background: #0284C7; }
-QPushButton:disabled { background: #CBD5E1; }
+QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px;
+  padding: 5px 14px; font-size: 12px; font-weight: 600; }
+QPushButton:hover { background: #1D4ED8; }
+QPushButton:pressed { background: #1E40AF; }
+QPushButton:disabled { background: #BFDBFE; color: #FFFFFF; }
 """
 
 _BTN = """
-QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
-  padding: 3px 10px; font-size: 12px; color: #334155; }
-QPushButton:hover { background: #F1F5F9; }
+QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+  padding: 5px 12px; font-size: 12px; color: #334155; }
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
 """
 
 
@@ -54,13 +57,14 @@ class PreprocessPage(AnnotationWorkbench):
     def _build_content(self) -> None:
         lay = self.content_lay
         self.title = QLabel("传统预处理")
-        self.title.setStyleSheet("font-size: 13px; font-weight: 700; color: #1E293B;")
+        self.title.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(self.title)
         bar.addStretch()
         self.btn_run = QPushButton("生成预处理图")
+        self.btn_run.setIcon(fa_icon("play", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
         self.btn_run.setStyleSheet(_RUN_STYLE)
         self.btn_run.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run.clicked.connect(self.run_preview)
@@ -81,7 +85,7 @@ class PreprocessPage(AnnotationWorkbench):
         self.sample_info.setWordWrap(True)
         self.sample_info.setStyleSheet(
             "font-size: 12px; color: #475569; background: #F8FAFC;"
-            " border: 1px solid #E2E8F0; border-radius: 6px; padding: 6px;"
+            " border: 1px solid #E6EAF2; border-radius: 10px; padding: 9px;"
         )
         lay.addWidget(self.sample_info)
 
@@ -97,6 +101,7 @@ class PreprocessPage(AnnotationWorkbench):
         lay.addWidget(self.form_host)
 
         self.btn_apply = QPushButton("应用预处理（生成派生图）")
+        self.btn_apply.setIcon(fa_icon("wand-sparkles", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
         self.btn_apply.setStyleSheet(_RUN_STYLE)
         self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_apply.clicked.connect(self.run_preview)
@@ -104,14 +109,27 @@ class PreprocessPage(AnnotationWorkbench):
 
         self.result_label = QLabel("")
         self.result_label.setWordWrap(True)
-        self.result_label.setStyleSheet(
-            "font-size: 11px; color: #059669; background: #F0FDF4;"
-            " border: 1px solid #BBF7D0; border-radius: 6px; padding: 6px;"
-        )
+        self.result_label.setVisible(False)
         lay.addWidget(self.result_label)
         lay.addStretch()
 
         tabs.addTab(page, "预处理参数")
+
+    def _set_result(self, text: str, ok: bool = True) -> None:
+        self.result_label.setText(text)
+        self.result_label.setVisible(bool(text))
+        if not text:
+            return
+        if ok:
+            self.result_label.setStyleSheet(
+                "font-size: 11px; color: #047857; background: #ECFDF5;"
+                " border: 1px solid #A7F3D0; border-radius: 10px; padding: 9px;"
+            )
+        else:
+            self.result_label.setStyleSheet(
+                "font-size: 11px; color: #B91C1C; background: #FEF2F2;"
+                " border: 1px solid #FECACA; border-radius: 10px; padding: 9px;"
+            )
 
     # ------------------------------------------------------------------ #
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
@@ -128,7 +146,7 @@ class PreprocessPage(AnnotationWorkbench):
         self.form_lay.addWidget(self._form)
         self._derived_sample_id = -1
         self._last_derived = ""
-        self.result_label.setText("")
+        self._set_result("")
 
     def _on_params_changed(self, values: dict) -> None:
         self.ws.update_active_node_params(values)
@@ -152,7 +170,7 @@ class PreprocessPage(AnnotationWorkbench):
             )
         except Exception as exc:  # noqa: BLE001
             self.ws.message(f"预处理失败：{exc}", 4000)
-            self.result_label.setText(f"失败：{exc}")
+            self._set_result(f"失败：{exc}", ok=False)
             return
         results = report.get("results") or []
         if not results:
@@ -164,7 +182,7 @@ class PreprocessPage(AnnotationWorkbench):
             self.canvas.set_image_path(derived)
             self._derived_sample_id = sample.db_id
             self._last_derived = derived
-            self.result_label.setText(
+            self._set_result(
                 f"派生图：{r.get('width')}×{r.get('height')}\n{derived}"
             )
             self.ws.message(f"预处理完成：{os.path.basename(derived)}", 3000)
@@ -183,4 +201,4 @@ class PreprocessPage(AnnotationWorkbench):
         )
         if self._derived_sample_id != sample.db_id:
             self.canvas.set_image_path(sample.path)
-            self.result_label.setText("")
+            self._set_result("")

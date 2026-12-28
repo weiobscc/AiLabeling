@@ -20,6 +20,8 @@ from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import QLineEdit, QWidget
 
+from frontend.ui.common.fa_icons import icon_pixmap
+
 _BG = QColor("#F1F5F9")
 _MIN_SCALE = 0.02
 _MAX_SCALE = 64.0
@@ -381,8 +383,8 @@ class ImageCanvas(QWidget):
         ed.setText(str(getattr(ann, "text", "") or ""))
         ed.setPlaceholderText("输入文本，Enter 完成")
         ed.setStyleSheet(
-            "QLineEdit { background: #FFFFFF; border: 2px solid #14B8A6;"
-            " border-radius: 3px; padding: 0 6px; font-size: 12px;"
+            "QLineEdit { background: #FFFFFF; border: 2px solid #2563EB;"
+            " border-radius: 6px; padding: 0 6px; font-size: 12px;"
             " color: #0F172A; }"
         )
         ed.installEventFilter(self)
@@ -1292,14 +1294,14 @@ class ImageCanvas(QWidget):
             painter.setBrush(QColor(37, 99, 235, 46))
             painter.drawRect(self._draw_rect)
         if self._quad_points:
-            pen = QPen(QColor("#0D9488"), 2.0 / self._scale, Qt.PenStyle.DashLine)
+            pen = QPen(QColor("#2563EB"), 2.0 / self._scale, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             pts = self._quad_points
             for i in range(len(pts) - 1):
                 painter.drawLine(pts[i], pts[i + 1])
             for p in pts:
-                painter.setBrush(QColor("#0D9488"))
+                painter.setBrush(QColor("#2563EB"))
                 r = 4.0 / self._scale
                 painter.drawEllipse(p, r, r)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1347,10 +1349,7 @@ class ImageCanvas(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.restore()
 
-        # 提示栏
-        painter.setPen(QColor("#94A3B8"))
-        font = QFont("Microsoft YaHei", 8)
-        painter.setFont(font)
+        # 提示栏（悬浮胶囊）
         hints = {
             self.TOOL_QUAD:
                 "四点框：依次点击 4 个点 · 右键/Esc 取消 · 滚轮缩放 · 中键平移",
@@ -1373,14 +1372,67 @@ class ImageCanvas(QWidget):
             self._tool,
             "拖拽画框 · 双击/Del 删除 · 滚轮缩放 · 中键平移 · F 适应",
         )
-        painter.drawText(10, self.height() - 8, hint)
+        hint_font = QFont("Microsoft YaHei", 8)
+        painter.setFont(hint_font)
+        fm = QFontMetrics(hint_font)
+        pill_w = min(float(self.width()) - 20.0, float(fm.horizontalAdvance(hint)) + 24.0)
+        pill = QRectF(10.0, self.height() - 32.0, pill_w, 24.0)
+        painter.setPen(QPen(QColor("#E2E8F0"), 1))
+        painter.setBrush(QColor(255, 255, 255, 232))
+        painter.drawRoundedRect(pill, 8, 8)
+        painter.setPen(QColor("#64748B"))
+        painter.drawText(pill.adjusted(12, 0, -8, 0),
+                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint)
+
+    def _i2w_rect(self) -> Optional[QRectF]:
+        if self._pixmap is None:
+            return None
+        tl = self._i2w(QPointF(0, 0))
+        br = self._i2w(QPointF(self._pixmap.width(), self._pixmap.height()))
+        return QRectF(tl, br).normalized()
+
+    def _paint_empty_state(self, painter: QPainter) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = min(480.0, max(220.0, float(self.width()) - 40.0))
+        h = 196.0
+        card = QRectF((self.width() - w) / 2.0, (self.height() - h) / 2.0 - 10.0, w, h)
+        painter.setPen(QPen(QColor("#E2E8F0"), 1))
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawRoundedRect(card, 16, 16)
+
+        icon = icon_pixmap("images", color="#94A3B8", size=38)
+        if not icon.isNull():
+            painter.drawPixmap(int(card.center().x() - 19), int(card.top() + 26), icon)
+
+        title_font = QFont("Microsoft YaHei", 11)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor("#334155"))
+        painter.drawText(
+            QRectF(card.left(), card.top() + 76, card.width(), 24),
+            Qt.AlignmentFlag.AlignCenter, "暂无图像",
+        )
+        desc_font = QFont("Microsoft YaHei", 8)
+        painter.setFont(desc_font)
+        painter.setPen(QColor("#94A3B8"))
+        painter.drawText(
+            QRectF(card.left() + 16, card.top() + 104, card.width() - 32, 22),
+            Qt.AlignmentFlag.AlignCenter,
+            "在底部样本条中点击一张图片开始标注",
+        )
+        painter.setPen(QColor("#B0BCCB"))
+        painter.drawText(
+            QRectF(card.left() + 16, card.top() + 132, card.width() - 32, 40),
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop),
+            "拖拽画框 · 双击删除 · 滚轮缩放\n中键平移 · F 适应窗口",
+        )
 
     def _paint_overlay(self, painter: QPainter, ov: Overlay,
                        selected_override: Optional[bool] = None) -> None:
         selected = (ov is self._selected) if selected_override is None else selected_override
         color = ov.color
         if selected:
-            pen = QPen(QColor("#0F172A"), 3.2 / self._scale)
+            pen = QPen(QColor("#1D4ED8"), 2.8 / self._scale)
         else:
             pen = QPen(color, 2.0 / self._scale)
         ann_type = getattr(ov.annotation, "type", "")
@@ -1427,6 +1479,6 @@ class ImageCanvas(QWidget):
         label_rect = self._overlay_label_rect(ov)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
-        painter.drawRoundedRect(label_rect, 2, 2)
+        painter.drawRoundedRect(label_rect, 5.0 / self._scale, 5.0 / self._scale)
         painter.setPen(QColor("#FFFFFF"))
         painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, text)

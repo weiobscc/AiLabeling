@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QAction, QCursor, QKeySequence
 from PyQt6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QDockWidget,
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -27,39 +29,12 @@ from PyQt6.QtWidgets import (
 from frontend.core.sync import SyncQueue
 from frontend.project_manager import ProjectManager, is_valid_name
 from frontend.tools_registry import get_tool, init_from_api
+from frontend.ui.common.fa_icons import fa_icon, logo_icon
 from frontend.ui.common.tool_flow_view import ToolFlowView
 from frontend.ui.common.tool_panel import ToolPanel
 from frontend.ui.main.startup_page import NewProjectDialog, StartupPage
 from frontend.ui.parts.flow_workspace import FlowWorkspace
-
-_STYLE = """
-QMenuBar {
-    background: #FFFFFF;
-    color: #1E293B;
-    font-size: 13px;
-    border-bottom: 1px solid #E2E8F0;
-}
-QMenuBar::item {
-    background: transparent;
-    padding: 6px 14px;
-}
-QMenuBar::item:selected { background: #F1F5F9; border-radius: 4px; }
-QMenuBar::item:pressed { background: #DBEAFE; color: #1D4ED8; }
-QMenu {
-    background: #FFFFFF;
-    color: #1E293B;
-    border: 1px solid #E2E8F0;
-    border-radius: 6px;
-    padding: 6px;
-    font-size: 13px;
-}
-QMenu::item { padding: 7px 26px 7px 18px; border-radius: 4px; }
-QMenu::item:selected { background: #DBEAFE; color: #1D4ED8; }
-QMenu::item:disabled { color: #94A3B8; }
-QMenu::separator { height: 1px; background: #E2E8F0; margin: 5px 10px; }
-QStatusBar { background: #F8FAFC; color: #64748B; }
-QToolTip { background: #0F172A; color: #E2E8F0; border: none; padding: 4px 8px; }
-"""
+from frontend.ui.theme import TEXT_MUTED, apply_theme
 
 
 class MainWindow(QMainWindow):
@@ -73,7 +48,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("AI 标注训练软件")
         self.resize(1280, 800)
         self.setMinimumSize(1000, 660)
-        self.setStyleSheet(_STYLE)
+        apply_theme(QApplication.instance())
+        app_icon = logo_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
 
         self._tool_picker_panel: QWidget | None = None
         self._initial_ratio_applied = False
@@ -131,21 +109,34 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _build_menu(self) -> None:
         menubar = self.menuBar()
-        home_act = QAction("主页", self)
+        home_act = QAction(
+            fa_icon("house", normal="#475569", active="#2563EB", size=15), "主页", self
+        )
         home_act.triggered.connect(self._go_home)
         menubar.addAction(home_act)
 
         data_menu = menubar.addMenu("数据(&D)")
-        import_act = QAction("导入已有标注数据集…", self)
+        data_menu.setIcon(fa_icon("database", normal="#475569", active="#2563EB", size=15))
+        import_act = QAction(
+            fa_icon("upload", normal="#475569", active="#2563EB", size=15),
+            "导入已有标注数据集…",
+            self,
+        )
         import_act.triggered.connect(self._import_dataset)
         data_menu.addAction(import_act)
 
         view_menu = menubar.addMenu("视图(&V)")
+        view_menu.setIcon(fa_icon("panel-left-close", normal="#475569", active="#2563EB", size=15))
         self._dock_toggle = self.left_dock_toggle_action()
         view_menu.addAction(self._dock_toggle)
 
         help_menu = menubar.addMenu("帮助(&H)")
-        about_act = QAction("关于(&A)", self)
+        help_menu.setIcon(fa_icon("info", normal="#475569", active="#2563EB", size=15))
+        about_act = QAction(
+            fa_icon("info", normal="#475569", active="#2563EB", size=15),
+            "关于(&A)",
+            self,
+        )
         about_act.triggered.connect(self._show_about)
         help_menu.addAction(about_act)
 
@@ -167,6 +158,9 @@ class MainWindow(QMainWindow):
         self._workspace.sig_source_changed.connect(self._on_source_changed)
 
         self._central_stack = QStackedWidget()
+        self._central_stack.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding
+        )
         self._central_stack.addWidget(self._home_page)
         self._central_stack.addWidget(self._workspace)
         self._central_stack.setCurrentWidget(self._home_page)
@@ -177,21 +171,28 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _build_dock(self) -> None:
         container = QWidget()
+        container.setObjectName("sidePanel")
+        container.setStyleSheet(
+            "QWidget#sidePanel { background: #FFFFFF; border-right: 1px solid #E6EAF2; }"
+        )
         root = QVBoxLayout(container)
-        root.setContentsMargins(10, 8, 10, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
 
         # 左上角项目切换
         proj_row = QHBoxLayout()
-        proj_row.setSpacing(6)
+        proj_row.setSpacing(8)
         proj_label = QLabel("项目")
-        proj_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #64748B;")
+        proj_label.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {TEXT_MUTED};"
+        )
         proj_row.addWidget(proj_label)
         self.project_combo = QComboBox()
         self.project_combo.setToolTip("切换当前项目（自动保存当前流程与参数）")
+        self.project_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.project_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
+            "QComboBox { font-size: 12px; font-weight: 600; padding: 5px 26px 5px 10px;"
+            " min-height: 18px; }"
         )
         self.project_combo.activated.connect(self._on_project_combo_activated)
         proj_row.addWidget(self.project_combo, 1)
@@ -199,56 +200,75 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("流程标注")
+        flow_icon = QLabel()
+        flow_icon.setPixmap(
+            fa_icon("workflow", normal="#2563EB", size=16).pixmap(16, 16)
+        )
+        header.addWidget(flow_icon)
+        title = QLabel("流程编排")
         title.setStyleSheet(
-            "font-size: 13px; font-weight: 700; color: #334155;"
+            "font-size: 14px; font-weight: 700; color: #0F172A;"
         )
         header.addWidget(title)
         header.addStretch()
 
-        self.run_btn = QPushButton("▶ 执行")
-        self.run_btn.setToolTip("执行当前工具流程")
-        self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.run_btn.setStyleSheet(
-            "QPushButton { background: #10B981; color: white; border: none;"
-            " border-radius: 6px; padding: 4px 12px; font-size: 12px;"
-            " font-weight: 600; }"
-            "QPushButton:hover { background: #059669; }"
-            "QPushButton:pressed { background: #047857; }"
+        self.collapse_btn = QPushButton()
+        self.collapse_btn.setIcon(
+            fa_icon("panel-left-close", normal="#94A3B8", active="#0F172A", size=16)
         )
-        self.run_btn.clicked.connect(self._on_run_flow)
-        header.addWidget(self.run_btn)
-
-        self.add_tool_btn = QPushButton("＋ 添加工具")
-        self.add_tool_btn.setToolTip("请先选择或创建项目")
-        self.add_tool_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.add_tool_btn.setStyleSheet(
-            "QPushButton { background: #2563EB; color: white; border: none;"
-            " border-radius: 6px; padding: 4px 12px; font-size: 12px;"
-            " font-weight: 600; }"
-            "QPushButton:hover { background: #1D4ED8; }"
-            "QPushButton:pressed { background: #1E40AF; }"
-            "QPushButton:disabled { background: #CBD5E1; color: #F8FAFC; }"
-        )
-        self.add_tool_btn.setEnabled(False)
-        self.add_tool_btn.clicked.connect(self._show_tool_picker)
-        header.addWidget(self.add_tool_btn)
-
-        self.collapse_btn = QPushButton("◀")
-        self.collapse_btn.setFixedSize(22, 22)
+        self.collapse_btn.setFixedSize(28, 28)
+        self.collapse_btn.setProperty("variant", "icon")
         self.collapse_btn.setToolTip(
             "收起左侧面板，让右侧全屏显示（视图菜单或 Ctrl+B 可重新展开）"
         )
         self.collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.collapse_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #94A3B8;"
-            " border: none; border-radius: 6px; font-size: 11px; }"
-            "QPushButton:hover { background: #E2E8F0; color: #0F172A; }"
-            "QPushButton:pressed { background: #CBD5E1; }"
-        )
         self.collapse_btn.clicked.connect(self._collapse_panel)
         header.addWidget(self.collapse_btn)
         root.addLayout(header)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.run_btn = QPushButton("执行")
+        self.run_btn.setIcon(
+            fa_icon(
+                "play",
+                normal="#FFFFFF",
+                active="#FFFFFF",
+                on="#FFFFFF",
+                disabled="#FFFFFF",
+                size=14,
+            )
+        )
+        self.run_btn.setProperty("variant", "success")
+        self.run_btn.setToolTip("执行当前工具流程")
+        self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.run_btn.setStyleSheet(
+            "QPushButton { padding: 6px 10px; font-size: 12px; border-radius: 8px; }"
+        )
+        self.run_btn.clicked.connect(self._on_run_flow)
+        actions.addWidget(self.run_btn, 1)
+
+        self.add_tool_btn = QPushButton("添加工具")
+        self.add_tool_btn.setIcon(
+            fa_icon(
+                "plus",
+                normal="#FFFFFF",
+                active="#FFFFFF",
+                on="#FFFFFF",
+                disabled="#FFFFFF",
+                size=14,
+            )
+        )
+        self.add_tool_btn.setProperty("variant", "primary")
+        self.add_tool_btn.setToolTip("请先选择或创建项目")
+        self.add_tool_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_tool_btn.setStyleSheet(
+            "QPushButton { padding: 6px 10px; font-size: 12px; border-radius: 8px; }"
+        )
+        self.add_tool_btn.setEnabled(False)
+        self.add_tool_btn.clicked.connect(self._show_tool_picker)
+        actions.addWidget(self.add_tool_btn, 1)
+        root.addLayout(actions)
 
         self.tool_flow_view = ToolFlowView()
         self.tool_flow_view.tool_clicked.connect(self.show_tool_in_panel)
@@ -264,7 +284,7 @@ class MainWindow(QMainWindow):
         dock.setFeatures(QDockWidget.DockWidgetFeature(0))
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
         self._tool_dock = dock
-        dock.setMinimumWidth(300)
+        dock.setMinimumWidth(220)
 
     def _on_run_flow(self) -> None:
         nodes = self.tool_flow_view.pipeline_nodes()
@@ -345,7 +365,11 @@ class MainWindow(QMainWindow):
         )
 
     def left_dock_toggle_action(self) -> QAction:
-        act = QAction("切换左侧面板", self)
+        act = QAction(
+            fa_icon("panel-left-close", normal="#475569", active="#2563EB", size=15),
+            "切换左侧面板",
+            self,
+        )
         act.setShortcut(QKeySequence("Ctrl+B"))
         act.setCheckable(True)
         act.setChecked(True)
@@ -371,8 +395,8 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(self._tool_picker_panel)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(picker)
-        self._tool_picker_panel.resize(360, 440)
-        pos = self.add_tool_btn.mapToGlobal(QPoint(0, self.add_tool_btn.height() + 4))
+        self._tool_picker_panel.resize(380, 488)
+        pos = self.add_tool_btn.mapToGlobal(QPoint(0, self.add_tool_btn.height() + 6))
         self._tool_picker_panel.move(pos)
         self._tool_picker_panel.show()
 
@@ -524,11 +548,17 @@ class MainWindow(QMainWindow):
             self._loading_project = False
 
     def _create_project_from_home(self) -> None:
-        templates = []
         try:
             templates = self._pm.api.list_templates() or []
-        except Exception:  # noqa: BLE001
-            templates = []
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(
+                self,
+                "无法连接后端",
+                f"无法连接后端服务：{exc}\n\n"
+                "请通过 start.bat / python start.py 启动程序，"
+                "或确认后端服务已正常运行。",
+            )
+            return
         dlg = NewProjectDialog(templates, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -540,7 +570,14 @@ class MainWindow(QMainWindow):
                 self, "提示", "项目名称不能包含 \\ / : * ? \" < > | 等字符。"
             )
             return
-        if self._pm.exists(name):
+        try:
+            exists = self._pm.exists(name)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(
+                self, "无法连接后端", f"检查项目失败：{exc}\n请确认后端服务正在运行。"
+            )
+            return
+        if exists:
             QMessageBox.information(self, "提示", f"项目「{name}」已存在。")
             return
         template_id = dlg.template_id()
@@ -558,8 +595,11 @@ class MainWindow(QMainWindow):
     def _delete_project_from_home(self, name: str) -> None:
         try:
             projects = self._pm.list_projects()
-        except Exception:  # noqa: BLE001
-            projects = []
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(
+                self, "无法连接后端", f"读取项目列表失败：{exc}\n请确认后端服务正在运行。"
+            )
+            return
         proj = next((p for p in projects if p.get("name") == name), None)
         if not proj:
             QMessageBox.warning(self, "提示", f"未找到项目「{name}」。")

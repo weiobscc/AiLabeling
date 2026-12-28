@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QVBoxLayout,
@@ -28,6 +28,8 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.tools_registry import TOOL_REGISTRY, get_tool
+from frontend.ui.common.fa_icons import icon_pixmap, tool_icon_name
+from frontend.ui.theme import tool_color
 
 # 分组 → 主题色（与流程图一致）
 _GROUP_COLORS: Dict[str, str] = {
@@ -38,7 +40,7 @@ _GROUP_COLORS: Dict[str, str] = {
 }
 
 # 基础信息区样式
-_TITLE_STYLE = "font-size: 20px; font-weight: 700; color: #1E293B;"
+_TITLE_STYLE = "font-size: 20px; font-weight: 700; color: #0F172A;"
 _META_STYLE = "font-size: 12px; color: #64748B;"
 _DESC_STYLE = "font-size: 13px; color: #475569;"
 
@@ -115,49 +117,52 @@ class ToolBasePanel(QWidget):
 
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
 
         tool_id = self._tool["id"]
         group = self._tool["group"]
-        color = _GROUP_COLORS.get(group, "#0EA5E9")
+        category = self._tool.get("category", "")
+        color = tool_color(tool_id, category, self._tool.get("kind", ""), group)
 
         # ---------- 标题区 ----------
         title_row = QHBoxLayout()
-        badge = QLabel("●")
-        badge.setStyleSheet(f"color: {color}; font-size: 26px;")
-        badge.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        title_row.addWidget(badge)
+        title_row.setSpacing(12)
+        icon_chip = QLabel()
+        icon_chip.setFixedSize(46, 46)
+        icon_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_chip.setPixmap(icon_pixmap(
+            tool_icon_name(tool_id, category, group), color=color, size=24
+        ))
+        icon_chip.setStyleSheet(
+            f"background: {self._rgba(color, 0.12)};"
+            f" border: 1px solid {self._rgba(color, 0.26)}; border-radius: 12px;"
+        )
+        title_row.addWidget(icon_chip)
 
         title_box = QVBoxLayout()
-        title_box.setSpacing(2)
+        title_box.setSpacing(3)
         title = QLabel(self._tool["name"])
         title.setStyleSheet(_TITLE_STYLE)
-        meta = QLabel(f"{group} · {self._tool['category']}")
+        meta = QLabel(f"{group} · {category}")
         meta.setStyleSheet(_META_STYLE)
         title_box.addWidget(title)
         title_box.addWidget(meta)
-        title_row.addLayout(title_box)
-        title_row.addStretch()
+        title_row.addLayout(title_box, 1)
         layout.addLayout(title_row)
 
         # ---------- 描述 ----------
         desc = QLabel(self._tool["description"])
         desc.setWordWrap(True)
-        desc.setStyleSheet(_DESC_STYLE)
+        desc.setStyleSheet(
+            "font-size: 13px; color: #475569; background: #F8FAFC;"
+            " border: 1px solid #E6EAF2; border-radius: 12px; padding: 12px;"
+        )
         layout.addWidget(desc)
 
         # ---------- 流程依赖：上游链路 ----------
         chain = _resolve_chain(tool_id)
-        dep_group = QGroupBox("流程依赖")
-        dep_group.setStyleSheet(
-            "QGroupBox { font-weight: 700; color: #334155; border: 1px solid #E2E8F0;"
-            " border-radius: 8px; margin-top: 10px; padding-top: 8px; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }"
-        )
-        dep_layout = QVBoxLayout(dep_group)
-        dep_layout.setContentsMargins(14, 12, 14, 14)
-        dep_layout.setSpacing(10)
+        dep_card, dep_layout = self._make_section("流程依赖", "git-branch")
 
         tip = QLabel("上游依赖链路（按顺序运行）")
         tip.setStyleSheet("font-size: 12px; color: #94A3B8;")
@@ -169,25 +174,17 @@ class ToolBasePanel(QWidget):
             is_current = i == len(chain) - 1
             steps_row.addWidget(self._make_step(meta["name"], color, is_current))
             if not is_current:
-                arrow = QLabel("→")
-                arrow.setStyleSheet("color: #94A3B8; font-size: 16px;")
+                arrow = QLabel()
+                arrow.setPixmap(icon_pixmap("chevron-right", color="#94A3B8", size=16))
                 arrow.setAlignment(Qt.AlignmentFlag.AlignVCenter)
                 steps_row.addWidget(arrow)
         steps_row.addStretch()
         dep_layout.addLayout(steps_row)
-        layout.addWidget(dep_group)
+        layout.addWidget(dep_card)
 
         # ---------- 下游工具 ----------
         downstream = _downstream_tools(tool_id)
-        down_group = QGroupBox("下游工具")
-        down_group.setStyleSheet(
-            "QGroupBox { font-weight: 700; color: #334155; border: 1px solid #E2E8F0;"
-            " border-radius: 8px; margin-top: 10px; padding-top: 8px; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }"
-        )
-        down_layout = QVBoxLayout(down_group)
-        down_layout.setContentsMargins(14, 12, 14, 14)
-        down_layout.setSpacing(10)
+        down_card, down_layout = self._make_section("下游工具", "workflow")
 
         if downstream:
             tip = QLabel("以下工具运行时依赖本工具：")
@@ -201,14 +198,21 @@ class ToolBasePanel(QWidget):
             down_layout.addLayout(chips_row)
         else:
             none_label = QLabel("暂无工具依赖本工具。")
-            none_label.setStyleSheet("font-size: 12px; color: #CBD5E1;")
+            none_label.setStyleSheet("font-size: 12px; color: #94A3B8;")
             down_layout.addWidget(none_label)
-        layout.addWidget(down_group)
+        layout.addWidget(down_card)
 
         # ---------- 位置信息 ----------
-        pos_label = QLabel(f"所属分组：{group}    分类：{self._tool['category']}")
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(6)
+        pos_icon = QLabel()
+        pos_icon.setPixmap(icon_pixmap("layers", color="#94A3B8", size=14))
+        pos_row.addWidget(pos_icon)
+        pos_label = QLabel(f"所属分组：{group}    分类：{category}")
         pos_label.setStyleSheet(_META_STYLE)
-        layout.addWidget(pos_label)
+        pos_row.addWidget(pos_label)
+        pos_row.addStretch()
+        layout.addLayout(pos_row)
 
         layout.addStretch()
         return content
@@ -216,28 +220,55 @@ class ToolBasePanel(QWidget):
     # ------------------------------------------------------------------ #
     # 依赖展示控件
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _rgba(hex_color: str, alpha: float) -> str:
+        from PyQt6.QtGui import QColor
+
+        c = QColor(hex_color)
+        return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha:.2f})"
+
+    def _make_section(self, title: str, icon_name: str):
+        card = QFrame()
+        card.setObjectName("depCard")
+        card.setStyleSheet(
+            "QFrame#depCard { background: #FFFFFF; border: 1px solid #E6EAF2;"
+            " border-radius: 12px; }"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 16)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        ic = QLabel()
+        ic.setPixmap(icon_pixmap(icon_name, color="#64748B", size=14))
+        head.addWidget(ic)
+        lbl = QLabel(title)
+        lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        head.addWidget(lbl)
+        head.addStretch()
+        lay.addLayout(head)
+        return card, lay
+
     def _make_step(self, name: str, color: str, highlight: bool) -> QWidget:
-        """上游链路中的一个步骤：圆点 + 名称。"""
+        """上游链路中的一个步骤：高亮当前工具，其余为柔和胶囊。"""
         step = QWidget()
         row = QHBoxLayout(step)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {color}; font-size: 14px;")
-        row.addWidget(dot)
+        row.setSpacing(0)
 
         label = QLabel(name)
         if highlight:
             label.setStyleSheet(
-                "font-size: 14px; font-weight: 700; color: #1E293B;"
-                f" border: 1.5px solid {color}; border-radius: 14px;"
-                " padding: 3px 12px;"
+                "font-size: 13px; font-weight: 700; color: #0F172A;"
+                f" background: {self._rgba(color, 0.10)};"
+                f" border: 1px solid {self._rgba(color, 0.55)}; border-radius: 14px;"
+                " padding: 5px 14px;"
             )
         else:
             label.setStyleSheet(
-                "font-size: 13px; color: #475569;"
-                " background: #F1F5F9; border-radius: 12px; padding: 3px 10px;"
+                "font-size: 12px; color: #475569;"
+                " background: #F1F5F9; border: 1px solid #E6EAF2;"
+                " border-radius: 14px; padding: 5px 12px;"
             )
         row.addWidget(label)
         return step
@@ -246,9 +277,9 @@ class ToolBasePanel(QWidget):
         """下游工具 chip 标签。"""
         chip = QLabel(name)
         chip.setStyleSheet(
-            f"color: {color}; background: #F8FAFC;"
-            f" border: 1px solid {color}40; border-radius: 12px;"
-            " padding: 3px 12px; font-size: 12px; font-weight: 600;"
+            f"color: {color}; background: {self._rgba(color, 0.08)};"
+            f" border: 1px solid {self._rgba(color, 0.25)}; border-radius: 12px;"
+            " padding: 4px 12px; font-size: 12px; font-weight: 600;"
         )
         return chip
 

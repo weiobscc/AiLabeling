@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,20 +19,36 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.api_client import get_api_client
+from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 from frontend.ui.common.schema_form import SchemaFormWidget
 
-_RUN_STYLE = """
-QPushButton { background: #10B981; color: #FFFFFF; border: none; border-radius: 6px;
-  padding: 5px 14px; font-size: 12px; font-weight: 600; }
-QPushButton:hover { background: #059669; }
-QPushButton:disabled { background: #CBD5E1; }
+_PRIMARY = """
+QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 9px;
+  padding: 7px 18px; font-size: 13px; font-weight: 600; }
+QPushButton:hover { background: #1D4ED8; }
+QPushButton:pressed { background: #1E40AF; }
+QPushButton:disabled { background: #BFDBFE; color: #FFFFFF; }
 """
 
 _BTN = """
-QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
-  padding: 4px 10px; font-size: 12px; color: #334155; }
-QPushButton:hover { background: #F1F5F9; }
+QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+  padding: 5px 12px; font-size: 12px; color: #334155; }
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton:pressed { background: #F1F5F9; }
+QPushButton:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
 """
+
+_DANGER = """
+QPushButton { background: #FFFFFF; color: #B91C1C; border: 1px solid #FECACA;
+  border-radius: 8px; padding: 5px 12px; font-size: 12px; }
+QPushButton:hover { background: #FEF2F2; border-color: #FCA5A5; }
+"""
+
+_FIELD_LBL = "font-size: 12px; color: #475569;"
+_CARD_STYLE = (
+    "QFrame#trainCard { background: #FFFFFF; border: 1px solid #E6EAF2;"
+    " border-radius: 12px; }"
+)
 
 
 class TrainPage(QWidget):
@@ -54,63 +71,107 @@ class TrainPage(QWidget):
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(10)
+        root.setSpacing(12)
 
+        # 标题区
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(icon_pixmap("rocket", color="#2563EB", size=22))
+        icon_lbl.setFixedSize(38, 38)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setStyleSheet(
+            "background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 10px;"
+        )
+        head.addWidget(icon_lbl)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
         self.title = QLabel("训练工具")
-        self.title.setStyleSheet("font-size: 16px; font-weight: 700; color: #0F172A;")
-        root.addWidget(self.title)
+        self.title.setStyleSheet("font-size: 17px; font-weight: 700; color: #0F172A;")
+        title_box.addWidget(self.title)
+        subtitle = QLabel("选择标注数据集并配置超参数，加入训练池后由后端顺序执行")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("font-size: 12px; color: #64748B;")
+        title_box.addWidget(subtitle)
+        head.addLayout(title_box, 1)
+        root.addLayout(head)
 
         self.desc_label = QLabel("选择标注数据集，配置超参数后加入训练池；任务由后端顺序执行。")
         self.desc_label.setWordWrap(True)
         self.desc_label.setStyleSheet(
             "font-size: 12px; color: #475569; background: #EFF6FF;"
-            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 8px;"
+            " border: 1px solid #BFDBFE; border-radius: 10px; padding: 10px;"
         )
         root.addWidget(self.desc_label)
 
-        # 数据集选择
+        # 数据集选择卡片
+        ds_card = QFrame()
+        ds_card.setObjectName("trainCard")
+        ds_card.setStyleSheet(_CARD_STYLE)
+        ds_layout = QVBoxLayout(ds_card)
+        ds_layout.setContentsMargins(14, 12, 14, 12)
+        ds_layout.setSpacing(8)
         ds_row = QHBoxLayout()
-        ds_row.setSpacing(6)
-        ds_row.addWidget(QLabel("训练数据集："))
+        ds_row.setSpacing(8)
+        lbl_ds = QLabel("训练数据集：")
+        lbl_ds.setStyleSheet(_FIELD_LBL)
+        ds_row.addWidget(lbl_ds)
         self.dataset_combo = QComboBox()
         self.dataset_combo.setMinimumWidth(320)
-        self.dataset_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         ds_row.addWidget(self.dataset_combo, 1)
         self.btn_refresh_ds = QPushButton("刷新数据集")
         self.btn_refresh_ds.setStyleSheet(_BTN)
+        self.btn_refresh_ds.setIcon(fa_icon("refresh-cw", size=14))
         self.btn_refresh_ds.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_ds.clicked.connect(self.refresh_datasets)
         ds_row.addWidget(self.btn_refresh_ds)
         self.btn_browse_ds = QPushButton("选择文件夹…")
         self.btn_browse_ds.setStyleSheet(_BTN)
+        self.btn_browse_ds.setIcon(fa_icon("folder-open", size=14))
         self.btn_browse_ds.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_browse_ds.clicked.connect(self._browse_dataset)
         ds_row.addWidget(self.btn_browse_ds)
-        root.addLayout(ds_row)
+        ds_layout.addLayout(ds_row)
+        root.addWidget(ds_card)
 
-        # 训练参数
+        # 训练参数卡片
+        form_card = QFrame()
+        form_card.setObjectName("trainCard")
+        form_card.setStyleSheet(_CARD_STYLE)
+        form_card_lay = QVBoxLayout(form_card)
+        form_card_lay.setContentsMargins(14, 12, 14, 12)
+        form_card_lay.setSpacing(6)
+        head_row = QHBoxLayout()
+        head_row.setSpacing(6)
+        head_icon = QLabel()
+        head_icon.setPixmap(icon_pixmap("sliders-horizontal", color="#64748B", size=14))
+        head_row.addWidget(head_icon)
+        head_title = QLabel("训练参数")
+        head_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        head_row.addWidget(head_title)
+        head_row.addStretch()
+        form_card_lay.addLayout(head_row)
         self.form_host = QWidget()
         self.form_lay = QVBoxLayout(self.form_host)
         self.form_lay.setContentsMargins(0, 0, 0, 0)
         self.form_lay.setSpacing(6)
-        root.addWidget(self.form_host)
+        form_card_lay.addWidget(self.form_host)
+        root.addWidget(form_card)
 
         # 任务名称 + 加入
         act_row = QHBoxLayout()
-        act_row.setSpacing(6)
-        act_row.addWidget(QLabel("任务名称："))
+        act_row.setSpacing(8)
+        lbl_name = QLabel("任务名称：")
+        lbl_name.setStyleSheet(_FIELD_LBL)
+        act_row.addWidget(lbl_name)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("留空自动命名")
-        self.name_edit.setStyleSheet(
-            "QLineEdit { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         act_row.addWidget(self.name_edit, 1)
-        self.btn_enqueue = QPushButton("＋ 加入训练池")
-        self.btn_enqueue.setStyleSheet(_RUN_STYLE)
+        self.btn_enqueue = QPushButton("加入训练池")
+        self.btn_enqueue.setStyleSheet(_PRIMARY)
+        self.btn_enqueue.setIcon(
+            fa_icon("plus", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=15)
+        )
         self.btn_enqueue.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_enqueue.clicked.connect(self.enqueue_job)
         act_row.addWidget(self.btn_enqueue)
@@ -118,16 +179,24 @@ class TrainPage(QWidget):
 
         # 训练队列
         jobs_head = QHBoxLayout()
+        jobs_head.setSpacing(8)
+        jobs_icon = QLabel()
+        jobs_icon.setPixmap(icon_pixmap("list-checks", color="#64748B", size=15))
+        jobs_head.addWidget(jobs_icon)
         head = QLabel("训练池 / 任务队列")
-        head.setStyleSheet("font-size: 13px; font-weight: 700; color: #1E293B;")
+        head.setStyleSheet("font-size: 13px; font-weight: 700; color: #0F172A;")
         jobs_head.addWidget(head)
         jobs_head.addStretch()
         self.btn_refresh_jobs = QPushButton("刷新")
         self.btn_refresh_jobs.setStyleSheet(_BTN)
+        self.btn_refresh_jobs.setIcon(fa_icon("refresh-cw", size=14))
+        self.btn_refresh_jobs.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_jobs.clicked.connect(self.refresh_jobs)
         jobs_head.addWidget(self.btn_refresh_jobs)
         self.btn_cancel = QPushButton("取消选中任务")
-        self.btn_cancel.setStyleSheet(_BTN)
+        self.btn_cancel.setStyleSheet(_DANGER)
+        self.btn_cancel.setIcon(fa_icon("circle-x", normal="#DC2626", active="#B91C1C", size=14))
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self._cancel_selected)
         jobs_head.addWidget(self.btn_cancel)
         root.addLayout(jobs_head)
@@ -138,12 +207,10 @@ class TrainPage(QWidget):
         )
         self.jobs_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.jobs_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.jobs_table.setAlternatingRowColors(True)
         self.jobs_table.verticalHeader().setVisible(False)
         self.jobs_table.horizontalHeader().setStretchLastSection(True)
-        self.jobs_table.setStyleSheet(
-            "QTableWidget { border: 1px solid #E2E8F0; border-radius: 6px;"
-            " background: #FFFFFF; font-size: 12px; }"
-        )
+        self.jobs_table.setShowGrid(False)
         root.addWidget(self.jobs_table, 1)
 
     # ------------------------------------------------------------------ #

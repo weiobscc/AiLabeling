@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -20,24 +21,32 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.api_client import get_api_client
+from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 
 _FRONTEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _DEFAULT_OUT = os.path.join(_FRONTEND_ROOT, "datasets")
 
-_LINK_STYLE = """
-QPushButton { background: #10B981; color: white; border: none; border-radius: 6px;
-  padding: 6px 16px; font-size: 13px; font-weight: 600; }
-QPushButton:hover { background: #059669; }
-QPushButton:pressed { background: #047857; }
-QPushButton:disabled { background: #CBD5E1; color: #F8FAFC; }
+_PRIMARY = """
+QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 9px;
+  padding: 7px 18px; font-size: 13px; font-weight: 600; }
+QPushButton:hover { background: #1D4ED8; }
+QPushButton:pressed { background: #1E40AF; }
+QPushButton:disabled { background: #BFDBFE; color: #FFFFFF; }
 """
 
 _BTN = """
-QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
-  padding: 4px 10px; font-size: 12px; color: #334155; }
-QPushButton:hover { background: #F1F5F9; }
-QPushButton:disabled { color: #CBD5E1; }
+QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+  padding: 5px 12px; font-size: 12px; color: #334155; }
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton:pressed { background: #F1F5F9; }
+QPushButton:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
 """
+
+_FIELD_LBL = "font-size: 12px; color: #475569;"
+_CARD_STYLE = (
+    "QFrame#exportCard { background: #FFFFFF; border: 1px solid #E6EAF2;"
+    " border-radius: 12px; }"
+)
 
 
 class ExportPage(QWidget):
@@ -59,17 +68,44 @@ class ExportPage(QWidget):
     # ------------------------------------------------------------------ #
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(12)
 
+        # 标题区
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(icon_pixmap("package", color="#2563EB", size=22))
+        icon_lbl.setFixedSize(38, 38)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setStyleSheet(
+            "background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 10px;"
+        )
+        head.addWidget(icon_lbl)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
         self.title = QLabel("生成数据集 · YOLO 检测格式导出")
         self.title.setStyleSheet(
-            "font-size: 14px; font-weight: 700; color: #1E293B; padding: 2px;"
+            "font-size: 17px; font-weight: 700; color: #0F172A;"
         )
-        root.addWidget(self.title)
+        title_box.addWidget(self.title)
+        subtitle = QLabel("选择导出格式、图片来源与数据集划分，一键生成可直接训练的标注数据集")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("font-size: 12px; color: #64748B;")
+        title_box.addWidget(subtitle)
+        head.addLayout(title_box, 1)
+        root.addLayout(head)
+
+        # 选项卡片
+        card = QFrame()
+        card.setObjectName("exportCard")
+        card.setStyleSheet(_CARD_STYLE)
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(16, 14, 16, 14)
+        cv.setSpacing(10)
 
         opt = QHBoxLayout()
-        opt.setSpacing(10)
+        opt.setSpacing(14)
         self.chk_auto = QCheckBox("包含 AI 预标注（默认仅人工真值）")
         self.chk_auto.setStyleSheet("font-size: 12px; color: #475569;")
         self.chk_copy = QCheckBox("复制图片到数据集目录")
@@ -82,29 +118,28 @@ class ExportPage(QWidget):
         opt.addWidget(self.chk_copy)
         opt.addWidget(self.chk_configs)
         self.mode_label = QLabel("OCR模式：")
-        self.mode_label.setStyleSheet("font-size: 12px; color: #475569;")
+        self.mode_label.setStyleSheet(_FIELD_LBL)
         opt.addWidget(self.mode_label)
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("det（检测：整图+四点框）", "det")
         self.mode_combo.addItem("rec（识别：裁剪文本图）", "rec")
-        self.mode_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 2px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         opt.addWidget(self.mode_combo)
         self.btn_preview = QPushButton("刷新统计")
         self.btn_preview.setStyleSheet(_BTN)
+        self.btn_preview.setIcon(fa_icon("refresh-cw", size=14))
         self.btn_preview.setCursor(Qt.CursorShape.PointingHandCursor)
         opt.addStretch()
         opt.addWidget(self.btn_preview)
-        root.addLayout(opt)
+        cv.addLayout(opt)
 
         # 数据集格式 / 图片来源 / 划分（export_yolo：YOLO 与 COCO，检测与实例分割）
         self.ds_options = QWidget()
         ds_row = QHBoxLayout(self.ds_options)
         ds_row.setContentsMargins(0, 0, 0, 0)
         ds_row.setSpacing(8)
-        ds_row.addWidget(QLabel("格式："))
+        lbl_fmt = QLabel("格式：")
+        lbl_fmt.setStyleSheet(_FIELD_LBL)
+        ds_row.addWidget(lbl_fmt)
         self.format_combo = QComboBox()
         for label, value in (
             ("YOLO 检测", "yolo_det"),
@@ -116,83 +151,106 @@ class ExportPage(QWidget):
             ("COCO 实例分割", "coco_seg"),
         ):
             self.format_combo.addItem(label, value)
-        self.format_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 2px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         ds_row.addWidget(self.format_combo)
-        ds_row.addWidget(QLabel("图片来源："))
+        lbl_src = QLabel("图片来源：")
+        lbl_src.setStyleSheet(_FIELD_LBL)
+        ds_row.addWidget(lbl_src)
         self.source_combo = QComboBox()
         self.source_combo.addItem("原图", "original")
         self.source_combo.addItem("流程预处理后", "preprocessed")
-        self.source_combo.setStyleSheet(self.format_combo.styleSheet())
         self.source_combo.setToolTip("选择流程预处理后，将按流程中的预处理节点生成图片并映射标注坐标")
         ds_row.addWidget(self.source_combo)
-        ds_row.addWidget(QLabel("验证："))
+        lbl_val = QLabel("验证：")
+        lbl_val.setStyleSheet(_FIELD_LBL)
+        ds_row.addWidget(lbl_val)
         self.val_spin = QDoubleSpinBox()
         self.val_spin.setRange(0.0, 0.9)
         self.val_spin.setSingleStep(0.05)
         self.val_spin.setDecimals(2)
         self.val_spin.setValue(0.2)
         ds_row.addWidget(self.val_spin)
-        ds_row.addWidget(QLabel("测试："))
+        lbl_test = QLabel("测试：")
+        lbl_test.setStyleSheet(_FIELD_LBL)
+        ds_row.addWidget(lbl_test)
         self.test_spin = QDoubleSpinBox()
         self.test_spin.setRange(0.0, 0.9)
         self.test_spin.setSingleStep(0.05)
         self.test_spin.setDecimals(2)
         self.test_spin.setValue(0.0)
         ds_row.addWidget(self.test_spin)
-        ds_row.addWidget(QLabel("种子："))
+        lbl_seed = QLabel("种子：")
+        lbl_seed.setStyleSheet(_FIELD_LBL)
+        ds_row.addWidget(lbl_seed)
         self.seed_spin = QSpinBox()
         self.seed_spin.setRange(0, 999999)
         self.seed_spin.setValue(42)
         ds_row.addWidget(self.seed_spin)
         ds_row.addStretch()
-        root.addWidget(self.ds_options)
+        cv.addWidget(self.ds_options)
 
         dir_row = QHBoxLayout()
-        dir_row.setSpacing(6)
-        dir_row.addWidget(QLabel("输出目录："))
+        dir_row.setSpacing(8)
+        lbl_dir = QLabel("输出目录：")
+        lbl_dir.setStyleSheet(_FIELD_LBL)
+        dir_row.addWidget(lbl_dir)
         self.dir_edit = QLineEdit("")
         self.dir_edit.setReadOnly(True)
         self.dir_edit.setStyleSheet(
-            "QLineEdit { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #F8FAFC;"
+            "QLineEdit { border: 1px solid #E2E8F0; border-radius: 8px;"
+            " padding: 5px 9px; font-size: 12px; background: #F8FAFC;"
             " color: #334155; }"
         )
         dir_row.addWidget(self.dir_edit, 1)
         self.btn_browse = QPushButton("更改…")
         self.btn_browse.setStyleSheet(_BTN)
+        self.btn_browse.setIcon(fa_icon("folder-open", size=14))
         self.btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
         dir_row.addWidget(self.btn_browse)
-        root.addLayout(dir_row)
+        cv.addLayout(dir_row)
+        root.addWidget(card)
 
         self.preview_label = QLabel("")
         self.preview_label.setWordWrap(True)
         self.preview_label.setStyleSheet(
-            "font-size: 12px; color: #475569; background: #F0FDF4;"
-            " border: 1px solid #BBF7D0; border-radius: 6px; padding: 8px;"
+            "font-size: 12px; color: #475569; background: #F0F7FF;"
+            " border: 1px solid #BFDBFE; border-radius: 10px; padding: 12px;"
         )
         root.addWidget(self.preview_label)
 
         act = QHBoxLayout()
-        self.btn_generate = QPushButton("📦  生成数据集")
+        act.setSpacing(8)
+        self.btn_generate = QPushButton("生成数据集")
         self.btn_generate.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_generate.setStyleSheet(_LINK_STYLE)
+        self.btn_generate.setStyleSheet(_PRIMARY)
+        self.btn_generate.setIcon(
+            fa_icon("package", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=16)
+        )
         self.btn_open = QPushButton("打开输出文件夹")
         self.btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open.setStyleSheet(_BTN)
+        self.btn_open.setIcon(fa_icon("folder-open", size=14))
         act.addWidget(self.btn_generate)
         act.addWidget(self.btn_open)
         act.addStretch()
         root.addLayout(act)
 
+        log_head = QHBoxLayout()
+        log_head.setSpacing(6)
+        log_icon = QLabel()
+        log_icon.setPixmap(icon_pixmap("file-text", color="#64748B", size=14))
+        log_head.addWidget(log_icon)
+        log_title = QLabel("导出日志")
+        log_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        log_head.addWidget(log_title)
+        log_head.addStretch()
+        root.addLayout(log_head)
+
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setStyleSheet(
-            "QPlainTextEdit { border: 1px solid #E2E8F0; border-radius: 6px;"
-            " background: #0F172A; color: #E2E8F0; font-family: Consolas,"
-            " 'Courier New', monospace; font-size: 12px; padding: 6px; }"
+            "QPlainTextEdit { border: 1px solid #1E293B; border-radius: 10px;"
+            " background: #0B1220; color: #CBD5E1; font-family: Consolas,"
+            " 'Courier New', monospace; font-size: 12px; padding: 10px; }"
         )
         root.addWidget(self.log, 1)
 

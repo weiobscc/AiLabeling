@@ -18,11 +18,23 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from frontend.ui.common.fa_icons import fa_icon
+
 _STYLE = """
 QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {
-  border: 1px solid #CBD5E1; border-radius: 6px; padding: 2px 6px;
-  font-size: 12px; background: #FFFFFF; min-height: 22px;
+  border: 1px solid #D5DDE9; border-radius: 8px; padding: 4px 8px;
+  font-size: 12px; background: #FFFFFF; color: #0F172A; min-height: 20px;
 }
+QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover, QLineEdit:hover {
+  border-color: #B6C2D2;
+}
+QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QLineEdit:focus {
+  border-color: #2563EB;
+}
+QPushButton {
+  background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+}
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; }
 """
 
 
@@ -42,8 +54,10 @@ class SchemaFormWidget(QWidget):
     def _build(self) -> None:
         layout = QFormLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        layout.setSpacing(8)
+        layout.setHorizontalSpacing(8)
+        layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if not self._schema:
             tip = QLabel("（该工具无可配置参数）")
             tip.setStyleSheet("font-size: 12px; color: #94A3B8;")
@@ -58,7 +72,7 @@ class SchemaFormWidget(QWidget):
                 continue
             self._widgets[key] = w
             label = QLabel(str(spec.get("label") or key))
-            label.setStyleSheet("font-size: 12px; color: #475569;")
+            label.setStyleSheet("font-size: 12px; color: #475569; background: transparent;")
             layout.addRow(label, w)
             self._apply_value(key, spec)
 
@@ -95,14 +109,11 @@ class SchemaFormWidget(QWidget):
             h.setSpacing(4)
             edit = QLineEdit()
             edit.textChanged.connect(self._emit_changed)
-            btn = QPushButton("…")
-            btn.setFixedWidth(28)
+            btn = QPushButton()
+            btn.setIcon(fa_icon("ellipsis", size=14))
+            btn.setToolTip("选择文件夹")
+            btn.setFixedSize(30, 30)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(
-                "QPushButton { border: 1px solid #CBD5E1; border-radius: 6px;"
-                " background: #FFFFFF; padding: 2px; }"
-                "QPushButton:hover { background: #F1F5F9; }"
-            )
 
             def _browse():
                 cur = edit.text().strip() or ""

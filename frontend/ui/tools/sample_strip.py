@@ -27,13 +27,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from frontend.ui.common.fa_icons import fa_icon
 from frontend.ui.tools.view_common import label_color
 
 _THUMB = 136        # 缩略图显示宽度
 _THUMB_H = 70     # 缩略图显示高度（居中裁剪填满，避免全景图留下空白）
 _GRID_W = _THUMB + 16   # 网格单元宽度（与 setGridSize 一致）
-_GRID_H = _THUMB_H + 18
-_EXPAND_H = 128     # 展开时面板高度
+_GRID_H = _THUMB_H + 28
+_BTN_H = _THUMB_H + 20
+_EXPAND_H = 142     # 展开时面板高度
 _COLLAPSE_H = 34    # 折叠时面板高度（仅折叠按钮）
 _THUMB_CACHE_MAX = 128   # 所有样本条共享缩略图缓存上限
 
@@ -72,37 +74,39 @@ def _cover_crop(pm: QPixmap, w: int, h: int) -> QPixmap:
 
 
 _STYLE = """
-SampleStrip { background: #FFFFFF; border-top: 1px solid #E2E8F0; }
+SampleStrip { background: #FFFFFF; border-top: 1px solid #E6EAF2; }
 QListWidget { border: none; background: transparent; outline: none;
-  font-size: 11px; }
-QListWidget::item { border: 2px solid transparent; border-radius: 6px;
-  background: #FFFFFF; margin-right: 8px; padding: 2px; }
-QListWidget::item:hover { border: 2px solid #CBD5E1; }
-QListWidget::item:selected { border: 2px solid #14B8A6; background: #FFFFFF;
-  color: #0F172A; }
-QListWidget::item { color: #334155; }
+  font-size: 11px; color: #475569; }
+QListWidget::item { border: 2px solid transparent; border-radius: 10px;
+  background: #F8FAFC; margin-right: 8px; padding: 2px; color: #475569; }
+QListWidget::item:hover { border: 2px solid #CBD5E1; background: #FFFFFF; }
+QListWidget::item:selected { border: 2px solid #2563EB; background: #EFF6FF;
+  color: #1D4ED8; }
 
 /* 左侧「标签筛选 / 添加图片」按钮（与缩略图同尺寸） */
-QPushButton#cellbtn { border: 1px solid #CBD5E1; border-radius: 6px;
-  background: #FFFFFF; font-size: 12px; font-weight: 600; color: #334155; }
-QPushButton#cellbtn:hover { background: #F1F5F9; color: #0F172A; }
+QPushButton#cellbtn { border: 1px solid #D5DDE9; border-radius: 10px;
+  background: #F8FAFC; font-size: 12px; font-weight: 600; color: #334155;
+  padding: 0 6px; }
+QPushButton#cellbtn:hover { background: #EFF6FF; border-color: #BFDBFE; color: #1D4ED8; }
 QPushButton#cellbtn:focus { outline: none; }
-QPushButton#celladd { border: 1px dashed #CBD5E1; border-radius: 6px;
-  background: #FFFFFF; font-size: 26px; color: #64748B; }
-QPushButton#celladd:hover { background: #F1F5F9; color: #0F172A; }
+QPushButton#celladd { border: 1px dashed #CBD5E1; border-radius: 10px;
+  background: #F8FAFC; padding: 0; }
+QPushButton#celladd:hover { background: #EFF6FF; border-color: #93C5FD; }
 QPushButton#celladd:focus { outline: none; }
 
 /* 顶部中央折叠按钮（悬浮，覆盖在条的上缘） */
-QPushButton#fold { border: none; background: transparent; color: #94A3B8;
-  font-size: 13px; padding: 0; }
-QPushButton#fold:hover { color: #0F172A; }
+QPushButton#fold { border: none; background: transparent; padding: 0;
+  border-radius: 6px; }
+QPushButton#fold:hover { background: #EEF2F7; }
 
 /* 分页器 */
-QPushButton#pager { border: 1px solid #CBD5E1; border-radius: 6px; background: #FFFFFF;
-  color: #334155; font-size: 11px; padding: 0; }
-QPushButton#pager:hover { background: #F1F5F9; }
-QPushButton#pager:disabled { color: #CBD5E1; }
-QLabel#pagerlab { color: #64748B; font-size: 11px; font-weight: 600; }
+QPushButton#pager { border: 1px solid #E2E8F0; border-radius: 7px; background: #FFFFFF;
+  color: #475569; padding: 0; }
+QPushButton#pager:hover { background: #F1F5F9; border-color: #CBD5E1; }
+QPushButton#pager:disabled { background: #F8FAFC; border-color: #EEF2F7; }
+QLabel#pagerlab { color: #64748B; font-size: 11px; font-weight: 600;
+  background: transparent; }
+QStackedWidget { background: transparent; }
 """
 
 
@@ -150,16 +154,24 @@ class SampleStrip(QWidget):
         # 标签筛选按钮（打开筛选面板）
         self.btn_filter = QPushButton()
         self.btn_filter.setObjectName("cellbtn")
-        self.btn_filter.setFixedSize(_THUMB, _THUMB_H)
+        self.btn_filter.setFixedSize(_THUMB, _BTN_H)
+        self.btn_filter.setIcon(
+            fa_icon("funnel", normal="#64748B", active="#2563EB", on="#2563EB", size=16)
+        )
+        self.btn_filter.setIconSize(QSize(16, 16))
         self.btn_filter.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_filter.setToolTip("按标签筛选图片列表")
         self.btn_filter.clicked.connect(self._show_filter_panel)
         row.addWidget(self.btn_filter)
 
         # 添加图片按钮
-        self.btn_add = QPushButton("＋")
+        self.btn_add = QPushButton()
         self.btn_add.setObjectName("celladd")
-        self.btn_add.setFixedSize(_THUMB, _THUMB_H)
+        self.btn_add.setIcon(
+            fa_icon("image-plus", normal="#64748B", active="#2563EB", size=24)
+        )
+        self.btn_add.setIconSize(QSize(24, 24))
+        self.btn_add.setFixedSize(_THUMB, _BTN_H)
         self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add.setToolTip("向样本池添加图片")
         self.btn_add.clicked.connect(self.ws.add_samples_dialog)
@@ -187,11 +199,17 @@ class SampleStrip(QWidget):
         empty = QWidget()
         ev = QVBoxLayout(empty)
         ev.setContentsMargins(16, 0, 16, 0)
+        ev.setSpacing(4)
+        empty_icon = QLabel()
+        empty_icon.setPixmap(fa_icon("images", normal="#94A3B8", size=22).pixmap(22, 22))
+        empty_icon.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        ev.addWidget(empty_icon)
         self.empty_label = QLabel(
-            "尚无样本 —— 点击左侧「＋ 添加图片」，"
+            "尚无样本 —— 点击左侧「添加图片」按钮，"
             "或先在左侧流程运行「加载图片」选择文件夹"
         )
         self.empty_label.setWordWrap(True)
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.empty_label.setStyleSheet("font-size: 12px; color: #94A3B8;")
         ev.addWidget(self.empty_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self._stack.addWidget(empty)
@@ -203,9 +221,13 @@ class SampleStrip(QWidget):
         pv = QVBoxLayout(pager)
         pv.setContentsMargins(0, 0, 0, 0)
         pv.setSpacing(3)
-        self.btn_page_prev = QPushButton("◀")
+        self.btn_page_prev = QPushButton()
         self.btn_page_prev.setObjectName("pager")
-        self.btn_page_prev.setFixedSize(28, 22)
+        self.btn_page_prev.setIcon(
+            fa_icon("chevron-left", normal="#475569", active="#0F172A", disabled="#CBD5E1", size=14)
+        )
+        self.btn_page_prev.setIconSize(QSize(14, 14))
+        self.btn_page_prev.setFixedSize(28, 24)
         self.btn_page_prev.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_page_prev.setToolTip("上一页（按名称加载对应缩略图）")
         self.btn_page_prev.clicked.connect(self._prev_page)
@@ -214,9 +236,13 @@ class SampleStrip(QWidget):
         self.page_label.setObjectName("pagerlab")
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pv.addWidget(self.page_label)
-        self.btn_page_next = QPushButton("▶")
+        self.btn_page_next = QPushButton()
         self.btn_page_next.setObjectName("pager")
-        self.btn_page_next.setFixedSize(28, 22)
+        self.btn_page_next.setIcon(
+            fa_icon("chevron-right", normal="#475569", active="#0F172A", disabled="#CBD5E1", size=14)
+        )
+        self.btn_page_next.setIconSize(QSize(14, 14))
+        self.btn_page_next.setFixedSize(28, 24)
         self.btn_page_next.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_page_next.setToolTip("下一页（按名称加载对应缩略图）")
         self.btn_page_next.clicked.connect(self._next_page)
@@ -227,11 +253,15 @@ class SampleStrip(QWidget):
         root.addWidget(self._content, 1)
 
         # 折叠 / 展开按钮：覆盖在缩略图列表上方中央（不入布局，手动定位）
-        self.btn_fold = QPushButton("^", self)
+        self.btn_fold = QPushButton(self)
         self.btn_fold.setObjectName("fold")
+        self.btn_fold.setIcon(
+            fa_icon("chevron-up", normal="#94A3B8", active="#0F172A", size=14)
+        )
+        self.btn_fold.setIconSize(QSize(14, 14))
         self.btn_fold.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_fold.setToolTip("折叠 / 展开图片面板")
-        self.btn_fold.setFixedSize(34, 16)
+        self.btn_fold.setFixedSize(34, 18)
         self.btn_fold.clicked.connect(self._toggle_fold)
         QTimer.singleShot(0, self._reposition_fold)
 
@@ -299,7 +329,7 @@ class SampleStrip(QWidget):
         if sm.annotations_loaded:
             manual = len(sm.manual_annotations())
             auto = len(sm.auto_annotations())
-            badge = f"●{manual}" if manual else (f"A{auto}" if auto else "")
+            badge = f"· {manual}" if manual else (f"· AI{auto}" if auto else "")
             item.setText(f"{sm.name} {badge}" if badge else sm.name)
             item.setToolTip(
                 f"{sm.path}\n人工 {manual} · AI {auto} · 状态 {sm.status}"
@@ -307,7 +337,7 @@ class SampleStrip(QWidget):
             return
         manual = sm.manual_hint
         auto = sm.auto_hint
-        badge = "●" if manual else (f"A{auto}" if auto else "")
+        badge = "·" if manual else (f"· AI{auto}" if auto else "")
         item.setText(f"{sm.name} {badge}" if badge else sm.name)
         item.setToolTip(
             f"{sm.path}\n状态 {sm.status} · 标注 {sm.annotation_count} 条（按需加载）"
@@ -408,9 +438,19 @@ class SampleStrip(QWidget):
             self._refresh_filter_panel()
 
     def _refresh_filter_button(self) -> None:
-        """刷新「标签筛选」按钮文字。"""
+        """刷新「标签筛选」按钮文字与图标。"""
         text = self.filter_label or "所有类别"
-        self.btn_filter.setText(f"▽ {text}")
+        self.btn_filter.setText(text)
+        active = bool(self.filter_label)
+        self.btn_filter.setIcon(
+            fa_icon(
+                "funnel",
+                normal="#2563EB" if active else "#64748B",
+                active="#2563EB",
+                on="#2563EB",
+                size=16,
+            )
+        )
 
     def _prev_page(self) -> None:
         if self._page > 0:
@@ -448,7 +488,14 @@ class SampleStrip(QWidget):
     def _toggle_fold(self) -> None:
         self._expanded = not self._expanded
         self._content.setVisible(self._expanded)
-        self.btn_fold.setText("^" if self._expanded else "v")
+        self.btn_fold.setIcon(
+            fa_icon(
+                "chevron-up" if self._expanded else "chevron-down",
+                normal="#94A3B8",
+                active="#0F172A",
+                size=14,
+            )
+        )
         self.btn_fold.setToolTip("折叠 / 展开图片面板")
         self.setFixedHeight(_EXPAND_H if self._expanded else _COLLAPSE_H)
         QTimer.singleShot(0, self._reposition_fold)
@@ -507,19 +554,20 @@ class SampleStrip(QWidget):
         panel.setWindowFlag(Qt.WindowType.Popup)
         panel.setStyleSheet(
             "QFrame { background: #FFFFFF; border: 1px solid #E2E8F0;"
-            " border-radius: 8px; }"
+            " border-radius: 12px; }"
             "QLabel#ftitle { font-size: 12px; font-weight: 700; color: #0F172A; }"
             "QPushButton#fclear { border: none; background: transparent;"
-            " color: #14B8A6; font-size: 12px; padding: 2px 6px; }"
-            "QPushButton#fclear:hover { color: #0D9488; }"
+            " color: #2563EB; font-size: 12px; font-weight: 600; padding: 2px 6px; }"
+            "QPushButton#fclear:hover { color: #1D4ED8; background: #EFF6FF;"
+            " border-radius: 6px; }"
             "QTreeWidget { border: none; background: transparent;"
             " outline: none; font-size: 12px; color: #334155; }"
-            "QTreeWidget::item { height: 26px; padding: 0 4px; }"
+            "QTreeWidget::item { height: 28px; padding: 0 6px; border-radius: 6px; }"
             "QTreeWidget::item:hover { background: #F1F5F9; }"
-            "QTreeWidget::item:selected { background: #CCFBF1; color: #0F766E; }"
-            "QHeaderView::section { border: none; border-bottom: 1px solid #E2E8F0;"
-            " background: #FFFFFF; color: #94A3B8; font-size: 11px;"
-            " padding: 2px 4px; }"
+            "QTreeWidget::item:selected { background: #EFF6FF; color: #1D4ED8; }"
+            "QHeaderView::section { border: none; border-bottom: 1px solid #EEF2F7;"
+            " background: #FFFFFF; color: #94A3B8; font-size: 11px; font-weight: 600;"
+            " padding: 4px 6px; }"
         )
         v = QVBoxLayout(panel)
         v.setContentsMargins(8, 8, 8, 8)

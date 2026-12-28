@@ -21,6 +21,7 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontMetricsF,
     QPainter,
     QPainterPath,
     QPen,
@@ -30,7 +31,6 @@ from PyQt6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
     QGraphicsScene,
-    QGraphicsSimpleTextItem,
     QGraphicsView,
     QMenu,
     QMessageBox,
@@ -38,32 +38,100 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.tools_registry import get_tool
+from frontend.ui.common.fa_icons import fa_icon, icon_pixmap, tool_icon_name
 from frontend.ui.common.tool_panel import ToolPanel
+from frontend.ui.theme import PRIMARY, tool_color
 
 # ---------------------------------------------------------------------- #
 # 常量与配色
 # ---------------------------------------------------------------------- #
-NODE_W = 156.0
-NODE_H = 52.0
+NODE_W = 160.0
+NODE_H = 54.0
 
 # 流程图中唯一的工具分组节点（通用/YOLO/Paddle 仅是工具面板内的分类标签）
 DEFAULT_GROUP = "工具"
-DEFAULT_ACCENT = QColor("#0EA5E9")
+DEFAULT_ACCENT = QColor("#2563EB")
 
 # 工具节点层级布局：纵向为先后顺序，横向为并行关系
 FIRST_LEVEL_Y = 130.0     # 首个工具层级的 y 坐标
-LEVEL_GAP = 100.0         # 层级（上下）间距
-PARALLEL_GAP = 200.0      # 并行（左右）间距
+LEVEL_GAP = 96.0          # 层级（上下）间距
+PARALLEL_GAP = 206.0      # 并行（左右）间距
 
-_BG_COLOR = QColor("#F1F5F9")
-_EDGE_COLOR = QColor("#94A3B8")
+_BG_COLOR = QColor("#F8FAFC")
+_EDGE_COLOR = QColor("#B6C2D2")
+
+
+# ---------------------------------------------------------------------- #
+# 空状态提示
+# ---------------------------------------------------------------------- #
+class EmptyHintItem(QGraphicsItem):
+    """画布为空时的引导卡片。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setZValue(-5)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-138, -74, 276, 148)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.boundingRect().adjusted(2, 2, -2, -2)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawRoundedRect(rect, 16, 16)
+
+        border = QPen(QColor("#DCE4EF"), 1.2)
+        border.setStyle(Qt.PenStyle.DashLine)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(border)
+        painter.drawRoundedRect(rect, 16, 16)
+
+        # 图标胶囊
+        chip = QRectF(-22, rect.top() + 20, 44, 44)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#EFF6FF"))
+        painter.drawRoundedRect(chip, 13, 13)
+        pm = icon_pixmap("workflow", PRIMARY, 22)
+        if not pm.isNull():
+            painter.drawPixmap(
+                QRectF(chip.x() + 11, chip.y() + 11, 22, 22),
+                pm,
+                QRectF(pm.rect()),
+            )
+
+        title_font = QFont("Microsoft YaHei", 10)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor("#475569"))
+        painter.drawText(
+            QRectF(rect.left() + 8, rect.top() + 76, rect.width() - 16, 22),
+            Qt.AlignmentFlag.AlignCenter,
+            "还没有添加工具",
+        )
+
+        sub_font = QFont("Microsoft YaHei", 8)
+        painter.setFont(sub_font)
+        painter.setPen(QColor("#94A3B8"))
+        painter.drawText(
+            QRectF(rect.left() + 8, rect.top() + 101, rect.width() - 16, 18),
+            Qt.AlignmentFlag.AlignCenter,
+            "点击上方「添加工具」开始搭建流程",
+        )
+        painter.setPen(QColor("#B0BCCB"))
+        painter.drawText(
+            QRectF(rect.left() + 8, rect.top() + 119, rect.width() - 16, 16),
+            Qt.AlignmentFlag.AlignCenter,
+            "右键空白处也可选择工具",
+        )
 
 
 # ---------------------------------------------------------------------- #
 # 流程节点
 # ---------------------------------------------------------------------- #
 class FlowNodeItem(QGraphicsObject):
-    """流程图中的节点：圆角矩形 + 标题 + 副标题。
+    """流程图中的节点：圆角卡片 + 图标 + 标题 + 副标题。
 
     工具节点支持左键拖拽调整流程顺序，拖动过程中实时发射
     ``moved`` 信号刷新连线，松手后发射 ``drag_finished`` 触发重新归层。
@@ -82,6 +150,7 @@ class FlowNodeItem(QGraphicsObject):
         node_type: str = "tool",  # base / group / tool
         tool_id: Optional[str] = None,
         accent: Optional[QColor] = None,
+        icon_name: str = "",
     ) -> None:
         super().__init__()
         self.node_id = node_id
@@ -90,6 +159,7 @@ class FlowNodeItem(QGraphicsObject):
         self.node_type = node_type
         self.tool_id = tool_id
         self.accent = accent or QColor("#2563EB")
+        self.icon_name = icon_name or ("workflow" if node_type == "group" else "box")
         self._hovered = False
         self._dragging = False
         self._moved_any = False
@@ -141,7 +211,7 @@ class FlowNodeItem(QGraphicsObject):
 
     def shape(self) -> QPainterPath:
         path = QPainterPath()
-        path.addRoundedRect(self.boundingRect(), 9, 9)
+        path.addRoundedRect(self.boundingRect(), 12, 12)
         return path
 
     def center(self) -> QPointF:
@@ -158,75 +228,134 @@ class FlowNodeItem(QGraphicsObject):
         if self.node_type == "base":
             return QColor("#2563EB"), QColor("#1D4ED8"), QColor("#FFFFFF")
         if self.node_type == "group":
-            return QColor("#FFFFFF"), QColor("#CBD5E1"), QColor("#1E293B")
+            return QColor("#FFFFFF"), QColor("#E2E8F0"), QColor("#0F172A")
         # tool
-        return QColor("#EFF6FF"), QColor("#BFDBFE"), QColor("#1E293B")
+        return QColor("#FFFFFF"), QColor("#E2E8F0"), QColor("#0F172A")
 
     # -- 绘制 -- #
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         fill, border, text_color = self._palette()
-        rect = self.boundingRect().adjusted(1.5, 1.5, -1.5, -1.5)
+        rect = self.boundingRect().adjusted(2.0, 1.5, -2.0, -3.0)
 
-        # 阴影
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = self._hovered or selected
+        accent = self.accent
+
+        # 柔和阴影
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(15, 23, 42, 34))
-        painter.drawRoundedRect(QRectF(rect.x() + 2, rect.y() + 3, rect.width(), rect.height()), 9, 9)
+        painter.setBrush(QColor(15, 23, 42, 16))
+        painter.drawRoundedRect(rect.translated(0, 2.0), 12, 12)
 
         # 主体
         painter.setBrush(fill)
-        pen = QPen(border, 1.4)
-        painter.setPen(pen)
-        painter.drawRoundedRect(rect, 9, 9)
+        painter.setPen(QPen(border, 1.2))
+        painter.drawRoundedRect(rect, 12, 12)
 
-        # 选中 / 悬停高亮
-        hovered = self._hovered or (
-            option.state & QStyle.StateFlag.State_Selected
-        )
+        # 渐变顶部高光 / 选中悬停
         if hovered:
-            painter.setPen(QPen(self.accent, 2.4))
-            painter.drawRoundedRect(rect, 9, 9)
-            painter.setPen(QPen(QColor(255, 255, 255, 40), 0))
-            painter.setBrush(QColor(255, 255, 255, 28))
-            painter.drawRoundedRect(rect, 9, 9)
+            tint = QColor(accent)
+            tint.setAlphaF(0.06)
+            painter.setBrush(tint)
+            painter.setPen(QPen(accent, 1.8))
+            painter.drawRoundedRect(rect, 12, 12)
 
-        # 分组节点的左侧色条
+        # 左侧色条
         if self.node_type == "group":
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(self.accent)
+            painter.setBrush(accent)
             painter.drawRoundedRect(
-                QRectF(rect.x(), rect.y() + 4, 5, rect.height() - 8), 2, 2
+                QRectF(rect.x() + 1, rect.y() + 12, 3.5, rect.height() - 24), 2, 2
             )
 
-        # 标题
+        # 图标胶囊
+        chip_size = 30.0
+        chip = QRectF(
+            rect.x() + 11,
+            rect.center().y() - chip_size / 2,
+            chip_size,
+            chip_size,
+        )
+        chip_bg = QColor(accent)
+        chip_bg.setAlphaF(0.12)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(chip_bg)
+        painter.drawRoundedRect(chip, 9, 9)
+        pm = icon_pixmap(self.icon_name, accent.name(), 16)
+        if not pm.isNull():
+            painter.drawPixmap(
+                QRectF(chip.x() + 7, chip.y() + 7, 16, 16),
+                pm,
+                QRectF(pm.rect()),
+            )
+
+        # 标题 / 副标题
+        text_left = rect.x() + 50
+        text_w = rect.width() - 60
         title_font = QFont("Microsoft YaHei", 9)
         title_font.setBold(True)
-        if self.node_type == "group":
-            # 分组节点标题用更大字号
-            title_font.setPointSize(10)
         painter.setFont(title_font)
         painter.setPen(text_color)
-        if self.node_type == "group":
-            # 分组节点只显示组名（居中），描述保留在 tooltip 中
-            title_rect = QRectF(
-                rect.x() + 6, rect.y() + 4, rect.width() - 12, rect.height() - 8
-            )
-        else:
-            title_rect = QRectF(
-                rect.x() + 6, rect.y() + (4 if self.subtitle else 8),
-                rect.width() - 12, 20,
-            )
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, self.title)
+        title_metrics = QFontMetricsF(title_font)
+        title_text = title_metrics.elidedText(
+            self.title, Qt.TextElideMode.ElideRight, text_w
+        )
 
-        # 副标题（分组节点不显示，避免截断）
         if self.subtitle and self.node_type != "group":
-            sub_font = QFont("Microsoft YaHei", 8)
+            painter.drawText(
+                QRectF(text_left, rect.y() + 8, text_w, 20),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                title_text,
+            )
+            sub_font = QFont("Microsoft YaHei", 7)
             painter.setFont(sub_font)
             painter.setPen(QColor("#64748B"))
-            sub_rect = QRectF(
-                rect.x() + 6, rect.y() + 26, rect.width() - 12, 16
+            sub_metrics = QFontMetricsF(sub_font)
+            sub_text = sub_metrics.elidedText(
+                self.subtitle, Qt.TextElideMode.ElideRight, text_w
             )
-            painter.drawText(sub_rect, Qt.AlignmentFlag.AlignCenter, self.subtitle)
+            painter.drawText(
+                QRectF(text_left, rect.y() + 27, text_w, 16),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                sub_text,
+            )
+        elif self.node_type == "group" and self.subtitle:
+            painter.drawText(
+                QRectF(text_left, rect.y() + 8, text_w, 20),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                title_text,
+            )
+            sub_font = QFont("Microsoft YaHei", 7)
+            painter.setFont(sub_font)
+            painter.setPen(QColor("#94A3B8"))
+            sub_metrics = QFontMetricsF(sub_font)
+            sub_text = sub_metrics.elidedText(
+                self.subtitle, Qt.TextElideMode.ElideRight, text_w
+            )
+            painter.drawText(
+                QRectF(text_left, rect.y() + 27, text_w, 16),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                sub_text,
+            )
+        else:
+            painter.drawText(
+                QRectF(text_left, rect.y(), text_w, rect.height()),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                title_text,
+            )
+
+        # 连接锚点
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(accent)
+        if self.node_type == "group":
+            bottom = QPointF(0, NODE_H / 2 - 1.0)
+            painter.drawEllipse(bottom, 2.2, 2.2)
+        else:
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.setPen(QPen(accent, 1.3))
+            painter.drawEllipse(QPointF(0, -NODE_H / 2 + 1.5), 2.4, 2.4)
+            painter.drawEllipse(QPointF(0, NODE_H / 2 - 1.5), 2.4, 2.4)
 
     # -- 悬停 -- #
     def hoverEnterEvent(self, event) -> None:
@@ -251,7 +380,7 @@ class ArrowItem(QGraphicsItem):
         src: "FlowNodeItem",
         dst: "FlowNodeItem",
         color: QColor = _EDGE_COLOR,
-        width: float = 1.8,
+        width: float = 1.6,
     ) -> None:
         super().__init__()
         self._src = src
@@ -289,12 +418,12 @@ class ArrowItem(QGraphicsItem):
         painter.drawPath(path)
 
         # 箭头头部（沿终点切线方向）
-        near = path.pointAtPercent(0.88)
+        near = path.pointAtPercent(0.9)
         dx, dy = self._end.x() - near.x(), self._end.y() - near.y()
         length = math.hypot(dx, dy) or 1.0
         angle = math.atan2(dy / length, dx / length)
-        spread = 0.45
-        tip_len = 11.0
+        spread = 0.46
+        tip_len = 8.5
         arrow = QPolygonF(
             [
                 self._end,
@@ -330,7 +459,7 @@ class ToolFlowView(QGraphicsView):
         self._group_node: Dict[str, FlowNodeItem] = {}
         # 工具节点按“层级”组织：外层为先后顺序，内层为并行工具
         self._level_nodes: List[List[FlowNodeItem]] = []
-        self._hint_item: Optional[QGraphicsSimpleTextItem] = None
+        self._hint_item: Optional[QGraphicsItem] = None
         self._picker_panel: Optional[ToolPanel] = None
         self._panning = False
         self._pan_start = QPointF()
@@ -351,8 +480,29 @@ class ToolFlowView(QGraphicsView):
         self.setBackgroundBrush(_BG_COLOR)
         self.setFrameShape(QGraphicsView.Shape.NoFrame)
         self.setMouseTracking(True)
+        self.setStyleSheet(
+            "QGraphicsView { border: 1px solid #E6EAF2; border-radius: 12px;"
+            " background: #F8FAFC; }"
+        )
 
         self._build_graph()
+
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        """浅色点阵网格背景。"""
+        painter.fillRect(rect, _BG_COLOR)
+        step = 20.0
+        left = math.floor(rect.left() / step) * step
+        top = math.floor(rect.top() / step) * step
+        pen = QPen(QColor("#DCE4EF"), 1.1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        y = top
+        while y <= rect.bottom():
+            x = left
+            while x <= rect.right():
+                painter.drawPoint(QPointF(x, y))
+                x += step
+            y += step
 
     # ------------------------------------------------------------------ #
     # 构建图
@@ -366,13 +516,34 @@ class ToolFlowView(QGraphicsView):
         accent: Optional[QColor] = None,
         tool_id: Optional[str] = None,
     ) -> FlowNodeItem:
+        icon_name = "workflow" if node_type == "group" else "box"
+        resolved_accent = accent
+        if tool_id:
+            try:
+                meta = get_tool(tool_id)
+                color_hex = tool_color(
+                    tool_id,
+                    meta.get("category", ""),
+                    meta.get("kind", ""),
+                    meta.get("group", ""),
+                )
+                resolved_accent = QColor(color_hex)
+                icon_name = tool_icon_name(
+                    tool_id, meta.get("category", ""), meta.get("group", "")
+                )
+            except KeyError:
+                pass
+        elif node_type == "group":
+            icon_name = "layers"
+
         node = FlowNodeItem(
             node_id=node_id,
             title=title,
             subtitle=subtitle,
             node_type=node_type,
             tool_id=tool_id,
-            accent=accent,
+            accent=resolved_accent or DEFAULT_ACCENT,
+            icon_name=icon_name,
         )
         # 悬停显示工具简单说明
         if tool_id:
@@ -417,13 +588,8 @@ class ToolFlowView(QGraphicsView):
                 self._scene.removeItem(self._hint_item)
                 self._hint_item = None
         elif self._hint_item is None:
-            hint = QGraphicsSimpleTextItem(
-                "尚未添加任何工具\n点击「＋ 添加工具」开始\n右键空白处也可选择工具"
-            )
-            hint.setBrush(QColor("#CBD5E1"))
-            font = QFont("Microsoft YaHei", 11)
-            hint.setFont(font)
-            hint.setPos(-95, -50)
+            hint = EmptyHintItem()
+            hint.setPos(-138, 10)
             self._scene.addItem(hint)
             self._hint_item = hint
 
@@ -890,8 +1056,14 @@ class ToolFlowView(QGraphicsView):
     def _show_group_menu(self, node: FlowNodeItem, event) -> None:
         """分组节点右键菜单：向该分组添加工具。"""
         menu = QMenu(self)
-        act_add = menu.addAction("＋ 添加工具…")
-        act_pick = menu.addAction("选择添加工具…")
+        act_add = menu.addAction(
+            fa_icon("plus", normal="#475569", active="#2563EB", size=14),
+            "添加工具…",
+        )
+        act_pick = menu.addAction(
+            fa_icon("list", normal="#475569", active="#2563EB", size=14),
+            "选择添加工具…",
+        )
         chosen = menu.exec(event.globalPos())
         if chosen in (act_add, act_pick):
             self._pick_and_add_tool(node)
@@ -902,11 +1074,23 @@ class ToolFlowView(QGraphicsView):
         添加类操作均展开工具选择列表，由用户挑选要添加的工具。
         """
         menu = QMenu(self)
-        act_add = menu.addAction("＋ 在其后添加工具…")
-        act_parallel = menu.addAction("⇄ 并行添加工具…")
-        act_remove = menu.addAction("🗑 移除此工具")
+        act_add = menu.addAction(
+            fa_icon("plus", normal="#475569", active="#2563EB", size=14),
+            "在其后添加工具…",
+        )
+        act_parallel = menu.addAction(
+            fa_icon("git-branch", normal="#475569", active="#2563EB", size=14),
+            "并行添加工具…",
+        )
+        act_remove = menu.addAction(
+            fa_icon("trash", normal="#DC2626", active="#DC2626", size=14),
+            "移除此工具",
+        )
         menu.addSeparator()
-        act_pick = menu.addAction("选择添加工具…")
+        act_pick = menu.addAction(
+            fa_icon("list", normal="#475569", active="#2563EB", size=14),
+            "选择添加工具…",
+        )
         chosen = menu.exec(event.globalPos())
         if chosen in (act_add, act_pick):
             # 顺序添加：在该工具所在层级之后插入新层级
@@ -920,11 +1104,23 @@ class ToolFlowView(QGraphicsView):
     def _show_view_menu(self, event) -> None:
         """空白处右键菜单：添加工具 + 视图辅助操作。"""
         menu = QMenu(self)
-        act_pick = menu.addAction("选择添加工具…")
+        act_pick = menu.addAction(
+            fa_icon("plus", normal="#475569", active="#2563EB", size=14),
+            "选择添加工具…",
+        )
         menu.addSeparator()
-        act_fit = menu.addAction("适应视图")
-        act_zoom_in = menu.addAction("放大")
-        act_zoom_out = menu.addAction("缩小")
+        act_fit = menu.addAction(
+            fa_icon("maximize", normal="#475569", active="#2563EB", size=14),
+            "适应视图",
+        )
+        act_zoom_in = menu.addAction(
+            fa_icon("zoom-in", normal="#475569", active="#2563EB", size=14),
+            "放大",
+        )
+        act_zoom_out = menu.addAction(
+            fa_icon("zoom-out", normal="#475569", active="#2563EB", size=14),
+            "缩小",
+        )
         chosen = menu.exec(event.globalPos())
         if chosen == act_pick:
             self._pick_and_add_tool(None)

@@ -8,6 +8,8 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QImageReader
 from PyQt6.QtWidgets import (
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QPushButton,
     QStackedWidget,
@@ -20,6 +22,7 @@ from frontend.core.store import Store
 from frontend.schema import Sample
 from frontend.session import RuntimeSession
 from frontend.tools_registry import default_params, get_tool, kind_of
+from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 from frontend.ui.common.tool_base_window import ToolBasePanel
 from frontend.ui.tools.annotate_page import AnnotatePage
 from frontend.ui.tools.detect_page import DetectPage
@@ -29,8 +32,8 @@ from frontend.ui.tools.preprocess_page import PreprocessPage
 from frontend.ui.tools.train_page import TrainPage
 
 _LINK_STYLE = """
-QPushButton { background: #2563EB; color: white; border: none; border-radius: 6px;
-  padding: 6px 16px; font-size: 13px; font-weight: 600; }
+QPushButton { background: #2563EB; color: white; border: none; border-radius: 9px;
+  padding: 8px 18px; font-size: 13px; font-weight: 600; }
 QPushButton:hover { background: #1D4ED8; }
 QPushButton:pressed { background: #1E40AF; }
 """
@@ -43,50 +46,82 @@ class SourcePage(QWidget):
         super().__init__()
         self.ws = ws
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(10)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(14)
 
+        card = QFrame()
+        card.setObjectName("sourceCard")
+        card.setStyleSheet(
+            "QFrame#sourceCard { background: #FFFFFF; border: 1px solid #E6EAF2;"
+            " border-radius: 14px; }"
+        )
+        body = QVBoxLayout(card)
+        body.setContentsMargins(24, 22, 24, 22)
+        body.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(icon_pixmap("folder-open", color="#2563EB", size=24))
+        icon_lbl.setFixedSize(46, 46)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setStyleSheet(
+            "background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 12px;"
+        )
+        head.addWidget(icon_lbl)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
         title = QLabel("加载图片 · 数据源")
         title.setStyleSheet("font-size: 18px; font-weight: 700; color: #0F172A;")
-        root.addWidget(title)
+        title_box.addWidget(title)
+        sub = QLabel("选择一个包含图片的文件夹，扫描出的图片将作为流程的共享样本池")
+        sub.setStyleSheet("font-size: 12px; color: #64748B;")
+        sub.setWordWrap(True)
+        title_box.addWidget(sub)
+        head.addLayout(title_box, 1)
+        body.addLayout(head)
 
         tip = QLabel(
-            "选择一个包含图片的文件夹作为数据源。\n"
-            "扫描出的图片构成共享样本池，流程中所有预处理 / 标注 / 推理 / 导出 / 训练\n"
-            "节点都消费同一份数据，各工具只写自己来源的标注，互不覆盖。"
+            "流程中所有预处理 / 标注 / 推理 / 导出 / 训练节点都消费同一份数据，"
+            "各工具只写自己来源的标注，互不覆盖。"
         )
         tip.setWordWrap(True)
         tip.setStyleSheet(
             "font-size: 12px; color: #475569; background: #EFF6FF;"
-            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 12px;"
+            " border: 1px solid #BFDBFE; border-radius: 10px; padding: 12px;"
         )
-        root.addWidget(tip)
+        body.addWidget(tip)
 
-        self.btn_choose = QPushButton("📁  选择图片文件夹")
+        self.btn_choose = QPushButton("选择图片文件夹")
+        self.btn_choose.setIcon(
+            fa_icon("folder-open", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=16)
+        )
         self.btn_choose.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_choose.setStyleSheet(_LINK_STYLE)
-        self.btn_choose.clicked.connect(lambda: self.ws.open_folder_dialog())
-        root.addWidget(self.btn_choose, 0, Qt.AlignmentFlag.AlignLeft)
+        self.btn_choose.clicked.connect(self.ws.open_folder_dialog)
+        body.addWidget(self.btn_choose, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.folder_label = QLabel("尚未选择文件夹")
         self.folder_label.setWordWrap(True)
         self.folder_label.setStyleSheet(
             "font-size: 12px; color: #64748B; padding: 2px;"
         )
-        root.addWidget(self.folder_label)
+        body.addWidget(self.folder_label)
 
         self.stat_label = QLabel("")
         self.stat_label.setStyleSheet(
-            "font-size: 13px; font-weight: 600; color: #059669;"
+            "font-size: 13px; font-weight: 600; color: #047857; background: #ECFDF5;"
+            " border: 1px solid #A7F3D0; border-radius: 8px; padding: 8px 12px;"
         )
-        root.addWidget(self.stat_label)
+        self.stat_label.setVisible(False)
+        body.addWidget(self.stat_label)
 
-        hint = QLabel(
-            "之后：点击左侧流程节点进入对应工作区；点击底部缩略图即可标注/查看。"
-        )
+        hint = QLabel("之后：点击左侧流程节点进入对应工作区；点击底部缩略图即可标注 / 查看。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 12px; color: #94A3B8; padding-top: 8px;")
-        root.addWidget(hint)
+        hint.setStyleSheet("font-size: 12px; color: #94A3B8; padding-top: 4px;")
+        body.addWidget(hint)
+
+        root.addWidget(card, 0, Qt.AlignmentFlag.AlignTop)
         root.addStretch()
 
     def refresh(self) -> None:
@@ -94,12 +129,14 @@ class SourcePage(QWidget):
         if not s.folder:
             self.folder_label.setText("尚未选择文件夹")
             self.stat_label.setText("")
+            self.stat_label.setVisible(False)
         else:
             self.folder_label.setText(f"当前文件夹：{s.folder}")
             labeled = sum(1 for sm in s.samples if s.has_manual(sm))
             self.stat_label.setText(
                 f"共 {len(s.samples)} 张图片 · {labeled} 张已有人工标注"
             )
+            self.stat_label.setVisible(True)
 
 
 class FlowWorkspace(QWidget):

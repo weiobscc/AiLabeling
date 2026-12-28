@@ -35,8 +35,10 @@ from functools import partial
 from typing import Any, Dict, List
 
 from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -55,41 +57,50 @@ from frontend.ui.tools.sample_strip import SampleStrip
 from frontend.ui.tools.view_common import label_color
 
 _RAIL_STYLE = """
-QFrame#toolbar { background: transparent; border: none; }
-QFrame#toolbar QPushButton { border: none; background: transparent; border-radius: 14px;
-  min-height: 28px; min-width: 34px; padding: 0 4px; }
-QFrame#toolbar QPushButton:hover { background: #E2E8F0; }
-QFrame#toolbar QPushButton:checked { background: #CCFBF1; }
+QFrame#toolbar { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 13px; }
+QFrame#toolbar QPushButton { border: none; background: transparent; border-radius: 8px;
+  min-height: 26px; min-width: 28px; max-width: 30px; padding: 0 2px; }
+QFrame#toolbar QPushButton:hover { background: #F1F5F9; }
+QFrame#toolbar QPushButton:checked { background: #EFF6FF; }
 QFrame#toolbar QPushButton:disabled { background: transparent; }
-QFrame#toolbar QPushButton#railtoggle { min-width: 24px; padding: 0 2px; }
-QFrame#toolbar QPushButton#railtoggle:hover { background: #E2E8F0; }
-QFrame#toolbar QPushButton#zoom { min-height: 26px; min-width: 30px;
-  padding: 0 4px; background: transparent; border: none; border-radius: 6px; }
-QFrame#toolbar QPushButton#zoom:hover { background: #E2E8F0; }
-QFrame#toolbar QLabel#zoomv { color: #64748B; font-size: 12px; font-weight: 600; padding: 0 4px; }
+QFrame#toolbar QPushButton#railtoggle { min-width: 24px; max-width: 24px; padding: 0 1px;
+  border-radius: 7px; }
+QFrame#toolbar QPushButton#railtoggle:hover { background: #F1F5F9; }
+QFrame#toolbar QPushButton#zoom { min-height: 24px; min-width: 28px; max-width: 28px;
+  padding: 0 2px; background: transparent; border: none; border-radius: 7px; }
+QFrame#toolbar QPushButton#zoom:hover { background: #F1F5F9; }
+QFrame#toolbar QLabel#zoomv { color: #64748B; font-size: 11px; font-weight: 600;
+  padding: 0 4px; min-width: 38px; }
+QFrame#toolbar QFrame#railsep { background: #E8EDF5; border: none; border-radius: 1px; }
 """
 
 _PANEL_STYLE = """
-QFrame#param { background: #FFFFFF; border-left: 1px solid #E2E8F0; }
-QLabel#param_head { font-size: 13px; font-weight: 700; color: #0F172A; }
-QLabel#param_sub { font-size: 12px; color: #64748B; }
-QPushButton#collapse { border: none; background: transparent; color: #94A3B8;
-  font-size: 14px; min-width: 22px; }
-QPushButton#collapse:hover { color: #0F172A; }
-QPushButton#primary { background: #14B8A6; color: #FFFFFF; border: none;
-  border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600; }
-QPushButton#primary:hover { background: #0D9488; }
-QPushButton#ghost { background: #FFFFFF; border: 1px solid #CBD5E1;
-  border-radius: 6px; padding: 3px 10px; font-size: 12px; color: #334155; }
-QPushButton#ghost:hover { background: #F1F5F9; }
-QPushButton#danger { background: #FFFFFF; border: 1px solid #FCA5A5;
-  border-radius: 6px; color: #DC2626; font-size: 11px; padding: 1px 8px; }
-QPushButton#danger:hover { background: #FEF2F2; }
-QLineEdit { border: 1px solid #CBD5E1; border-radius: 6px; padding: 3px 8px;
-  font-size: 12px; background: #FFFFFF; }
-QListWidget#labels { border: 1px solid #E2E8F0; border-radius: 6px;
-  background: #FFFFFF; outline: none; }
-QListWidget#labels::item { border-bottom: 1px solid #F1F5F9; }
+QFrame#param { background: #FFFFFF; border-left: 1px solid #E6EAF2; }
+QLabel#param_head { font-size: 14px; font-weight: 700; color: #0F172A; }
+QLabel#param_sub { font-size: 11px; color: #64748B; }
+QPushButton#collapse { border: none; background: transparent; min-width: 26px; max-width: 26px;
+  min-height: 26px; max-height: 26px; border-radius: 7px; padding: 0; }
+QPushButton#collapse:hover { background: #F1F5F9; }
+QPushButton#primary { background: #2563EB; color: #FFFFFF; border: none;
+  border-radius: 8px; padding: 5px 12px; font-size: 12px; font-weight: 600; }
+QPushButton#primary:hover { background: #1D4ED8; }
+QPushButton#primary:pressed { background: #1E40AF; }
+QPushButton#primary:disabled { background: #BFDBFE; color: #FFFFFF; }
+QPushButton#ghost { background: #FFFFFF; border: 1px solid #D5DDE9;
+  border-radius: 8px; padding: 4px 10px; font-size: 12px; color: #334155; font-weight: 500; }
+QPushButton#ghost:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton#ghost:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
+QPushButton#danger { background: transparent; border: 1px solid #FECACA;
+  border-radius: 7px; color: #DC2626; font-size: 11px; padding: 1px 6px; }
+QPushButton#danger:hover { background: #FEF2F2; border-color: #FCA5A5; }
+QPushButton#danger:disabled { color: #E2E8F0; border-color: #F1F5F9; }
+QLineEdit { border: 1px solid #D5DDE9; border-radius: 8px; padding: 5px 9px;
+  font-size: 12px; background: #FFFFFF; color: #0F172A; min-height: 18px; }
+QLineEdit:focus { border-color: #60A5FA; }
+QListWidget#labels { border: 1px solid #EEF2F7; border-radius: 10px;
+  background: #FFFFFF; outline: none; padding: 3px; }
+QListWidget#labels::item { border-bottom: 1px solid #F4F6FA; border-radius: 7px; }
+QListWidget#labels::item:hover { background: #F8FAFC; border-bottom-color: transparent; }
 """
 
 
@@ -167,8 +178,8 @@ class AnnotationWorkbench(QWidget):
 
         self.content_host = QWidget()
         self.content_lay = QVBoxLayout(self.content_host)
-        self.content_lay.setContentsMargins(10, 8, 10, 8)
-        self.content_lay.setSpacing(6)
+        self.content_lay.setContentsMargins(12, 10, 12, 8)
+        self.content_lay.setSpacing(8)
         mid.addWidget(self.content_host, 1)
 
         self.strip = SampleStrip(self.ws)
@@ -183,9 +194,11 @@ class AnnotationWorkbench(QWidget):
         outer.addWidget(self._panel_card)
 
         self._panel_expand = QPushButton(self)
-        self._panel_expand.setFixedWidth(28)
-        self._panel_expand.setIcon(fa_icon("square-caret-left", style="regular"))
-        self._panel_expand.setIconSize(QSize(14, 14))
+        self._panel_expand.setFixedWidth(30)
+        self._panel_expand.setIcon(
+            fa_icon("panel-right-open", normal="#64748B", active="#2563EB", size=16)
+        )
+        self._panel_expand.setIconSize(QSize(16, 16))
         self._panel_expand.setCursor(Qt.CursorShape.PointingHandCursor)
         self._panel_expand.setToolTip("展开标签 / 参数面板")
         self._panel_expand.setSizePolicy(
@@ -193,9 +206,8 @@ class AnnotationWorkbench(QWidget):
         )
         self._panel_expand.setStyleSheet(
             "QPushButton { background: #FFFFFF; border: none;"
-            " border-left: 1px solid #E2E8F0; padding: 0;"
-            " font-size: 12px; font-weight: 600; color: #64748B; }"
-            "QPushButton:hover { background: #F1F5F9; color: #0F766E; }"
+            " border-left: 1px solid #E6EAF2; padding: 0; border-radius: 0; }"
+            "QPushButton:hover { background: #F1F5F9; }"
         )
         self._panel_expand.hide()
         self._panel_expand.clicked.connect(
@@ -215,18 +227,25 @@ class AnnotationWorkbench(QWidget):
     def _build_rail(self, parent: QWidget | None = None) -> QFrame:
         bar = QFrame(parent)
         bar.setObjectName("toolbar")
-        bar.setFixedHeight(36)
+        bar.setFixedHeight(38)
         bar.setStyleSheet(_RAIL_STYLE)
         bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        shadow = QGraphicsDropShadowEffect(bar)
+        shadow.setBlurRadius(18)
+        shadow.setOffset(0, 3)
+        shadow.setColor(QColor(15, 23, 42, 40))
+        bar.setGraphicsEffect(shadow)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(6, 3, 8, 3)
+        h.setContentsMargins(6, 4, 8, 4)
         h.setSpacing(2)
 
         self._rail_collapsed = False
         self._rail_items: List[QWidget] = []
         self.btn_rail_toggle = QPushButton()
         self.btn_rail_toggle.setObjectName("railtoggle")
-        self.btn_rail_toggle.setIcon(fa_icon("angle-up", size=14))
+        self.btn_rail_toggle.setIcon(
+            fa_icon("chevron-up", normal="#64748B", active="#0F172A", size=14)
+        )
         self.btn_rail_toggle.setIconSize(QSize(14, 14))
         self.btn_rail_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_rail_toggle.setToolTip("收起工具面板")
@@ -235,13 +254,28 @@ class AnnotationWorkbench(QWidget):
         )
         h.addWidget(self.btn_rail_toggle)
 
-        for spec in self.tool_specs():
+        for idx, spec in enumerate(self.tool_specs()):
+            if idx in (1, 7):
+                sep = QFrame()
+                sep.setObjectName("railsep")
+                sep.setFixedSize(1, 18)
+                h.addSpacing(2)
+                h.addWidget(sep)
+                h.addSpacing(2)
+                self._rail_items.append(sep)
             btn = QPushButton()
             btn.setObjectName("toolbtn")
             icon_size = int(spec.get("icon_size", 16))
-            btn.setIcon(fa_icon(
-                spec["icon"], style=spec.get("style", "solid"), size=icon_size
-            ))
+            btn.setIcon(
+                fa_icon(
+                    spec["icon"],
+                    normal="#64748B",
+                    active="#0F172A",
+                    on="#2563EB",
+                    disabled="#CBD5E1",
+                    size=icon_size,
+                )
+            )
             btn.setIconSize(QSize(icon_size, icon_size))
             btn.setToolTip(spec["tip"])
             btn.setCheckable(True)
@@ -257,6 +291,13 @@ class AnnotationWorkbench(QWidget):
 
         h.addStretch()
 
+        sep2 = QFrame()
+        sep2.setObjectName("railsep")
+        sep2.setFixedSize(1, 18)
+        h.addWidget(sep2)
+        self._rail_items.append(sep2)
+        h.addSpacing(4)
+
         # 缩放（缩小 / 100% / 放大 / 适应）
         self.zoom_label = QLabel("100%")
         self.zoom_label.setObjectName("zoomv")
@@ -267,8 +308,10 @@ class AnnotationWorkbench(QWidget):
 
         self.btn_zoom_out = QPushButton()
         self.btn_zoom_out.setObjectName("zoom")
-        self.btn_zoom_out.setIcon(fa_icon("square-minus", style="regular"))
-        self.btn_zoom_out.setIconSize(QSize(16, 16))
+        self.btn_zoom_out.setIcon(
+            fa_icon("zoom-out", normal="#64748B", active="#0F172A", size=15)
+        )
+        self.btn_zoom_out.setIconSize(QSize(15, 15))
         self.btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_out.setToolTip("缩小画布")
         self.btn_zoom_out.clicked.connect(self.zoom_out)
@@ -277,8 +320,10 @@ class AnnotationWorkbench(QWidget):
 
         self.btn_zoom_in = QPushButton()
         self.btn_zoom_in.setObjectName("zoom")
-        self.btn_zoom_in.setIcon(fa_icon("square-plus", style="regular"))
-        self.btn_zoom_in.setIconSize(QSize(16, 16))
+        self.btn_zoom_in.setIcon(
+            fa_icon("zoom-in", normal="#64748B", active="#0F172A", size=15)
+        )
+        self.btn_zoom_in.setIconSize(QSize(15, 15))
         self.btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_in.setToolTip("放大画布")
         self.btn_zoom_in.clicked.connect(self.zoom_in)
@@ -287,8 +332,10 @@ class AnnotationWorkbench(QWidget):
 
         self.btn_zoom_fit = QPushButton()
         self.btn_zoom_fit.setObjectName("zoom")
-        self.btn_zoom_fit.setIcon(fa_icon("expand"))
-        self.btn_zoom_fit.setIconSize(QSize(16, 16))
+        self.btn_zoom_fit.setIcon(
+            fa_icon("maximize-2", normal="#64748B", active="#0F172A", size=15)
+        )
+        self.btn_zoom_fit.setIconSize(QSize(15, 15))
         self.btn_zoom_fit.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zoom_fit.setToolTip("适应窗口（F）")
         self.btn_zoom_fit.clicked.connect(self.zoom_fit)
@@ -303,12 +350,17 @@ class AnnotationWorkbench(QWidget):
         for widget in self._rail_items:
             widget.setVisible(not self._rail_collapsed)
         self.btn_rail_toggle.setIcon(
-            fa_icon("angle-down" if self._rail_collapsed else "angle-up", size=14)
+            fa_icon(
+                "chevron-down" if self._rail_collapsed else "chevron-up",
+                normal="#64748B",
+                active="#0F172A",
+                size=14,
+            )
         )
         self.btn_rail_toggle.setToolTip(
             "展开工具面板" if self._rail_collapsed else "收起工具面板"
         )
-        self.rail.setFixedHeight(24 if self._rail_collapsed else 36)
+        self.rail.setFixedHeight(26 if self._rail_collapsed else 38)
         self._position_floating_toolbar()
 
     def _on_tool(self, tool_id: str) -> None:
@@ -337,7 +389,7 @@ class AnnotationWorkbench(QWidget):
     def _build_panel(self) -> tuple:
         card = QFrame()
         card.setObjectName("param")
-        card.setFixedWidth(278)
+        card.setFixedWidth(296)
         card.setStyleSheet(_PANEL_STYLE)
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)
@@ -345,16 +397,23 @@ class AnnotationWorkbench(QWidget):
 
         # 头部：标题 + 折叠按钮
         head = QHBoxLayout()
-        head.setContentsMargins(14, 12, 8, 8)
-        head.setSpacing(6)
+        head.setContentsMargins(14, 12, 8, 10)
+        head.setSpacing(7)
+        head_icon = QLabel()
+        head_icon.setPixmap(
+            fa_icon("image", normal="#2563EB", size=15).pixmap(15, 15)
+        )
+        head.addWidget(head_icon)
         title = QLabel("图片信息")
         title.setObjectName("param_head")
         head.addWidget(title)
         head.addStretch()
         self.btn_collapse = QPushButton()
         self.btn_collapse.setObjectName("collapse")
-        self.btn_collapse.setIcon(fa_icon("square-caret-right", style="regular"))
-        self.btn_collapse.setIconSize(QSize(14, 14))
+        self.btn_collapse.setIcon(
+            fa_icon("panel-right-close", normal="#64748B", active="#0F172A", size=16)
+        )
+        self.btn_collapse.setIconSize(QSize(16, 16))
         self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_collapse.setToolTip("收起标签 / 参数面板")
         head.addWidget(self.btn_collapse)
@@ -363,20 +422,22 @@ class AnnotationWorkbench(QWidget):
         # 可折叠主体：Tab 面板
         self._panel_body = QWidget()
         body = QVBoxLayout(self._panel_body)
-        body.setContentsMargins(10, 2, 10, 10)
+        body.setContentsMargins(12, 4, 12, 12)
         body.setSpacing(8)
 
-        # Tab 面板
+        # Tab 面板（现代分段胶囊风格）
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
         self.tabs.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #E2E8F0; border-radius: 6px;"
-            " top: -1px; background: #FFFFFF; }"
-            "QTabBar::tab { background: transparent; padding: 5px 12px;"
-            " color: #64748B; font-size: 12px; border: none;"
-            " border-bottom: 2px solid transparent; }"
-            "QTabBar::tab:selected { color: #0F766E; font-weight: 600;"
-            " border-bottom: 2px solid #14B8A6; }"
-            "QTabBar::tab:hover { color: #0F172A; }"
+            "QTabWidget::pane { border: none; border-radius: 10px;"
+            " background: #FFFFFF; top: 6px; }"
+            "QTabBar { background: #F3F6FB; border-radius: 9px; }"
+            "QTabBar::tab { background: transparent; padding: 6px 12px;"
+            " margin: 3px 2px; color: #64748B; font-size: 12px;"
+            " border: none; border-radius: 7px; min-width: 44px; }"
+            "QTabBar::tab:selected { color: #1D4ED8; font-weight: 600;"
+            " background: #FFFFFF; }"
+            "QTabBar::tab:hover:!selected { color: #0F172A; }"
         )
         body.addWidget(self.tabs, 1)
 
@@ -404,18 +465,29 @@ class AnnotationWorkbench(QWidget):
     def _build_label_tab(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(12, 10, 12, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(2, 10, 2, 2)
+        lay.setSpacing(9)
 
         # 新建行
         add_row = QHBoxLayout()
-        add_row.setSpacing(6)
+        add_row.setSpacing(8)
         self.label_edit = QLineEdit()
         self.label_edit.setPlaceholderText("新标签名（如 person）")
         self.label_edit.returnPressed.connect(self._on_new_label)
         add_row.addWidget(self.label_edit, 1)
         self.btn_label_add = QPushButton("新建")
         self.btn_label_add.setObjectName("primary")
+        self.btn_label_add.setIcon(
+            fa_icon(
+                "plus",
+                normal="#FFFFFF",
+                active="#FFFFFF",
+                on="#FFFFFF",
+                disabled="#FFFFFF",
+                size=13,
+            )
+        )
+        self.btn_label_add.setIconSize(QSize(13, 13))
         self.btn_label_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_label_add.setToolTip("新建标签")
         self.btn_label_add.clicked.connect(self._on_new_label)
@@ -491,8 +563,9 @@ class AnnotationWorkbench(QWidget):
         self.manage_list.clear()
         labels = list(self.session.labels)
         if not labels:
-            empty = QListWidgetItem("（暂无标签，请在上方新建）")
-            empty.setForeground(Qt.GlobalColor.gray)
+            empty = QListWidgetItem("暂无标签，请在上方新建")
+            empty.setForeground(QColor("#94A3B8"))
+            empty.setSizeHint(QSize(0, 34))
             self.manage_list.addItem(empty)
             return
         usages = self._label_usages()
@@ -506,13 +579,15 @@ class AnnotationWorkbench(QWidget):
     def _make_label_row(self, name: str, usage: int) -> QWidget:
         color = label_color(name)
         container = QWidget()
+        container.setStyleSheet("background: transparent;")
         h = QHBoxLayout(container)
-        h.setContentsMargins(8, 3, 6, 3)
+        h.setContentsMargins(6, 5, 4, 5)
         h.setSpacing(8)
 
-        dot = QLabel("●")
+        dot = QLabel()
+        dot.setFixedSize(10, 10)
         dot.setStyleSheet(
-            f"color: {color.name()}; font-size: 13px; background: transparent;"
+            f"background: {color.name()}; border-radius: 5px;"
         )
         h.addWidget(dot)
 
@@ -523,12 +598,21 @@ class AnnotationWorkbench(QWidget):
         )
         h.addWidget(nm, 1)
 
-        cnt = QLabel(f"{usage} 处")
-        cnt.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        cnt = QLabel(f"{usage}")
+        cnt.setStyleSheet(
+            "font-size: 10px; font-weight: 600; color: #64748B;"
+            " background: #F1F5F9; border-radius: 8px; padding: 1px 7px;"
+        )
+        cnt.setToolTip(f"共 {usage} 处标注")
         h.addWidget(cnt)
 
-        del_btn = QPushButton("✕")
+        del_btn = QPushButton()
         del_btn.setObjectName("danger")
+        del_btn.setIcon(
+            fa_icon("x", normal="#94A3B8", active="#DC2626", size=12)
+        )
+        del_btn.setIconSize(QSize(12, 12))
+        del_btn.setFixedSize(22, 22)
         del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         del_btn.setToolTip(f"删除标签「{name}」")
         del_btn.clicked.connect(partial(self._on_delete_label, name))
@@ -622,8 +706,8 @@ class AnnotationWorkbench(QWidget):
         hint = self.rail.sizeHint()
         width = max(hint.width(), self.rail.minimumSizeHint().width())
         x = max(8, (self.canvas.width() - width) // 2)
-        height = 24 if self._rail_collapsed else 36
-        self.rail.setGeometry(x, 10, width, height)
+        height = 26 if self._rail_collapsed else 38
+        self.rail.setGeometry(x, 12, width, height)
         self.rail.raise_()
 
     def set_zoom(self, scale: float) -> None:

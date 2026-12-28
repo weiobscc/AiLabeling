@@ -26,24 +26,26 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.schema import PRODUCER_MANUAL, Sample
+from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, label_color, sample_summary
 from frontend.ui.tools.workbench import AnnotationWorkbench, ToggleListWidget
 
 _BTN = """
-QPushButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px;
-  padding: 3px 10px; font-size: 12px; color: #334155; }
-QPushButton:hover { background: #F1F5F9; }
-QPushButton:disabled { color: #CBD5E1; }
+QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
+  padding: 5px 12px; font-size: 12px; color: #334155; }
+QPushButton:hover { background: #F8FAFC; border-color: #C3CEDF; color: #0F172A; }
+QPushButton:pressed { background: #F1F5F9; }
+QPushButton:disabled { color: #B6C2D2; background: #F8FAFC; border-color: #E9EEF5; }
 """
 
 _LIST_STYLE = """
-QListWidget { border: 1px solid #E2E8F0; border-radius: 6px;
-  background: #FFFFFF; outline: none; }
-QListWidget::item { padding: 4px 6px; font-size: 12px; color: #1E293B;
-  border-bottom: 1px solid #F1F5F9; }
+QListWidget { border: 1px solid #E6EAF2; border-radius: 10px;
+  background: #FFFFFF; outline: none; padding: 3px; }
+QListWidget::item { padding: 6px 8px; font-size: 12px; color: #334155;
+  border-radius: 7px; margin: 1px 0; }
 QListWidget::item:hover { background: #F8FAFC; }
-QListWidget::item:selected { background: #F0FDF4; color: #0F766E; }
+QListWidget::item:selected { background: #EFF6FF; color: #1D4ED8; }
 """
 
 
@@ -86,7 +88,7 @@ class AnnotatePage(AnnotationWorkbench):
 
         self.title = QLabel("矩形框标注")
         self.title.setStyleSheet(
-            "font-size: 13px; font-weight: 700; color: #1E293B;"
+            "font-size: 14px; font-weight: 700; color: #0F172A;"
         )
         self.title.setToolTip("人工标注：拖拽画蓝框；AI 预标注为红框叠加参考")
 
@@ -95,8 +97,10 @@ class AnnotatePage(AnnotationWorkbench):
         bar.addWidget(self.title)
         bar.addStretch()
 
-        self.btn_prev = QPushButton("◀ 上一张")
-        self.btn_next = QPushButton("下一张 ▶")
+        self.btn_prev = QPushButton("上一张")
+        self.btn_next = QPushButton("下一张")
+        self.btn_prev.setIcon(fa_icon("chevron-left", size=15))
+        self.btn_next.setIcon(fa_icon("chevron-right", size=15))
         for b in (self.btn_prev, self.btn_next):
             b.setStyleSheet(_BTN)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -104,7 +108,7 @@ class AnnotatePage(AnnotationWorkbench):
 
         self.show_auto = QCheckBox("显示 AI 预标注")
         self.show_auto.setChecked(True)
-        self.show_auto.setStyleSheet("font-size: 12px; color: #475569;")
+        self.show_auto.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
         bar.addWidget(self.show_auto)
         lay.addLayout(bar)
 
@@ -141,13 +145,19 @@ class AnnotatePage(AnnotationWorkbench):
         self.sample_info.setWordWrap(True)
         self.sample_info.setStyleSheet(
             "font-size: 12px; color: #475569; background: #F8FAFC;"
-            " border: 1px solid #E2E8F0; border-radius: 6px; padding: 6px;"
+            " border: 1px solid #E6EAF2; border-radius: 10px; padding: 9px;"
         )
         lay.addWidget(self.sample_info)
 
         # 标注子头
         sub = QHBoxLayout()
-        sub.addWidget(QLabel("✔ 标注"))
+        sub.setSpacing(6)
+        sub_icon = QLabel()
+        sub_icon.setPixmap(icon_pixmap("tags", color="#64748B", size=14))
+        sub.addWidget(sub_icon)
+        sub_title = QLabel("标注")
+        sub_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        sub.addWidget(sub_title)
         sub.addStretch()
         lay.addLayout(sub)
 
@@ -159,10 +169,6 @@ class AnnotatePage(AnnotationWorkbench):
         self.label_combo.setEditable(True)
         self.label_combo.setMinimumWidth(120)
         self.label_combo.setToolTip("所选类别作为新绘制框的默认标签")
-        self.label_combo.setStyleSheet(
-            "QComboBox { border: 1px solid #CBD5E1; border-radius: 6px;"
-            " padding: 3px 8px; font-size: 12px; background: #FFFFFF; }"
-        )
         lb_row.addWidget(self.label_combo, 1)
         lay.addLayout(lb_row)
 
@@ -259,7 +265,7 @@ class AnnotatePage(AnnotationWorkbench):
                 if lb not in counts:
                     continue
                 cnt = counts[lb]
-                item = QListWidgetItem(f"● {lb}　{cnt}")
+                item = QListWidgetItem(f"{lb}　·　{cnt}")
                 color = label_color(lb)
                 item.setForeground(color)
                 item.setData(Qt.ItemDataRole.UserRole, lb)
