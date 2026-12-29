@@ -78,7 +78,7 @@ def main() -> int:
                 {"id": "n1", "tool_id": "image_loader", "params": {}, "level": 0},
                 {"id": "n2", "tool_id": "preprocess_resize",
                  "params": {"width": 320, "height": 320}, "level": 1},
-                {"id": "n3", "tool_id": "rect_label", "params": {"label": "cat"}, "level": 2},
+                {"id": "n3", "tool_id": "manual_label", "params": {"label": "cat"}, "level": 2},
                 {"id": "n4", "tool_id": "ocr_label", "params": {}, "level": 2},
                 {"id": "n5", "tool_id": "export_yolo", "params": {}, "level": 3},
                 {"id": "n6", "tool_id": "export_paddleocr", "params": {"mode": "det"}, "level": 3},
@@ -90,6 +90,9 @@ def main() -> int:
         saved = r.json()
         by_id = {n["id"]: n for n in saved.get("nodes", [])}
         check("流程节点数 7", len(saved.get("nodes", [])) == 7)
+        check("人工标注节点 tool_id 正确",
+              by_id.get("n3", {}).get("tool_id") == "manual_label",
+              str(by_id.get("n3")))
         check("默认参数补齐 keep_ratio",
               by_id.get("n2", {}).get("params", {}).get("keep_ratio") is True)
         r = client.get(f"/api/projects/{pid}")
@@ -153,9 +156,10 @@ def main() -> int:
                 check("派生图尺寸正确(320x240)", im.size == (320, 240), str(im.size))
             check("变换参数记录", pres[0]["transform"].get("op") == "resize")
 
-        # 6. OCR mock 推理
+        # 6. OCR mock 推理（统一模型推理节点 task=ocr）
         r = client.post("/api/detection/run", json={
-            "tool_id": "paddleocr_detect", "model": "PP-OCRv5", "conf": 0.1,
+            "tool_id": "model_infer", "node_id": "ocr1",
+            "task": "ocr", "model": "PP-OCRv5", "conf": 0.1,
             "sample_ids": [sid],
         })
         check("OCR 推理 200", r.status_code == 200)

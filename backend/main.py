@@ -18,14 +18,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.database import init_db
 from backend.routers import (
-    detection, export, imports, jobs, preprocess, projects, samples, tools,
+    detection, export, imports, jobs, models, preprocess, projects, sam, samples, tools,
 )
 from backend.services.job_service import worker as job_worker
+from backend.services.model_store import ensure_model_dirs
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    ensure_model_dirs()
     job_worker.start()
     yield
     job_worker.stop()
@@ -49,6 +51,8 @@ app.add_middleware(
 app.include_router(projects.router)
 app.include_router(samples.router)
 app.include_router(detection.router)
+app.include_router(sam.router)
+app.include_router(models.router)
 app.include_router(export.router)
 app.include_router(tools.router)
 app.include_router(preprocess.router)

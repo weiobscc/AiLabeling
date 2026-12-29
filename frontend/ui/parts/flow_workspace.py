@@ -275,7 +275,7 @@ class FlowWorkspace(QWidget):
         self.refresh_all()
         self.message(f"数据源已就绪：共 {len(samples)} 张图片（按页按需加载）", 3000)
         if samples and not self._active_node_id:
-            self.activate_tool("rect_label", "矩形框标注")
+            self.activate_tool("manual_label", "人工标注")
 
     def add_samples_dialog(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -464,8 +464,11 @@ class FlowWorkspace(QWidget):
                 elif kind == "infer":
                     api.run_detection(
                         tool_id=tool_id,
-                        model=str(params.get("model") or "yolov8n"),
+                        node_id=str(node.get("id") or ""),
+                        task=str(params.get("task") or "detect"),
+                        model=str(params.get("model") or ""),
                         conf=float(params.get("conf") or 0.45),
+                        iou=float(params.get("iou") or 0.5),
                         sample_ids=sample_ids,
                     )
                     parts.append(name)

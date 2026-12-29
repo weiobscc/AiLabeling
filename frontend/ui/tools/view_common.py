@@ -31,6 +31,7 @@ def build_overlays(
     show_auto: bool = True,
     only_label: Optional[str] = None,
     only_text: Optional[str] = None,
+    editable_auto: bool = False,
 ) -> List[Overlay]:
     if sample is None:
         return []
@@ -97,7 +98,7 @@ def build_overlays(
                 rect=rect,
                 color=color,
                 label=label,
-                locked=ann.locked or is_auto,
+                locked=(ann.locked if not is_auto else not editable_auto),
                 annotation=ann,
                 points=points,
                 text=overlay_text,

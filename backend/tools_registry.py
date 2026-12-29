@@ -41,6 +41,61 @@ KIND_INFER = "infer"
 KIND_EXPORT = "export"
 KIND_TRAIN = "train"
 
+# 统一「模型推理」节点的任务目录：任务 → 显示名 / Mock 输出标注类型 / 模型列表
+INFERENCE_TASKS: Dict[str, Dict[str, Any]] = {
+    "detect": {
+        "label": "目标检测",
+        "ann_type": "rect",
+        "models": ["yolov8n", "yolov8s", "yolov8m", "yolov8l"],
+    },
+    "segment": {
+        "label": "实例分割",
+        "ann_type": "poly",
+        "models": ["yolov8n-seg", "yolov8s-seg", "yolov8m-seg", "yolov8l-seg"],
+    },
+    "obb": {
+        "label": "旋转框（OBB）",
+        "ann_type": "obb",
+        "models": ["yolov8n-obb", "yolov8s-obb", "yolov8m-obb", "yolov8l-obb"],
+    },
+    "pose": {
+        "label": "姿态关键点",
+        "ann_type": "keypoint",
+        "models": ["yolov8n-pose", "yolov8s-pose", "yolov8m-pose", "yolov8l-pose"],
+    },
+    "classify": {
+        "label": "图像分类",
+        "ann_type": "cls",
+        "models": ["yolov8n-cls", "yolov8s-cls", "yolov8m-cls", "yolov8l-cls"],
+    },
+    "ocr": {
+        "label": "OCR文本识别",
+        "ann_type": "ocr_quad",
+        "models": ["PP-OCRv4", "PP-OCRv5"],
+    },
+}
+
+_INFERENCE_MODEL_OPTIONS: List[str] = [
+    model for _spec in INFERENCE_TASKS.values() for model in _spec["models"]
+]
+
+
+def inference_task_options() -> List[Dict[str, str]]:
+    return [
+        {"label": spec["label"], "value": task}
+        for task, spec in INFERENCE_TASKS.items()
+    ]
+
+
+def inference_spec(task: str) -> Dict[str, Any]:
+    if task not in INFERENCE_TASKS:
+        raise KeyError(f"未知推理任务：{task}")
+    return INFERENCE_TASKS[task]
+
+
+def inference_default_model(task: str) -> str:
+    return str(inference_spec(task)["models"][0])
+
 TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "image_loader": {
         "id": "image_loader",
@@ -57,34 +112,17 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
             {"key": "recursive", "label": "递归子目录", "type": "bool", "default": True},
         ],
     },
-    "rect_label": {
-        "id": "rect_label",
-        "name": "矩形框标注",
+    "manual_label": {
+        "id": "manual_label",
+        "name": "人工标注",
         "group": "通用工具",
         "category": "基础标注",
         "kind": KIND_ANNOTATE,
         "page": "annotate_rect",
         "env": "common",
-        "produces": ["rect"],
+        "produces": ["rect", "poly", "obb", "keypoint", "cls"],
         "interactive": True,
-        "description": "通过拖拽绘制矩形标注框。",
-        "dependencies": ["tool_base"],
-        "params": [
-            {"key": "label", "label": "默认标签", "type": "str", "default": "object"},
-            {"key": "line_width", "label": "线宽", "type": "int", "default": 2, "min": 1, "max": 10},
-        ],
-    },
-    "polygon_label": {
-        "id": "polygon_label",
-        "name": "多边形标注",
-        "group": "通用工具",
-        "category": "基础标注",
-        "kind": KIND_ANNOTATE,
-        "page": "annotate_rect",
-        "env": "common",
-        "produces": ["poly"],
-        "interactive": True,
-        "description": "逐点绘制多边形轮廓，适用于实例分割标注。",
+        "description": "统一人工标注工作台：画布工具条支持矩形、多边形、画笔/橡皮擦、OBB、关键点与图像分类。",
         "dependencies": ["tool_base"],
         "params": [
             {"key": "label", "label": "默认标签", "type": "str", "default": "object"},
@@ -220,80 +258,27 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
             {"key": "copy_images", "label": "复制图片", "type": "bool", "default": True},
         ],
     },
-    "yolo_detect": {
-        "id": "yolo_detect",
-        "name": "目标检测",
-        "group": "YOLO工具",
-        "category": "检测",
+    "model_infer": {
+        "id": "model_infer",
+        "name": "模型推理",
+        "group": "通用工具",
+        "category": "推理",
         "kind": KIND_INFER,
         "page": "detect",
-        "env": "others/yolo",
-        "produces": ["rect"],
-        "description": "使用 YOLO 模型自动检测图像中的目标（未安装 YOLO 环境时使用 Mock 引擎演示）。",
-        "dependencies": ["tool_base", "yolo_engine"],
+        "env": "common",
+        "produces": ["rect", "poly", "obb", "keypoint", "cls", "ocr_quad"],
+        "interactive": True,
+        "description": "统一模型推理预标注：选择任务与模型（目标检测/实例分割/旋转框/姿态/分类/OCR），未安装引擎时使用 Mock 演示，按任务输出对应类型标注。",
+        "dependencies": ["tool_base"],
+        "model_catalog": INFERENCE_TASKS,
         "params": [
+            {"key": "task", "label": "任务类型", "type": "combo", "default": "detect",
+             "options": inference_task_options()},
             {"key": "model", "label": "模型", "type": "combo",
-             "default": "yolov8n", "options": ["yolov8n", "yolov8s", "yolov8m", "yolov8l"]},
+             "default": "yolov8n", "options": _INFERENCE_MODEL_OPTIONS},
             {"key": "conf", "label": "置信度阈值", "type": "float", "default": 0.45, "min": 0.0, "max": 1.0},
             {"key": "iou", "label": "IoU 阈值", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0},
         ],
-    },
-    "paddleocr_detect": {
-        "id": "paddleocr_detect",
-        "name": "OCR识别",
-        "group": "Paddle工具",
-        "category": "OCR",
-        "kind": KIND_INFER,
-        "page": "detect",
-        "env": "others/paddleocr",
-        "produces": ["ocr_quad"],
-        "description": "使用 PaddleOCR 自动识别文本区域（未安装环境时使用 Mock 引擎演示）。",
-        "dependencies": ["tool_base"],
-        "params": [
-            {"key": "model", "label": "模型", "type": "combo",
-             "default": "PP-OCRv5", "options": ["PP-OCRv4", "PP-OCRv5"]},
-            {"key": "conf", "label": "置信度阈值", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0},
-        ],
-    },
-    "yolo_segment": {
-        "id": "yolo_segment",
-        "name": "实例分割",
-        "group": "YOLO工具",
-        "category": "分割",
-        "kind": KIND_INFER,
-        "env": "others/yolo",
-        "dependencies": ["tool_base", "yolo_engine"],
-        "params": [],
-    },
-    "yolo_classify": {
-        "id": "yolo_classify",
-        "name": "图像分类",
-        "group": "YOLO工具",
-        "category": "分类",
-        "kind": KIND_INFER,
-        "env": "others/yolo",
-        "dependencies": ["tool_base", "yolo_engine"],
-        "params": [],
-    },
-    "yolo_pose": {
-        "id": "yolo_pose",
-        "name": "姿态估计",
-        "group": "YOLO工具",
-        "category": "关键点",
-        "kind": KIND_INFER,
-        "env": "others/yolo",
-        "dependencies": ["tool_base", "yolo_engine"],
-        "params": [],
-    },
-    "yolo_obb": {
-        "id": "yolo_obb",
-        "name": "旋转框检测",
-        "group": "YOLO工具",
-        "category": "检测",
-        "kind": KIND_INFER,
-        "env": "others/yolo",
-        "dependencies": ["tool_base", "yolo_engine"],
-        "params": [],
     },
     "train_yolo": {
         "id": "train_yolo",

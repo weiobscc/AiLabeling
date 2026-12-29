@@ -150,6 +150,20 @@ class OcrAnnotatePage(AnnotationWorkbench):
         self.btn_delete_sel.clicked.connect(self._delete_selected)
         lay.addWidget(self.btn_delete_sel)
 
+        adopt_row = QHBoxLayout()
+        adopt_row.setSpacing(6)
+        self.btn_adopt = QPushButton("采纳本张 AI")
+        self.btn_adopt_all = QPushButton("采纳全部 AI")
+        for b in (self.btn_adopt, self.btn_adopt_all):
+            b.setStyleSheet(_BTN)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            adopt_row.addWidget(b)
+        self.btn_adopt.setToolTip("把当前样本的 AI 预标注转为人工标注（也可直接点击修改 AI 文本/框自动转为人工）")
+        self.btn_adopt_all.setToolTip("把项目中所有 AI 预标注转为人工标注")
+        self.btn_adopt.clicked.connect(self._on_adopt_current)
+        self.btn_adopt_all.clicked.connect(self._on_adopt_all)
+        lay.addLayout(adopt_row)
+
         tabs.addTab(page, "OCR标注")
 
     # ------------------------------------------------------------------ #
@@ -181,17 +195,38 @@ class OcrAnnotatePage(AnnotationWorkbench):
         sample = self._current()
         if sample is None:
             return
+        was_auto = getattr(annotation, "producer", "") != PRODUCER_MANUAL
         if self.session.update_annotation_text(sample, annotation, text):
             self.ws.refresh_all()
+            if was_auto:
+                self.ws.message("已微调 AI 文本并转为人工标注", 1800)
 
     def _on_delete(self, annotation) -> None:
         sample = self._current()
         if sample is None or annotation is None:
             return
-        if annotation.producer != PRODUCER_MANUAL:
-            return
         self.session.delete_annotation(sample, annotation)
         self.ws.refresh_all()
+
+    def _on_adopt_current(self) -> None:
+        sample = self._current()
+        if sample is None:
+            self.ws.message("尚无样本", 2000)
+            return
+        count = self.session.adopt_auto(sample)
+        self.ws.refresh_all()
+        if count:
+            self.ws.message(f"已采纳当前样本 AI 标注 {count} 条为人工标注", 2500)
+        else:
+            self.ws.message("当前样本没有 AI 预标注", 2000)
+
+    def _on_adopt_all(self) -> None:
+        count = self.session.adopt_auto_all()
+        self.ws.refresh_all()
+        if count:
+            self.ws.message(f"已采纳 AI 标注 {count} 条为人工标注", 3000)
+        else:
+            self.ws.message("没有可采纳的 AI 预标注", 2000)
 
     def _delete_selected(self) -> None:
         item = self.ocr_list.currentItem()
@@ -234,6 +269,7 @@ class OcrAnnotatePage(AnnotationWorkbench):
             show_manual=True,
             show_auto=self.show_auto.isChecked(),
             only_text=self._overlay_text_filter(),
+            editable_auto=True,
         ))
 
     def _populate_ocr_list(self) -> None:

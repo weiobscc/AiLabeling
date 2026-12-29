@@ -18,6 +18,43 @@ KIND_TRAIN = "train"
 
 _inited = False
 
+# 统一「模型推理」任务目录（与后端 backend/tools_registry.py 保持一致，离线 fallback 用）
+_INFERENCE_TASKS: Dict[str, Dict[str, Any]] = {
+    "detect": {
+        "label": "目标检测",
+        "ann_type": "rect",
+        "models": ["yolov8n", "yolov8s", "yolov8m", "yolov8l"],
+    },
+    "segment": {
+        "label": "实例分割",
+        "ann_type": "poly",
+        "models": ["yolov8n-seg", "yolov8s-seg", "yolov8m-seg", "yolov8l-seg"],
+    },
+    "obb": {
+        "label": "旋转框（OBB）",
+        "ann_type": "obb",
+        "models": ["yolov8n-obb", "yolov8s-obb", "yolov8m-obb", "yolov8l-obb"],
+    },
+    "pose": {
+        "label": "姿态关键点",
+        "ann_type": "keypoint",
+        "models": ["yolov8n-pose", "yolov8s-pose", "yolov8m-pose", "yolov8l-pose"],
+    },
+    "classify": {
+        "label": "图像分类",
+        "ann_type": "cls",
+        "models": ["yolov8n-cls", "yolov8s-cls", "yolov8m-cls", "yolov8l-cls"],
+    },
+    "ocr": {
+        "label": "OCR文本识别",
+        "ann_type": "ocr_quad",
+        "models": ["PP-OCRv4", "PP-OCRv5"],
+    },
+}
+_INFERENCE_MODEL_OPTIONS: List[str] = [
+    model for _spec in _INFERENCE_TASKS.values() for model in _spec["models"]
+]
+
 
 def init_from_api() -> None:
     global _inited, TOOL_GROUPS, TOOL_REGISTRY
@@ -53,20 +90,13 @@ def _load_defaults() -> None:
                 {"key": "recursive", "label": "递归子目录", "type": "bool", "default": True},
             ],
         },
-        "rect_label": {
-            "id": "rect_label", "name": "矩形框标注", "group": "通用工具",
+        "manual_label": {
+            "id": "manual_label", "name": "人工标注", "group": "通用工具",
             "category": "基础标注", "kind": KIND_ANNOTATE, "page": "annotate_rect", "env": "common",
-            "description": "拖拽绘制矩形标注框",
+            "description": "统一人工标注：矩形、多边形、画笔/橡皮擦、OBB、关键点与图像分类",
             "params": [
                 {"key": "label", "label": "默认标签", "type": "str", "default": "object"},
-                {"key": "line_width", "label": "线宽", "type": "int", "default": 2, "min": 1, "max": 10},
             ],
-        },
-        "polygon_label": {
-            "id": "polygon_label", "name": "多边形标注", "group": "通用工具",
-            "category": "基础标注", "kind": KIND_ANNOTATE, "page": "annotate_rect", "env": "common",
-            "description": "多边形标注",
-            "params": [{"key": "label", "label": "默认标签", "type": "str", "default": "object"}],
         },
         "ocr_label": {
             "id": "ocr_label", "name": "OCR文本标注", "group": "Paddle工具",
@@ -140,46 +170,20 @@ def _load_defaults() -> None:
                 {"key": "copy_images", "label": "复制图片", "type": "bool", "default": True},
             ],
         },
-        "yolo_detect": {
-            "id": "yolo_detect", "name": "目标检测", "group": "YOLO工具",
-            "category": "检测", "kind": KIND_INFER, "page": "detect", "env": "others/yolo",
-            "description": "使用 YOLO 模型自动检测目标",
+        "model_infer": {
+            "id": "model_infer", "name": "模型推理", "group": "通用工具",
+            "category": "推理", "kind": KIND_INFER, "page": "detect", "env": "common",
+            "description": "统一模型推理预标注：选择任务与模型（目标检测/实例分割/旋转框/姿态/分类/OCR），未安装引擎时使用 Mock 演示",
+            "model_catalog": _INFERENCE_TASKS,
             "params": [
+                {"key": "task", "label": "任务类型", "type": "combo", "default": "detect",
+                 "options": [{"label": s["label"], "value": k}
+                             for k, s in _INFERENCE_TASKS.items()]},
                 {"key": "model", "label": "模型", "type": "combo", "default": "yolov8n",
-                 "options": ["yolov8n", "yolov8s", "yolov8m", "yolov8l"]},
+                 "options": _INFERENCE_MODEL_OPTIONS},
                 {"key": "conf", "label": "置信度阈值", "type": "float", "default": 0.45, "min": 0.0, "max": 1.0},
                 {"key": "iou", "label": "IoU 阈值", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0},
             ],
-        },
-        "paddleocr_detect": {
-            "id": "paddleocr_detect", "name": "OCR识别", "group": "Paddle工具",
-            "category": "OCR", "kind": KIND_INFER, "page": "detect", "env": "others/paddleocr",
-            "description": "使用 PaddleOCR 自动识别文本区域",
-            "params": [
-                {"key": "model", "label": "模型", "type": "combo", "default": "PP-OCRv5",
-                 "options": ["PP-OCRv4", "PP-OCRv5"]},
-                {"key": "conf", "label": "置信度阈值", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0},
-            ],
-        },
-        "yolo_segment": {
-            "id": "yolo_segment", "name": "实例分割", "group": "YOLO工具",
-            "category": "分割", "kind": KIND_INFER, "env": "others/yolo",
-            "description": "YOLO 实例分割", "params": [],
-        },
-        "yolo_classify": {
-            "id": "yolo_classify", "name": "图像分类", "group": "YOLO工具",
-            "category": "分类", "kind": KIND_INFER, "env": "others/yolo",
-            "description": "YOLO 图像分类", "params": [],
-        },
-        "yolo_pose": {
-            "id": "yolo_pose", "name": "姿态估计", "group": "YOLO工具",
-            "category": "关键点", "kind": KIND_INFER, "env": "others/yolo",
-            "description": "YOLO 姿态估计", "params": [],
-        },
-        "yolo_obb": {
-            "id": "yolo_obb", "name": "旋转框检测", "group": "YOLO工具",
-            "category": "检测", "kind": KIND_INFER, "env": "others/yolo",
-            "description": "YOLO 旋转框检测", "params": [],
         },
         "train_yolo": {
             "id": "train_yolo", "name": "YOLO训练", "group": "YOLO工具",
@@ -219,6 +223,10 @@ def _load_defaults() -> None:
 
 def get_tool(tool_id: str) -> Dict[str, Any]:
     return TOOL_REGISTRY[tool_id]
+
+
+def inference_catalog() -> Dict[str, Dict[str, Any]]:
+    return _INFERENCE_TASKS
 
 
 def get_tools_by_group(group_name: str) -> List[Dict[str, Any]]:

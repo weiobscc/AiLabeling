@@ -4,7 +4,7 @@
     - 显示原图并支持滚轮缩放、中键平移、适应窗口（F）
     - 左键拖拽在图像坐标系内绘制矩形框（通过 sig_new_box 上报）
     - 叠加显示已有标注 / AI 候选框（Overlay 由外部传入，颜色区分来源）
-    - 单击选中、双击或 Del 删除可编辑框（locked 框不可删）
+    - 单击选中、双击或 Del 删除可编辑框（locked 框不可删，AI 框在人工页解锁后可编辑）
 
 坐标约定：一切几何量（绘制、上报）均为**原图像素坐标**，由视图变换
 （scale/offset）与控件坐标互转，保证数据层只存原图坐标。
@@ -131,11 +131,12 @@ class ImageCanvas(QWidget):
     sig_prev_sample = pyqtSignal()
     sig_next_sample = pyqtSignal()
     sig_tool_hotkey = pyqtSignal(str)  # 工具快捷键
+    sig_sam_prompt_changed = pyqtSignal()  # SAM 提示点/框变化
     sig_undo = pyqtSignal()
     sig_redo = pyqtSignal()
 
     # 工具模式："select" / "rect" / "quad"（四点 OCR 框） / "obb"（旋转框）
-    #          / "keypoint"（关键点） / "cls"（整图分类） / "polygon" / "brush" / "eraser"
+    #          / "keypoint" / "cls" / "polygon" / "brush" / "eraser" / "sam"
     TOOL_SELECT = "select"
     TOOL_RECT = "rect"
     TOOL_QUAD = "quad"
@@ -145,6 +146,7 @@ class ImageCanvas(QWidget):
     TOOL_POLYGON = "polygon"
     TOOL_BRUSH = "brush"
     TOOL_ERASER = "eraser"
+    TOOL_SAM = "sam"
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -175,6 +177,12 @@ class ImageCanvas(QWidget):
         self._brushing = False
         self._last_brush_pos = QPointF()
 
+        # SAM 交互式辅助：提示点（图像坐标, 1 正 / 0 负）与框提示
+        self._sam_points: List[tuple] = []
+        self._sam_box: Optional[QRectF] = None
+        self._sam_drag_start: Optional[QPointF] = None
+        self._sam_drag_rect: Optional[QRectF] = None
+
         # 已选中标注的编辑状态（移动 / 矩形控制点缩放 / 多边形顶点）
         self._editing_overlay: Optional[Overlay] = None
         self._edit_kind = ""
@@ -197,12 +205,40 @@ class ImageCanvas(QWidget):
         """注入新建矩形时的标签获取回调。"""
         self._label_provider = provider
 
+    def clear_sam_prompts(self) -> None:
+        """清除 SAM 提示点/框。"""
+        self._sam_points = []
+        self._sam_box = None
+        self._sam_drag_start = None
+        self._sam_drag_rect = None
+        self.update()
+        self.sig_sam_prompt_changed.emit()
+
+    def sam_prompts(self) -> dict:
+        """返回当前 SAM 提示：点 [[x, y, label], ...] 与框 [x1, y1, x2, y2]。"""
+        points = [
+            [round(p.x(), 1), round(p.y(), 1), int(label)]
+            for p, label in self._sam_points
+        ]
+        box = None
+        if self._sam_box is not None:
+            r = self._sam_box
+            box = [round(r.left(), 1), round(r.top(), 1),
+                   round(r.right(), 1), round(r.bottom(), 1)]
+        return {"points": points, "box": box}
+
+    def selected_annotation(self):
+        """当前选中叠加层对应的 Annotation（无选中返回 None）。"""
+        if self._selected is None:
+            return None
+        return getattr(self._selected, "annotation", None)
+
     def set_tool(self, tool: str) -> None:
         """设置交互工具模式。"""
         if tool not in (
             self.TOOL_SELECT, self.TOOL_RECT, self.TOOL_QUAD, self.TOOL_OBB,
             self.TOOL_KEYPOINT, self.TOOL_CLS, self.TOOL_POLYGON,
-            self.TOOL_BRUSH, self.TOOL_ERASER,
+            self.TOOL_BRUSH, self.TOOL_ERASER, self.TOOL_SAM,
         ):
             return
         self._close_label_editor(commit=True)
@@ -215,6 +251,11 @@ class ImageCanvas(QWidget):
         self._poly_hover = None
         self._brush_points = []
         self._brushing = False
+        self._sam_points = []
+        self._sam_box = None
+        self._sam_drag_start = None
+        self._sam_drag_rect = None
+        self.sig_sam_prompt_changed.emit()
         self._reset_edit()
         self._update_cursor()
         self.update()
@@ -248,6 +289,10 @@ class ImageCanvas(QWidget):
             self._poly_hover = None
             self._brush_points = []
             self._brushing = False
+            self._sam_points = []
+            self._sam_box = None
+            self._sam_drag_start = None
+            self._sam_drag_rect = None
             self._reset_edit()
             self._auto_fit = True
             self.update()
@@ -268,6 +313,10 @@ class ImageCanvas(QWidget):
         self._current_path = path
         self._pixmap = pm
         self._selected = None
+        self._sam_points = []
+        self._sam_box = None
+        self._sam_drag_start = None
+        self._sam_drag_rect = None
         self._reset_edit()
         self.fit_image()  # 每次切换图像都重新适应窗口
         self.update()
@@ -581,7 +630,7 @@ class ImageCanvas(QWidget):
             ann = ov.annotation
             if (
                 ann is not None
-                and getattr(ann, "producer", "") == "manual"
+                and not ov.locked
                 and getattr(ann, "type", "") != "cls"
             ):
                 return ann
@@ -682,7 +731,6 @@ class ImageCanvas(QWidget):
             ov is not None
             and not ov.locked
             and ov.annotation is not None
-            and getattr(ov.annotation, "producer", "") == "manual"
             and getattr(ov.annotation, "type", "") != "cls"
         )
 
@@ -868,6 +916,10 @@ class ImageCanvas(QWidget):
             self._update_cursor()
             event.accept()
             return
+        if event.button() == Qt.MouseButton.RightButton and self._tool == self.TOOL_SAM:
+            self.clear_sam_prompts()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.RightButton and self._tool in (
             self.TOOL_QUAD, self.TOOL_OBB, self.TOOL_KEYPOINT,
             self.TOOL_POLYGON, self.TOOL_BRUSH,
@@ -912,6 +964,16 @@ class ImageCanvas(QWidget):
             self._last_brush_pos = event.position()
             self._brushing = True
             self.update()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SAM:
+            if self._pixmap is None:
+                event.accept()
+                return
+            self._pressed = True
+            self._press_pos = event.position()
+            self._sam_drag_start = event.position()
+            self._sam_drag_rect = None
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SELECT:
@@ -1015,6 +1077,14 @@ class ImageCanvas(QWidget):
                 self.update()
             event.accept()
             return
+        if self._tool == self.TOOL_SAM and self._pressed and self._sam_drag_start is not None:
+            if (event.position() - self._sam_drag_start).manhattanLength() >= 6:
+                self._sam_drag_rect = QRectF(
+                    self._w2i(self._sam_drag_start), self._w2i(event.position())
+                ).normalized()
+                self.update()
+            event.accept()
+            return
         if self._tool == self.TOOL_POLYGON and self._poly_points:
             self._poly_hover = self._snap_point(
                 self._clamp_to_image(self._w2i(event.position()))
@@ -1048,6 +1118,38 @@ class ImageCanvas(QWidget):
             if result is not None:
                 ann, coords = result
                 self.sig_update_annotation.emit(ann, coords)
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == self.TOOL_SAM:
+            if self._pressed:
+                self._pressed = False
+                img = self._image_rect()
+                drag_rect = self._sam_drag_rect
+                start_pos = self._sam_drag_start
+                self._sam_drag_start = None
+                self._sam_drag_rect = None
+                if drag_rect is not None and img is not None:
+                    box = drag_rect.intersected(img)
+                    if box.width() >= 4.0 and box.height() >= 4.0:
+                        self._sam_box = box
+                        self._sam_points = []
+                        self.sig_sam_prompt_changed.emit()
+                    self.update()
+                    event.accept()
+                    return
+                if start_pos is not None and img is not None:
+                    pt = self._clamp_to_image(self._w2i(event.position()))
+                    if img.contains(pt):
+                        neg = bool(
+                            event.modifiers()
+                            & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                        )
+                        self._sam_points.append((pt, 0 if neg else 1))
+                        self._sam_box = None
+                        self.sig_sam_prompt_changed.emit()
+                        self.update()
+                event.accept()
+                return
+            event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._brushing:
             self._brushing = False
@@ -1153,6 +1255,7 @@ class ImageCanvas(QWidget):
                 Qt.Key.Key_P: self.TOOL_POLYGON,
                 Qt.Key.Key_B: self.TOOL_BRUSH,
                 Qt.Key.Key_E: self.TOOL_ERASER,
+                Qt.Key.Key_S: self.TOOL_SAM,
             }
             if key in hotkeys:
                 self.sig_tool_hotkey.emit(hotkeys[key])
@@ -1187,6 +1290,11 @@ class ImageCanvas(QWidget):
             self._brushing = False
             self._draw_rect = None
             self._draw_start = None
+            self._sam_points = []
+            self._sam_box = None
+            self._sam_drag_start = None
+            self._sam_drag_rect = None
+            self.sig_sam_prompt_changed.emit()
             self._reset_edit()
             self.update()
             event.accept()
@@ -1347,6 +1455,28 @@ class ImageCanvas(QWidget):
             else:
                 painter.drawPolyline(poly)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self._tool == self.TOOL_SAM:
+            if self._sam_drag_rect is not None:
+                painter.setPen(QPen(QColor("#2563EB"), 2.0 / self._scale, Qt.PenStyle.DashLine))
+                painter.setBrush(QColor(37, 99, 235, 40))
+                painter.drawRect(self._sam_drag_rect)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self._sam_box is not None:
+                painter.setPen(QPen(QColor("#16A34A"), 2.2 / self._scale, Qt.PenStyle.DashLine))
+                painter.setBrush(QColor(22, 163, 74, 34))
+                painter.drawRect(self._sam_box)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            r = 5.0 / self._scale
+            for pt, label in self._sam_points:
+                color = QColor("#16A34A") if label else QColor("#DC2626")
+                painter.setPen(QPen(QColor("#FFFFFF"), 1.4 / self._scale))
+                painter.setBrush(color)
+                painter.drawEllipse(pt, r, r)
+                painter.setPen(QPen(color, 1.4 / self._scale))
+                painter.drawLine(QPointF(pt.x() - r * 1.6, pt.y()), QPointF(pt.x() + r * 1.6, pt.y()))
+                if label:
+                    painter.drawLine(QPointF(pt.x(), pt.y() - r * 1.6), QPointF(pt.x(), pt.y() + r * 1.6))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.restore()
 
         # 提示栏（悬浮胶囊）
@@ -1365,6 +1495,8 @@ class ImageCanvas(QWidget):
                 "画笔：按住左键拖拽手绘区域 · 松开完成 · 右键/Esc 取消",
             self.TOOL_ERASER:
                 "橡皮擦：点击人工标注删除 · 滚轮缩放 · 中键平移",
+            self.TOOL_SAM:
+                "智能分割（SAM）：左键点选/拖框提示 · Ctrl/Shift+点为负样本 · 右键/Esc 清除 · 右侧点「生成多边形」",
             self.TOOL_SELECT:
                 "选择：拖动移动 · 拖控制点/顶点 · 双击边插点 · Alt+点删点 · Ctrl+D 复制 · Del 删除",
         }

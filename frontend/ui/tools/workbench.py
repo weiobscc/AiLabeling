@@ -114,6 +114,7 @@ _TOOL_SPECS: List[Dict[str, Any]] = [
     {"id": "polygon", "icon": "draw-polygon", "style": "solid", "tip": "多边形轮廓标注（实例分割）(P)"},
     {"id": "brush", "icon": "brush", "style": "", "icon_size": 20, "tip": "画笔：按住拖拽手绘区域 (B)"},
     {"id": "eraser", "icon": "eraser", "style": "", "icon_size": 20, "tip": "橡皮擦：点击删除选中标注 (E)"},
+    {"id": "sam", "icon": "wand-sparkles", "style": "", "icon_size": 20, "tip": "智能分割（SAM 辅助：点/框提示生成多边形）(S)"},
 ]
 
 
@@ -682,8 +683,11 @@ class AnnotationWorkbench(QWidget):
         sample = self.session.current()
         if sample is None or not hasattr(self.session, "update_annotation"):
             return
+        was_auto = getattr(annotation, "producer", "") != "manual"
         if self.session.update_annotation(sample, annotation, coords):
             self.ws.refresh_all()
+            if was_auto and hasattr(self.ws, "message"):
+                self.ws.message("已微调 AI 标注并转为人工标注", 1800)
 
     def _on_copy_annotation(self, annotation) -> None:
         sample = self.session.current()

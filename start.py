@@ -4,7 +4,7 @@
     python start.py                      # 启动后端(8100) + 桌面前端
     python start.py --port 8120          # 指定后端端口
     python start.py --check-env          # 只检查全部环境依赖
-    python start.py --install-env        # 一键安装缺失依赖（不含 CUDA）
+    python start.py --install-env        # 一键安装缺失依赖（cuda 自动按显卡检测安装 GPU/CPU torch）
     python start.py --install-env common ui others/yolo
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ def _cmd_install_env(names: Optional[List[str]]) -> int:
         targets = list(names)
     else:
         targets = [
-            item["name"] for item in environment_report() if not item["ok"] and item["name"] != "cuda"
+            item["name"] for item in environment_report() if not item["ok"]
         ]
     if not targets:
         print("没有需要安装的环境。")
@@ -136,7 +136,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--check-env", action="store_true", help="只检查环境依赖")
     parser.add_argument(
         "--install-env", nargs="*", metavar="ENV",
-        help="安装缺失依赖（不指定环境时安装除 cuda 外所有缺失环境）",
+        help="安装缺失依赖（不指定环境时安装所有缺失环境，cuda 自动按显卡检测选择 GPU/CPU torch）",
     )
     args = parser.parse_args(argv)
 

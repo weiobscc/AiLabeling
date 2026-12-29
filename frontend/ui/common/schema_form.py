@@ -99,7 +99,10 @@ class SchemaFormWidget(QWidget):
         if ptype == "combo":
             w = QComboBox()
             for opt in spec.get("options", []):
-                w.addItem(str(opt), opt)
+                if isinstance(opt, dict):
+                    w.addItem(str(opt.get("label", opt.get("value", ""))), opt.get("value"))
+                else:
+                    w.addItem(str(opt), opt)
             w.currentIndexChanged.connect(self._emit_changed)
             return w
         if ptype == "path":

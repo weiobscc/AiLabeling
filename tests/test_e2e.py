@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import http.server
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -112,19 +114,35 @@ def test_tools(s: State) -> None:
     r = s.get("/api/tools/registry")
     assert_status(r, 200)
     registry = r.json()
-    check("registry 包含 rect_label", "rect_label" in registry)
-    check("registry 包含 yolo_detect", "yolo_detect" in registry)
+    check("registry 包含 manual_label", "manual_label" in registry)
+    check("registry 包含 model_infer", "model_infer" in registry)
+    check("矩形/多边形独立节点已移除",
+          "rect_label" not in registry and "polygon_label" not in registry)
+    check("分散推理节点已移除",
+          not any(t in registry for t in (
+              "yolo_detect", "yolo_segment", "yolo_obb", "yolo_pose",
+              "yolo_classify", "paddleocr_detect",
+          )))
     check("registry 包含 export_yolo", "export_yolo" in registry)
 
-    r = s.get("/api/tools/rect_label")
+    r = s.get("/api/tools/manual_label")
     assert_status(r, 200)
     tool = r.json()
-    check("rect_label kind == annotate", tool.get("kind") == "annotate")
-    check("rect_label name 正确", tool.get("name") == "矩形框标注")
+    check("manual_label kind == annotate", tool.get("kind") == "annotate")
+    check("manual_label name 正确", tool.get("name") == "人工标注")
 
-    r = s.get("/api/tools/yolo_detect/kind")
+    r = s.get("/api/tools/model_infer/kind")
     assert_status(r, 200)
-    check("yolo_detect kind", r.json().get("kind") == "infer")
+    check("model_infer kind", r.json().get("kind") == "infer")
+
+    r = s.get("/api/tools/model_infer")
+    assert_status(r, 200)
+    infer_meta = r.json()
+    check("model_infer 携带任务模型目录",
+          infer_meta.get("name") == "模型推理"
+          and {"detect", "segment", "obb", "pose", "classify", "ocr"}
+          <= set((infer_meta.get("model_catalog") or {}).keys()),
+          str(infer_meta.get("model_catalog", {}).keys()))
 
 
 def test_project_crud(s: State) -> None:
@@ -152,12 +170,12 @@ def test_project_crud(s: State) -> None:
 
     r = s.put(f"/api/projects/{pid}", json={
         "name": "__e2e_renamed__",
-        "tools": ["rect_label", "yolo_detect", "export_yolo"],
+        "tools": ["manual_label", "model_infer", "export_yolo"],
     })
     assert_status(r, 200)
     updated = r.json()
     check("项目改名成功", updated["name"] == "__e2e_renamed__")
-    check("tool_ids 已保存", updated["tool_ids"] == ["rect_label", "yolo_detect", "export_yolo"])
+    check("tool_ids 已保存", updated["tool_ids"] == ["manual_label", "model_infer", "export_yolo"])
 
 
 def test_samples(s: State) -> None:
@@ -252,27 +270,212 @@ def test_annotations(s: State) -> None:
 
 
 def test_detection(s: State) -> None:
-    print("\n── 6. 检测推理 ──")
+    print("\n── 6. 模型推理 ──")
 
     r = s.post("/api/detection/run", json={
-        "tool_id": "yolo_detect",
+        "tool_id": "model_infer",
+        "node_id": "n1",
+        "task": "detect",
         "model": "yolov8n",
         "conf": 0.3,
         "sample_ids": s.sample_ids,
     })
     assert_status(r, 200)
     results = r.json()
-    check("检测返回结果数 == 样本数", len(results) == len(s.sample_ids),
+    check("推理返回结果数 == 样本数", len(results) == len(s.sample_ids),
           f"got {len(results)}")
 
     total = sum(rr["count"] for rr in results)
-    check("检测到标注框 > 0", total > 0, f"total boxes = {total}")
+    check("推理到标注框 > 0", total > 0, f"total boxes = {total}")
 
     r = s.get(f"/api/samples/{s.sample_ids[0]}/annotations?producer=auto")
     assert_status(r, 200)
     auto_anns = r.json()
     auto_count = sum(1 for a in auto_anns if a["producer"].startswith("auto:"))
     check("自动标注已入库", auto_count > 0, f"auto annotations = {auto_count}")
+
+    # 切换任务后 Mock 输出对应标注类型
+    task_expect = {
+        "segment": ("poly", 4),
+        "obb": ("obb", 4),
+        "pose": ("keypoint", 5),
+        "classify": ("cls", 0),
+        "ocr": ("ocr_quad", 4),
+    }
+    for task, (ann_type, min_len) in task_expect.items():
+        payload = {
+            "tool_id": "model_infer",
+            "node_id": f"task_{task}",
+            "task": task,
+            "conf": 0.1,
+            "sample_ids": [s.sample_ids[0]],
+        }
+        r = s.post("/api/detection/run", json=payload)
+        ok = r.status_code == 200
+        res = r.json()[0]["results"] if ok and r.json() else []
+        check(f"任务 {task} 输出 {ann_type}",
+              ok and len(res) > 0
+              and all(x.get("ann_type") == ann_type for x in res)
+              and (min_len == 0 or all(len(x.get("coords") or []) >= min_len for x in res)),
+              r.text[:200])
+        if task == "ocr":
+            check("OCR 任务输出文本与 text 标签",
+                  all(x.get("label") == "text" and x.get("text") for x in res),
+                  str(res[:1]))
+
+    r = s.post("/api/detection/run", json={
+        "tool_id": "model_infer", "node_id": "n1", "task": "no_such_task",
+        "conf": 0.3, "sample_ids": s.sample_ids,
+    })
+    check("未知推理任务返回 400", r.status_code == 400, r.text)
+
+
+def test_sam(s: State) -> None:
+    print("\n── 6.1 SAM 交互式辅助 ──")
+
+    r = s.get("/api/sam/models")
+    assert_status(r, 200)
+    data = r.json()
+    models = data.get("models") or []
+    root = str(data.get("model_root") or "")
+    check("模型目录为 backend/model_zoo",
+          root.replace("\\", "/").rstrip("/").endswith("backend/model_zoo"), root)
+    check("模型子目录存在",
+          all(os.path.isdir(os.path.join(root, n)) for n in ("sam", "yolo", "paddleocr")),
+          root)
+    check("SAM 模型目录仅含 SAM 2.1 系列",
+          {"sam2_tiny", "sam2_small", "sam2_base_plus", "sam2_large"}
+          <= {m.get("id") for m in models}
+          and "mobile_sam" not in {m.get("id") for m in models}
+          and "sam_vit_b" not in {m.get("id") for m in models},
+          str([m.get("id") for m in models]))
+
+    sid = s.sample_ids[0]
+    r = s.post("/api/sam/segment", json={
+        "sample_id": sid, "model": "sam2_tiny",
+        "points": [[200, 150, 1]], "box": None,
+    })
+    assert_status(r, 200)
+    seg = r.json()
+    check("点提示返回多边形",
+          len(seg.get("polygon") or []) >= 3 and seg.get("engine") == "mock",
+          str(seg)[:200])
+
+    r = s.post("/api/sam/segment", json={
+        "sample_id": sid, "model": "sam2_small",
+        "points": [], "box": [50, 60, 250, 200],
+    })
+    assert_status(r, 200)
+    seg2 = r.json()
+    poly = seg2.get("polygon") or []
+    check("框提示返回多边形且贴合提示框",
+          len(poly) >= 3
+          and all(50 <= p[0] <= 250 and 60 <= p[1] <= 200 for p in poly),
+          str(seg2)[:200])
+
+    r = s.post("/api/sam/segment", json={
+        "sample_id": sid, "model": "sam2_tiny", "points": [],
+    })
+    check("无提示返回 400", r.status_code == 400, r.text)
+
+    r = s.post("/api/sam/segment", json={
+        "sample_id": sid, "model": "no_such_model", "points": [[10, 10, 1]],
+    })
+    check("未知 SAM 模型返回 400", r.status_code == 400, r.text)
+
+
+def test_models(s: State) -> None:
+    print("\n── 6.2 模型下载中心 ──")
+    r = s.get("/api/models/catalog")
+    assert_status(r, 200)
+    cat = r.json()
+    root = str(cat.get("model_root") or "")
+    check("模型下载目录为 backend/model_zoo",
+          root.replace("\\", "/").rstrip("/").endswith("backend/model_zoo"), root)
+    source_ids = {x.get("id") for x in cat.get("sources") or []}
+    check("支持魔搭 / HuggingFace / 镜像 / 直链下载源",
+          {"modelscope", "huggingface", "hf_mirror", "url"} <= source_ids,
+          str(source_ids))
+    models = {m.get("id"): m for m in cat.get("models") or []}
+    check("模型目录包含 SAM 2.1 四个权重模型",
+          {"sam2_tiny", "sam2_small", "sam2_base_plus", "sam2_large"} <= set(models)
+          and "mobile_sam" not in models and "sam_vit_b" not in models,
+          str(list(models.keys())))
+    check("预置模型带魔搭与 HuggingFace 源信息",
+          all({"modelscope", "huggingface"} <= set((models.get(mid) or {}).get("sources", {}))
+              for mid in ("sam2_tiny", "sam2_small", "sam2_base_plus", "sam2_large")),
+          str({k: list((v.get("sources") or {}).keys()) for k, v in models.items()}))
+
+    payload = b"ailabeling-model-payload" * 1024
+    payload_dir = tempfile.mkdtemp(prefix="e2e_model_src_")
+    with open(os.path.join(payload_dir, "dummy.bin"), "wb") as fh:
+        fh.write(payload)
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=payload_dir, **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    target_file = os.path.join(root, "sam", "__e2e_model.bin")
+    try:
+        r = s.post("/api/models/download", json={
+            "source": "url", "url": f"http://127.0.0.1:{port}/dummy.bin",
+            "category": "sam", "filename": "__e2e_model.bin", "overwrite": True,
+        })
+        assert_status(r, 200)
+        job = r.json()
+        job_id = str(job.get("job_id") or "")
+        check("下载任务创建成功",
+              bool(job_id) and job.get("status") in ("pending", "running", "success"),
+              str(job))
+        final: dict = {}
+        for _ in range(200):
+            rr = s.get(f"/api/models/downloads/{job_id}")
+            if rr.status_code != 200:
+                break
+            final = rr.json()
+            if final.get("status") in ("success", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        file_ok = False
+        if os.path.isfile(target_file):
+            with open(target_file, "rb") as fh:
+                file_ok = fh.read() == payload
+        check("下载任务完成并流式落盘",
+              final.get("status") == "success"
+              and float(final.get("progress") or 0) >= 99.9
+              and file_ok, str(final))
+
+        r = s.post("/api/models/download", json={
+            "source": "url", "url": f"http://127.0.0.1:{port}/dummy.bin",
+            "category": "sam", "filename": "__e2e_model.bin", "overwrite": False,
+        })
+        check("已存在模型未覆盖时拒绝下载", r.status_code == 400, r.text)
+        r = s.post("/api/models/download", json={
+            "source": "modelscope", "model_id": "no_such_model",
+        })
+        check("未知模型返回 400", r.status_code == 400, r.text)
+        r = s.post("/api/models/download", json={"source": "url", "url": ""})
+        check("缺少直链返回 400", r.status_code == 400, r.text)
+        r = s.delete("/api/models/file", params={
+            "category": "sam", "filename": "__e2e_model.bin",
+        })
+        check("删除本地模型文件",
+              r.status_code == 200 and not os.path.exists(target_file), r.text)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        shutil.rmtree(payload_dir, ignore_errors=True)
+        try:
+            if os.path.exists(target_file):
+                os.remove(target_file)
+        except OSError:
+            pass
 
 
 def test_export(s: State) -> None:
@@ -378,6 +581,8 @@ def run_tests(server_proc: subprocess.Popen) -> None:
         test_samples(s)
         test_annotations(s)
         test_detection(s)
+        test_sam(s)
+        test_models(s)
         test_export(s)
         test_cleanup(s)
     except Exception as exc:

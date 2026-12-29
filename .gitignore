@@ -5,3 +5,16 @@ backend/data/*.db
 backend/data/*.db-journal
 backend/data/*.db-wal
 backend/data/*.db-shm
+
+# 统一模型仓库：仅保留目录与占位文件，模型权重不入库
+backend/model_zoo/*
+!backend/model_zoo/.gitkeep
+!backend/model_zoo/sam/
+!backend/model_zoo/yolo/
+!backend/model_zoo/paddleocr/
+backend/model_zoo/sam/*
+!backend/model_zoo/sam/.gitkeep
+backend/model_zoo/yolo/*
+!backend/model_zoo/yolo/.gitkeep
+backend/model_zoo/paddleocr/*
+!backend/model_zoo/paddleocr/.gitkeep

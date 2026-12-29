@@ -164,23 +164,72 @@ class ApiClient:
     # ================================================================== #
     def run_detection(
         self,
-        tool_id: str,
-        model: str,
-        conf: float,
-        sample_ids: List[int],
+        tool_id: str = "model_infer",
+        node_id: str = "",
+        task: str = "detect",
+        model: str = "",
+        conf: float = 0.45,
+        iou: float = 0.5,
+        sample_ids: Optional[List[int]] = None,
     ) -> list:
         return self._post("/api/detection/run", {
             "tool_id": tool_id,
+            "node_id": node_id,
+            "task": task,
             "model": model,
             "conf": conf,
-            "sample_ids": sample_ids,
+            "iou": iou,
+            "sample_ids": sample_ids or [],
         })
 
-    def clear_detection(self, sample_id: int, producer: str = "auto:yolo_detect") -> dict:
+    def clear_detection(self, sample_id: int, producer: str = "auto:model_infer:default:") -> dict:
         return self._post("/api/detection/clear", params={
             "sample_id": sample_id,
             "producer": producer,
         })
+
+    # ================================================================== #
+    # SAM 交互式辅助分割
+    # ================================================================== #
+    def list_sam_models(self) -> dict:
+        return self._get("/api/sam/models")
+
+    def sam_segment(
+        self,
+        sample_id: int,
+        model: str = "sam2_tiny",
+        points: Optional[List[List[float]]] = None,
+        box: Optional[List[float]] = None,
+    ) -> dict:
+        return self._post("/api/sam/segment", {
+            "sample_id": sample_id,
+            "model": model,
+            "points": points or [],
+            "box": box,
+        })
+
+    # ================================================================== #
+    # 统一模型下载中心
+    # ================================================================== #
+    def get_model_catalog(self) -> dict:
+        return self._get("/api/models/catalog")
+
+    def start_model_download(self, payload: dict) -> dict:
+        return self._post("/api/models/download", payload)
+
+    def list_model_downloads(self, limit: int = 50) -> list:
+        return self._get("/api/models/downloads", limit=limit)
+
+    def get_model_download(self, job_id: str) -> dict:
+        return self._get(f"/api/models/downloads/{job_id}")
+
+    def cancel_model_download(self, job_id: str) -> dict:
+        return self._post(f"/api/models/downloads/{job_id}/cancel")
+
+    def delete_model_file(self, category: str, filename: str) -> dict:
+        return self._delete(
+            "/api/models/file", category=category, filename=filename
+        )
 
     # ================================================================== #
     # 预处理

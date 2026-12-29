@@ -9,7 +9,7 @@ AiLabeling 是一个**前后端分离**的通用图片标注、预处理与训�
 - **后端**：FastAPI REST API + SQLAlchemy + SQLite（`backend/data/ailabeling.db`，启动时自动创建/迁移，不纳入 Git）
 - **前端**：PyQt6 桌面客户端
 - **通信**：HTTP（httpx，`trust_env=False`），默认地址 `http://127.0.0.1:8100`
-- **依赖环境**：`envmanger/` 按环境隔离 `site-packages/`，Python 3.14 直接运行，无需 `.venv`
+- **依赖环境**：`envmanger/` 按环境隔离 `site-packages/`，Python 3.14 直接运行，无需 `.venv`；工具环境通过 `# envmanger: shared-runtime` 复用 `cuda` 共享环境（自动检测 NVIDIA 显卡：有卡装 GPU 版 torch、无卡装 CPU 版），不重复安装 torch/torchvision
 
 ---
 
@@ -28,7 +28,9 @@ AiLabeling/
 │   │   ├── projects.py                   # 项目 CRUD、标签与统计、pipeline、项目目录删除、模板创建
 │   │   ├── samples.py                    # 轻量样本索引/批量详情、标注增删与幂等批量同步
 │   │   ├── preprocess.py                 # 传统预处理执行
-│   │   ├── detection.py                  # YOLO / PaddleOCR 推理（当前 Mock 引擎）
+│   │   ├── detection.py                  # 统一模型推理（model_infer，Mock 按任务输出对应类型）
+│   │   ├── sam.py                        # SAM 交互式辅助分割（模型目录 + 点/框提示生成多边形）
+│   │   ├── models.py                     # 统一模型下载中心（魔搭 / HuggingFace / 镜像 / 直链）
 │   │   ├── export.py                     # 数据集导出路由、PaddleOCR 导出、数据集扫描
 │   │   ├── imports.py                    # 标准格式数据集导入（VOC/YOLO/COCO/PaddleOCR）
 │   │   ├── jobs.py                       # 训练池任务列表/创建/取消
@@ -40,7 +42,14 @@ AiLabeling/
 │   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链
 │   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射、校验报告
 │   │   ├── dataset_import.py             # ★ 标准标注格式导入、标签映射、去重
+│   │   ├── model_store.py                # ★ 统一模型仓库 backend/model_zoo/ 目录管理
+│   │   ├── model_hub.py                  # ★ 模型下载中心（魔搭/HuggingFace/镜像/直链，进度/取消）
+│   │   ├── sam_service.py                # SAM 交互式辅助分割（当前 Mock，模型目录 sam/）
 │   │   └── job_service.py                # 单 worker 训练队列
+│   ├── model_zoo/                        # 统一模型权重目录（.gitignore 忽略权重文件）
+│   │   ├── sam/                          # SAM 2.1 权重（Tiny / Small / Base+ / Large）
+│   │   ├── yolo/                         # YOLO 预训练权重
+│   │   └── paddleocr/                    # PaddleOCR 权重
 │   └── data/
 │       └── ailabeling.db                 # 本地 SQLite 运行数据（.gitignore，启动自动创建/迁移）
 │
@@ -66,35 +75,36 @@ AiLabeling/
 │       │   ├── tool_flow_view.py         # 流程节点视图（实例级节点）
 │       │   ├── tool_base_window.py       # 依赖说明页
 │       │   ├── schema_form.py            # schema 驱动参数表单
+│       │   ├── model_download_dialog.py  # 模型下载中心（魔搭/HuggingFace/镜像/直链，进度/取消/删除）
 │       │   └── fa_icons.py               # Font Awesome 7 本地 SVG 图标加载
 │       └── tools/
 │           ├── image_canvas.py           # 自绘画布：缩放/平移/矩形/四点框/多边形/画笔/橡皮擦
 │           ├── sample_strip.py           # 分页懒加载缩略图条（共享缓存）
 │           ├── view_common.py            # overlay 构建、颜色、摘要
 │           ├── workbench.py              # ★ 标注工作台基类（公共工具栏 + 右侧停靠面板）
-│           ├── annotate_page.py          # 矩形/多边形/画笔标注页
+│           ├── annotate_page.py          # 统一人工标注页（画布工具条切换各类标注）
 │           ├── ocr_annotate_page.py      # OCR 四点框 + 文本标注页
-│           ├── detect_page.py            # 推理页（含手工修补标注）
+│           ├── detect_page.py            # 统一模型推理页（任务/模型下拉，仅运行/清除/查看 AI 结果）
 │           ├── preprocess_page.py        # 预处理参数与派生图预览
 │           ├── export_page.py            # 数据集导出页
 │           └── train_page.py             # 训练池页面
 │
 ├── envmanger/                            # 依赖环境管理
-│   ├── envmanger.py                      # 解析/检查/安装/激活环境
+│   ├── envmanger.py                      # 解析/检查/安装/激活环境（含共享 torch 运行时机制）
 │   ├── common/                           # 后端公共依赖
 │   ├── ui/                               # PyQt6 界面依赖
-│   ├── cuda/                             # GPU 依赖（按需安装）
-│   └── others/                           # yolo / paddleocr 专属依赖
+│   ├── cuda/                             # 共享 Torch 运行时（检测 N 卡装 GPU 版，否则 CPU 版；工具环境复用）
+│   └── others/                           # yolo（shared-runtime）/ paddleocr / models（模型下载环境）
 │
 ├── tests/
-│   ├── test_e2e.py                       # 端到端 API 测试（68 条）
-│   ├── test_new_features.py              # 新功能测试（56 条）
+│   ├── test_e2e.py                       # 端到端 API 测试（101 条）
+│   ├── test_new_features.py              # 新功能测试（57 条）
 │   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
-│   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑测试（35 条）
+│   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑/AI 微调测试（49 条）
 │   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
-│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制测试（10 条）
-│   └── test_p4_prepare.py                # P4 envmanger 报告、模板 API、首页环境面板测试（16 条）
+│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助测试（22 条）
+│   └── test_p4_prepare.py                # P4 envmanger 报告、共享 torch 机制、模板 API、首页环境面板与模型下载对话框测试（34 条）
 │
 ├── start.py / start.bat / start.sh       # 统一启动脚本（检查/安装环境 + 启动后端与桌面前端）
 │
@@ -211,7 +221,14 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | 方法 | 路由 | 说明 |
 |------|------|------|
 | POST | `/api/preprocess/run` | 单节点预处理，生成派生图并返回变换参数 |
-| POST | `/api/detection/run` | YOLO / PaddleOCR 推理（当前 Mock） |
+| POST | `/api/detection/run` | 统一模型推理（`tool_id/node_id/task/model/conf/iou`；Mock 按任务输出 rect/poly/obb/keypoint/cls/ocr_quad，结果按 `auto:<tool_id>:<node_id>` 归属） |
+| GET | `/api/sam/models` | SAM 2.1 模型目录（`sam2_tiny / sam2_small / sam2_base_plus / sam2_large`，返回权重目录 `backend/model_zoo/sam/` 与安装状态） |
+| POST | `/api/sam/segment` | SAM 交互式辅助分割：按点提示（`[x,y,label]`，1 正/0 负）或框提示 `[x1,y1,x2,y2]` 返回多边形（当前 Mock） |
+| GET | `/api/models/catalog` | 统一模型目录（预置 SAM 模型、魔搭/HuggingFace/镜像/直链源信息、本地安装状态） |
+| POST | `/api/models/download` | 启动模型下载任务（`model_id` 或自定义 `source/repo/file/url/category/filename/overwrite`），后台流式落盘到 `backend/model_zoo/` |
+| GET | `/api/models/downloads` / `/api/models/downloads/{job_id}` | 下载任务列表 / 进度状态（`pending/running/success/failed/cancelled`、progress、downloaded/total） |
+| POST | `/api/models/downloads/{job_id}/cancel` | 取消下载任务 |
+| DELETE | `/api/models/file?category=&filename=` | 删除本地模型文件 |
 
 ### 5.5 导出 / 数据集
 
@@ -305,7 +322,7 @@ coco_det|coco_seg/
 
 ### 7.1 主窗口布局
 
-- 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 删除项目」左右按钮，右侧为「环境准备」面板（各环境依赖就绪状态、重新检查、勾选后一键安装缺失依赖，CUDA 默认不勾选）；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；
+- 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 删除项目」左右按钮，右侧为「环境准备」面板（各环境依赖就绪状态、重新检查、勾选后一键安装缺失依赖，CUDA 默认不勾选；「模型下载」打开模型下载中心对话框，可从魔搭 ModelScope / HuggingFace / 镜像 / 官方直链一键下载模型到 `backend/model_zoo/`，显示列表/状态/进度并支持取消/删除）；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；
 - 新建项目对话框：输入项目名称并选择项目/流程模板（空白、YOLO 检测/分割/OBB/姿态/分类、OCR），创建时由后端带出任务类型、标签与流程节点；
 - 菜单栏最前面的「主页」可随时保存待同步数据并返回启动首页；菜单栏不再单独提供「项目管理」菜单；
 - 打开项目后切换为工作区，左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、流程节点视图；启动首页时隐藏该 Dock；
@@ -320,6 +337,8 @@ coco_det|coco_seg/
 - **右侧停靠面板**：`标签管理` 公共 Tab（非标注工具及 OCR 文本标注可隐藏）+ 各工具专属 Tab；整体可收起/展开，宽度按布局挤压画布；
 - **OCR 文本标注**：只有单一「文本」输入项（文本即标注内容），不维护类别标签；页面隐藏标签管理 Tab，标注列表与画布角标直接显示文本；四点框点选完成后先计算四点最小面积外接旋转矩形，以旋转矩形四角作为标注坐标显示并保存；随后自动在标注框标签位置打开内联输入框，Enter/失焦提交并同步，Esc 取消；选择或四点框模式下点击已有 OCR 标签可再次编辑；右侧文本列表可点击选中/再次点击取消，选中项文本作为新画四点框的内联默认文本（未选中时为空），且「选择」工具下画布只显示选中文本的标注（未选中显示全部）；OCR 标注不计入项目标签列表、标签统计与标签过滤；
 - **标签筛选视图**：人工标注页右侧类别列表同样支持点击选中/再次点击取消；「选择」工具下只显示选中类别的标注，未选中或切换绘制工具时显示全部；
+- **AI 预标注微调**：人工标注页与 OCR 标注页中 AI 标注（`auto:*`）解锁为可直接编辑：选择模式拖动/缩放/拖顶点/Alt 删顶点/双击边插点、OCR 标签内联改文本、橡皮擦或双击/Delete 删除、Ctrl+D 复制；首次修改（或删除）即转为人工标注（保留 `ann_id`，`producer=manual`、`locked=false`，进入撤销栈与批量同步，撤销可恢复 auto）；另提供「采纳本张 AI / 采纳全部 AI」按钮把未改动的 AI 标注批量转为人工；模型推理页仍只读展示 AI 结果；
+- **SAM 交互式辅助**：人工标注页工具条新增「智能分割（SAM）」工具（`wand-sparkles` 图标，快捷键 `S`），画布左键点选正样本 / Ctrl 或 Shift 点为负样本 / 拖框提示，右键或 Esc 清除提示（显示绿正点、红负点与提示框）；右侧新增「AI 辅助」Tab，含模型下拉（SAM 2.1 Tiny / Small / Base+ / Large）、提示状态、「生成多边形」「清除提示」「用 SAM 精修选中」及「下载模型…」（打开模型下载中心）；生成结果写入人工多边形（走撤销/同步），精修可把选中矩形/多边形等替换为贴合轮廓的 manual 多边形；模型权重统一放 `backend/model_zoo/sam/`，未安装时使用 Mock；
 - **画布行为**：面板折叠/展开、窗口缩放时图片保持居中；自动适应状态重新适配，手动缩放状态保持倍率居中；同路径刷新不重解码并保留缩放。
 
 ### 7.3 图片切换与绘制性能
@@ -342,8 +361,8 @@ coco_det|coco_seg/
 |------|------|---------|
 | `source` | 数据源 | image_loader |
 | `preprocess` | 传统预处理 | preprocess_resize/rotate/gray/denoise/brightness |
-| `annotate` | 人工标注 | rect_label, polygon_label, ocr_label |
-| `infer` | AI 推理 | yolo_detect, yolo_segment, paddleocr_detect |
+| `annotate` | 人工标注 | manual_label（统一人工标注：矩形/多边形/画笔/OBB/关键点/分类）, ocr_label |
+| `infer` | AI 推理 | model_infer（统一模型推理：任务类型 + 模型下拉；Mock 按任务输出对应类型标注） |
 | `export` | 数据集导出 | export_yolo, export_paddleocr |
 | `train` | 训练 | train_yolo, train_paddleocr |
 
@@ -359,13 +378,17 @@ python -m envmanger list
 python -m envmanger status              # 检查全部环境依赖（含缺失列表）
 python -m envmanger check common ui
 python -m envmanger install common ui
-python -m envmanger install others/yolo
-python -m envmanger install all          # 一键安装除 cuda 外的缺失环境
+python -m envmanger install cuda              # 共享 Torch 运行时（自动检测 N 卡：GPU 版 / CPU 版）
+python -m envmanger install others/yolo       # 自动复用 cuda 共享 torch，不重复安装
+python -m envmanger install others/models    # 可选：HuggingFace / ModelScope SDK（下载中心本身用 common httpx）
+python -m envmanger install all          # 一键安装全部缺失环境（cuda 自动选择 GPU/CPU torch）
 python start.py --check-env              # 统一启动脚本：检查环境
-python start.py --install-env            # 统一启动脚本：一键安装除 cuda 外缺失依赖
+python start.py --install-env            # 统一启动脚本：一键安装全部缺失依赖
 ```
 
-每个环境独立 `site-packages/`，由 `envmanger` 注入 `sys.path`；缺失依赖默认自动安装（`ENVMANGER_AUTO_INSTALL=0` 可关闭）。启动首页右侧环境面板同样基于 `environment_report()` 展示状态并可勾选一键安装（后台线程执行，不阻塞界面）。
+每个环境独立 `site-packages/`，由 `envmanger` 注入 `sys.path`；缺失依赖默认自动安装（`ENVMANGER_AUTO_INSTALL=0` 可关闭）。启动首页右侧环境面板同样基于 `environment_report()` 展示状态并可勾选一键安装（后台线程执行，不阻塞界面）；cuda 环境状态会显示当前检测到的 GPU/CPU 版本。
+
+**共享 torch 运行时**：`others/yolo` 等工具环境的 `requirements.txt` 首行声明 `# envmanger: shared-runtime`。安装时先以 `--no-deps` 安装工具包再自动补齐非共享传递依赖（跳过 `torch/torchvision/torchaudio`），这些共享包统一装到 `cuda` 环境。`cuda` 环境安装前会检测本机 NVIDIA 显卡：检测到则使用 `requirements.txt`（CUDA GPU 版），否则使用 `requirements-cpu.txt`（CPU 版）；`torch`/`pytorch` 等别名映射到 `cuda`。`ensure_environment(["others/yolo"])` / `activate_environment` 会自动把 `cuda` 环境放到工具环境前面的 `sys.path` 位置。
 
 ### 9.2 统一启动（推荐）
 
@@ -411,7 +434,8 @@ python tests\test_p4_prepare.py
 步骤2: 选择/新建项目（项目目录含 images/derived/annotations/datasets/runs/models）
 步骤3: 左侧搭建流程：加载图片 → 预处理 → 标注 → 推理 → 导出 → 训练
 步骤4: 在标注页标注矩形/多边形/画笔/OCR 四点框，右侧管理标签与类别
-步骤5: 可选：执行预处理生成派生图预览；执行 Mock 推理生成 AI 预标注
+步骤5: 可选：执行预处理生成派生图预览；添加「模型推理」节点，下拉选择任务
+       （检测/分割/OBB/姿态/分类/OCR）与模型，执行 Mock 推理生成对应类型 AI 预标注
 步骤6: 打开导出节点，选择格式（YOLO/COCO、检测/分割）、图片来源（原图/预处理后）、
         val/test 比例与 seed → 生成数据集到 输出目录/<格式>/ 
 步骤7: 训练页选择数据集加入训练池，后端 JobWorker 顺序执行

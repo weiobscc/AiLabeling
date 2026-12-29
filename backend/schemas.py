@@ -188,15 +188,18 @@ class PreprocessResponse(BaseModel):
 # 检测
 # ---------------------------------------------------------------------- #
 class DetectionRequest(BaseModel):
-    tool_id: str = "yolo_detect"
-    model: str = "yolov8n"
+    tool_id: str = "model_infer"
+    node_id: str = ""
+    task: str = "detect"
+    model: str = ""
     conf: float = 0.45
+    iou: float = 0.5
     sample_ids: Optional[List[int]] = None
 
 
 class DetectionResult(BaseModel):
     label: str
-    bbox: List[float]
+    bbox: List[float] = []
     confidence: float
     coords: Optional[List[Any]] = None
     ann_type: str = "rect"
@@ -207,6 +210,42 @@ class DetectionResponse(BaseModel):
     sample_id: int
     results: List[DetectionResult] = []
     count: int = 0
+
+
+# ---------------------------------------------------------------------- #
+# SAM 交互式辅助标注
+# ---------------------------------------------------------------------- #
+class SamSegmentRequest(BaseModel):
+    sample_id: int
+    model: str = "sam2_tiny"
+    # 每个点为 [x, y, label]，label=1 正点 / 0 负点
+    points: List[List[float]] = []
+    # 可选框提示 [x1, y1, x2, y2]
+    box: Optional[List[float]] = None
+
+
+class SamSegmentResponse(BaseModel):
+    polygon: List[List[float]] = []
+    bbox: List[float] = []
+    confidence: float = 0.0
+    model: str = ""
+    engine: str = "mock"
+
+
+# ---------------------------------------------------------------------- #
+# 统一模型下载中心
+# ---------------------------------------------------------------------- #
+class ModelDownloadRequest(BaseModel):
+    model_id: str = ""
+    source: str = "modelscope"  # modelscope / huggingface / hf_mirror / url
+    repo: str = ""
+    file: str = ""
+    url: str = ""
+    category: str = "sam"
+    filename: str = ""
+    overwrite: bool = False
+    token: str = ""
+    endpoint: str = ""
 
 
 # ---------------------------------------------------------------------- #

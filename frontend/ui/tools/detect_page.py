@@ -1,12 +1,14 @@
-"""目标检测推理页（yolo_detect，当前 Mock 引擎），基于工作台基类。
+"""模型推理页（model_infer，当前 Mock 引擎），基于工作台基类。
 
-    - 对单张 / 全部样本运行检测，结果写入对应样本的
-      ``auto:yolo_detect:mock`` 标注（红色叠加显示）
-    - 只覆盖本工具自己的 auto 结果，不动人工标注
-    - 参数（模型 / 置信度）与注册表 yolo_detect 保持一致
+    - 统一承载所有模型推理任务：下拉选择任务（目标检测 / 实例分割 / 旋转框 /
+      姿态关键点 / 图像分类 / OCR文本识别）与对应模型
+    - 对单张 / 全部样本运行推理，结果写入 ``auto:model_infer:<node_id>:<task>:mock``
+      标注（红色叠加显示）
+    - 只覆盖本节点自己的 auto 结果，不动人工标注
+    - Mock 输出类型随所选任务变化（rect / poly / obb / keypoint / cls / ocr_quad）
 
-Mock 结果基于图像路径 + 模型名做确定性生成：重跑同一张图结果一致，
-便于演示「人工标注与 AI 预标注并存」而不会因重跑漂移。
+Mock 结果基于图像路径 + 模型名 + 任务做确定性生成：重跑同一张图结果一致，
+便于演示「模型预测 + 人工标注」并存而不会因重跑漂移。
 """
 from __future__ import annotations
 
@@ -25,8 +27,8 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.api_client import get_api_client
-from frontend.tools_registry import get_tool
-from frontend.schema import PRODUCER_MANUAL, Sample
+from frontend.tools_registry import get_tool, inference_catalog
+from frontend.schema import Sample
 from frontend.ui.common.fa_icons import fa_icon
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, sample_summary
@@ -56,25 +58,21 @@ QPushButton:pressed { background: #BFDBFE; }
 QPushButton:disabled { background: #F1F5F9; color: #94A3B8; border-color: #E2E8F0; }
 """
 
-# 本工具写入样本的 auto 前缀（清除/刷新时使用，人工标注不受影响）
-AUTO_PREFIX = "auto:yolo_detect"
-
 
 class DetectPage(AnnotationWorkbench):
-    """目标检测推理页。"""
+    """统一模型推理页（仅负责运行/查看/清除 AI 结果，人工标注统一在人工标注页）。"""
 
-    enabled_tool_ids = frozenset({
-        "select", "rect", "obb", "keypoint", "cls", "polygon", "brush", "eraser",
-    })
+    enabled_tool_ids = frozenset({"select"})
     default_active_tool = "select"
 
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)
         self._node_id = ""
-        self._tool_id = "yolo_detect"
-        self._auto_prefix = "auto:yolo_detect"
+        self._tool_id = "model_infer"
+        self._auto_prefix = "auto:model_infer:default:"
         self._loading_node = False
-        self._labels_sig = None
+        self._meta = get_tool(self._tool_id)
+        self._catalog = self._meta.get("model_catalog") or inference_catalog()
         self._build_content()
         self.populate_param_panel(self.param_body)
         self.refresh()
@@ -83,92 +81,113 @@ class DetectPage(AnnotationWorkbench):
     # 中央内容
     # ------------------------------------------------------------------ #
     def _build_content(self) -> None:
-        meta = get_tool(self._tool_id)
-        params = meta.get("params", [])
-        models = []
-        conf_default = 0.45
-        for p in params:
-            if p["key"] == "model":
-                models = list(p.get("options") or [p.get("default")])
-            if p["key"] == "conf":
-                conf_default = p.get("default", 0.45)
-        models = models or ["yolov8n"]
-
         lay = self.content_lay
+        self._loading_node = True
+        try:
+            self.title = QLabel("模型推理（Mock 引擎 · 数据流演示）")
+            self.title.setStyleSheet(
+                "font-size: 14px; font-weight: 700; color: #0F172A;"
+            )
+            self.title.setToolTip(
+                "统一模型推理预标注（当前 Mock）：按任务与模型生成候选标注供人工参考/修改"
+            )
 
-        self.title = QLabel("目标检测（Mock 引擎 · 数据流演示）")
-        self.title.setStyleSheet(
-            "font-size: 14px; font-weight: 700; color: #0F172A;"
-        )
-        self.title.setToolTip("AI 推理预标注（当前 Mock）：生成候选框供人工参考/修改")
+            bar = QHBoxLayout()
+            bar.setSpacing(8)
+            bar.addWidget(self.title)
+            bar.addStretch()
+            _lbl = "font-size: 12px; color: #475569;"
 
-        bar = QHBoxLayout()
-        bar.setSpacing(8)
-        bar.addWidget(self.title)
-        bar.addStretch()
-        _lbl = "font-size: 12px; color: #475569;"
-        lbl_model = QLabel("模型：")
-        lbl_model.setStyleSheet(_lbl)
-        bar.addWidget(lbl_model)
-        self.model_combo = QComboBox()
-        for m in models:
-            self.model_combo.addItem(f"{m}（模拟）")
-        bar.addWidget(self.model_combo)
-        lbl_conf = QLabel("置信度：")
-        lbl_conf.setStyleSheet(_lbl)
-        bar.addWidget(lbl_conf)
-        self.conf_spin = QDoubleSpinBox()
-        self.conf_spin.setRange(0.0, 0.99)
-        self.conf_spin.setSingleStep(0.05)
-        self.conf_spin.setValue(float(conf_default))
-        bar.addWidget(self.conf_spin)
-        lay.addLayout(bar)
+            bar.addWidget(self._field_label("任务：", _lbl))
+            self.task_combo = QComboBox()
+            self.task_combo.setMinimumWidth(110)
+            self._populate_tasks()
+            bar.addWidget(self.task_combo)
 
-        # 动作条
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.btn_one = QPushButton("检测当前图")
-        self.btn_all = QPushButton("检测全部图片")
-        self.btn_clear = QPushButton("清除本工具结果")
-        self.btn_one.setStyleSheet(_RUN_BTN)
-        self.btn_one.setIcon(fa_icon("scan-search", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
-        self.btn_all.setStyleSheet(_SOFT_BTN)
-        self.btn_all.setIcon(fa_icon("play", normal="#1D4ED8", active="#1E40AF", on="#1D4ED8", size=14))
-        self.btn_clear.setStyleSheet(_BTN)
-        self.btn_clear.setIcon(fa_icon("trash", size=14))
-        for b in (self.btn_one, self.btn_all, self.btn_clear):
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-        actions.addWidget(self.btn_one)
-        actions.addWidget(self.btn_all)
-        actions.addWidget(self.btn_clear)
+            bar.addWidget(self._field_label("模型：", _lbl))
+            self.model_combo = QComboBox()
+            self.model_combo.setMinimumWidth(120)
+            self._populate_models(self._task_key())
+            bar.addWidget(self.model_combo)
 
-        self.show_manual = QCheckBox("显示人工标注")
-        self.show_manual.setChecked(True)
-        self.show_manual.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
-        actions.addWidget(self.show_manual)
-        actions.addStretch()
-        lay.addLayout(actions)
+            bar.addWidget(self._field_label("置信度：", _lbl))
+            self.conf_spin = QDoubleSpinBox()
+            self.conf_spin.setRange(0.0, 0.99)
+            self.conf_spin.setSingleStep(0.05)
+            self.conf_spin.setValue(0.45)
+            bar.addWidget(self.conf_spin)
 
-        # 画布（预览检测结果）
+            bar.addWidget(self._field_label("IoU：", _lbl))
+            self.iou_spin = QDoubleSpinBox()
+            self.iou_spin.setRange(0.0, 0.99)
+            self.iou_spin.setSingleStep(0.05)
+            self.iou_spin.setValue(0.5)
+            bar.addWidget(self.iou_spin)
+            lay.addLayout(bar)
+
+            # 动作条
+            actions = QHBoxLayout()
+            actions.setSpacing(8)
+            self.btn_one = QPushButton("推理当前图")
+            self.btn_all = QPushButton("推理全部图片")
+            self.btn_clear = QPushButton("清除本节点结果")
+            self.btn_one.setStyleSheet(_RUN_BTN)
+            self.btn_one.setIcon(fa_icon("scan-search", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
+            self.btn_all.setStyleSheet(_SOFT_BTN)
+            self.btn_all.setIcon(fa_icon("play", normal="#1D4ED8", active="#1E40AF", on="#1D4ED8", size=14))
+            self.btn_clear.setStyleSheet(_BTN)
+            self.btn_clear.setIcon(fa_icon("trash", size=14))
+            for b in (self.btn_one, self.btn_all, self.btn_clear):
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+            actions.addWidget(self.btn_one)
+            actions.addWidget(self.btn_all)
+            actions.addWidget(self.btn_clear)
+
+            self.show_manual = QCheckBox("显示人工标注")
+            self.show_manual.setChecked(True)
+            self.show_manual.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
+            actions.addWidget(self.show_manual)
+            actions.addStretch()
+            lay.addLayout(actions)
+        finally:
+            self._loading_node = False
+
+        # 画布（预览推理结果）
         self.canvas = ImageCanvas()
         self.set_canvas(self.canvas)
         lay.addWidget(self.canvas, 1)
 
+        self.task_combo.currentIndexChanged.connect(self._on_task_changed)
         self.model_combo.currentIndexChanged.connect(self._on_param_changed)
         self.conf_spin.valueChanged.connect(self._on_param_changed)
+        self.iou_spin.valueChanged.connect(self._on_param_changed)
 
         # 接线
-        self.canvas.set_label_provider(self._current_label)
-        self.canvas.sig_new_box.connect(self._on_new_box)
-        self.canvas.sig_new_poly.connect(self._on_new_poly)
-        self.canvas.sig_new_obb.connect(self._on_new_obb)
-        self.canvas.sig_new_keypoint.connect(self._on_new_keypoint)
-        self.canvas.sig_new_cls.connect(self._on_new_cls)
-        self.canvas.sig_delete_annotation.connect(self._on_delete)
         self.btn_one.clicked.connect(self.run_current)
         self.btn_all.clicked.connect(self.run_all)
         self.btn_clear.clicked.connect(self.clear_all)
         self.show_manual.toggled.connect(self.refresh)
+        self._update_title()
+
+    @staticmethod
+    def _field_label(text: str, style: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(style)
+        return lbl
+
+    def _populate_tasks(self) -> None:
+        self.task_combo.clear()
+        for task, spec in self._catalog.items():
+            self.task_combo.addItem(str(spec.get("label", task)), task)
+
+    def _populate_models(self, task: str) -> None:
+        spec = self._catalog.get(task) or {}
+        models = list(spec.get("models") or [])
+        self.model_combo.clear()
+        for m in models:
+            self.model_combo.addItem(str(m), str(m))
+        if models:
+            self.model_combo.setCurrentIndex(0)
 
     # ------------------------------------------------------------------ #
     # 右侧参数面板（共享「标签管理」Tab + 本页「说明」Tab）
@@ -187,20 +206,9 @@ class DetectPage(AnnotationWorkbench):
         )
         lay.addWidget(self.sample_info)
 
-        lb_row = QHBoxLayout()
-        lb_row.setSpacing(6)
-        lb_title = QLabel("标注类别：")
-        lb_title.setStyleSheet("font-size: 12px; color: #475569;")
-        lb_row.addWidget(lb_title)
-        self.label_combo = QComboBox()
-        self.label_combo.setEditable(True)
-        self.label_combo.setMinimumWidth(110)
-        self.label_combo.setToolTip("手工绘制矩形/画笔时使用的类别")
-        lb_row.addWidget(self.label_combo, 1)
-        lay.addLayout(lb_row)
-
         self.detect_note = QLabel(
-            "检测结果按“auto:yolo_detect”写入样本，红色叠加显示，仅供人工参考。"
+            "推理结果按本节点 auto 标识（auto:model_infer:<节点>）写入样本，"
+            "红色叠加显示，仅供人工参考；人工标注请在「人工标注」节点编辑。"
         )
         self.detect_note.setWordWrap(True)
         self.detect_note.setStyleSheet(
@@ -213,137 +221,84 @@ class DetectPage(AnnotationWorkbench):
         tabs.addTab(page, "说明")
 
     # ------------------------------------------------------------------ #
+    # 参数
+    # ------------------------------------------------------------------ #
+    def _task_key(self) -> str:
+        data = self.task_combo.currentData()
+        return str(data) if data else "detect"
+
+    def _task_label(self) -> str:
+        spec = self._catalog.get(self._task_key()) or {}
+        return str(spec.get("label", self._task_key()))
+
     def _model_name(self) -> str:
-        text = self.model_combo.currentText()
-        return text.split("（")[0].strip() if text else "yolov8n"
+        data = self.model_combo.currentData()
+        if data:
+            return str(data)
+        return self.model_combo.currentText().strip() or "yolov8n"
 
     def _conf(self) -> float:
         return float(self.conf_spin.value())
 
-    def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
-        self._node_id = node_id
-        self._tool_id = tool_id
-        self._auto_prefix = f"auto:{tool_id}"
+    def _iou(self) -> float:
+        return float(self.iou_spin.value())
+
+    def _update_title(self) -> None:
+        name = self._meta.get("name", "模型推理")
+        self.title.setText(f"{name} · {self._task_label()}（Mock 引擎 · 数据流演示）")
+
+    def _on_task_changed(self, *_args) -> None:
+        if self._loading_node:
+            return
         self._loading_node = True
         try:
-            options = []
-            for p in meta.get("params", []):
-                if p["key"] == "model":
-                    options = list(p.get("options") or [p.get("default")])
-            if options:
-                self.model_combo.clear()
-                for m in options:
-                    self.model_combo.addItem(f"{m}（模拟）")
-                model = str(params.get("model") or options[0])
-                idx = self.model_combo.findText(f"{model}（模拟）")
-                if idx < 0:
-                    idx = 0
-                self.model_combo.setCurrentIndex(idx)
-            if "conf" in params:
-                self.conf_spin.setValue(float(params.get("conf") or 0.45))
-            name = meta.get("name", "目标检测")
-            self.title.setText(f"{name}（Mock 引擎 · 数据流演示）")
+            self._populate_models(self._task_key())
+            self._update_title()
         finally:
             self._loading_node = False
-        self.refresh()
+        self._on_param_changed()
 
     def _on_param_changed(self, *_args) -> None:
         if self._loading_node:
             return
-        values = {"model": self._model_name(), "conf": self._conf()}
+        values = {
+            "task": self._task_key(),
+            "model": self._model_name(),
+            "conf": self._conf(),
+            "iou": self._iou(),
+        }
         self.ws.update_active_node_params(values)
 
-    def _current(self) -> Optional[Sample]:
-        return self.session.current()
-
-    def _current_label(self) -> str:
-        text = self.label_combo.currentText().strip()
-        return text or "object"
-
-    def _sync_label_combo(self) -> None:
-        labels = tuple(self.session.labels)
-        if labels == self._labels_sig:
-            return
-        self._labels_sig = labels
-        current = self.label_combo.currentText()
-        self.label_combo.blockSignals(True)
-        self.label_combo.clear()
-        for lb in self.session.labels:
-            self.label_combo.addItem(lb)
-        if current:
-            self.label_combo.setCurrentText(current)
-        elif self.session.labels:
-            self.label_combo.setCurrentText(self.session.labels[0])
-        else:
-            self.label_combo.setCurrentText("object")
-        self.label_combo.blockSignals(False)
-
-    def _on_new_box(self, label: str, rect) -> None:
-        sample = self._current()
-        if sample is None:
-            return
-        x1, y1 = rect.x(), rect.y()
-        x2, y2 = x1 + rect.width(), y1 + rect.height()
-        self.session.add_manual(
-            sample, label=label, rect=(round(x1), round(y1), round(x2), round(y2))
-        )
-        self.session.observe_labels([label])
-        self.ws.refresh_all()
-
-    def _on_new_poly(self, label: str, pts: list) -> None:
-        sample = self._current()
-        if sample is None or len(pts) < 3:
-            return
-        self.session.add_manual_annotation(
-            sample, label=label, coords=pts, ann_type="poly"
-        )
-        self.session.observe_labels([label])
-        self.ws.refresh_all()
-
-    def _on_new_obb(self, label: str, pts: list) -> None:
-        sample = self._current()
-        if sample is None or len(pts) < 3:
-            return
-        self.session.add_manual_annotation(
-            sample, label=label, coords=pts, ann_type="obb"
-        )
-        self.session.observe_labels([label])
-        self.ws.refresh_all()
-
-    def _on_new_keypoint(self, label: str, pts: list) -> None:
-        sample = self._current()
-        if sample is None or not pts:
-            return
-        self.session.add_manual_annotation(
-            sample, label=label, coords=pts, ann_type="keypoint"
-        )
-        self.session.observe_labels([label])
-        self.ws.refresh_all()
-
-    def _on_new_cls(self, label: str) -> None:
-        sample = self._current()
-        if sample is None:
-            return
-        for ann in list(sample.annotations):
-            if ann.producer == PRODUCER_MANUAL and ann.type == "cls":
-                self.session.delete_annotation(sample, ann)
-        self.session.add_manual_annotation(
-            sample, label=label, coords=[], ann_type="cls"
-        )
-        self.session.observe_labels([label])
-        self.ws.refresh_all()
-
-    def _on_delete(self, annotation) -> None:
-        sample = self._current()
-        if sample is None or annotation is None:
-            return
-        if annotation.producer != PRODUCER_MANUAL:
-            return
-        self.session.delete_annotation(sample, annotation)
-        self.ws.refresh_all()
+    def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
+        self._node_id = node_id
+        self._tool_id = tool_id or "model_infer"
+        self._auto_prefix = f"auto:{self._tool_id}:{node_id or 'default'}:"
+        self._meta = meta or get_tool(self._tool_id)
+        self._catalog = self._meta.get("model_catalog") or inference_catalog()
+        self._loading_node = True
+        try:
+            self._populate_tasks()
+            task = str(params.get("task") or "detect")
+            idx = self.task_combo.findData(task)
+            self.task_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            active_task = self._task_key()
+            self._populate_models(active_task)
+            model = str(params.get("model") or "")
+            if model:
+                m_idx = self.model_combo.findData(model)
+                if m_idx >= 0:
+                    self.model_combo.setCurrentIndex(m_idx)
+            if "conf" in params:
+                self.conf_spin.setValue(float(params.get("conf") or 0.45))
+            if "iou" in params:
+                self.iou_spin.setValue(float(params.get("iou") or 0.5))
+            self._update_title()
+        finally:
+            self._loading_node = False
+        self.refresh()
 
     # ------------------------------------------------------------------ #
-    # 对外操作（通过 API 调用后端检测服务）
+    # 对外操作（通过 API 调用后端推理服务）
     # ------------------------------------------------------------------ #
     def run_current(self) -> None:
         sample = self._current()
@@ -359,20 +314,23 @@ class DetectPage(AnnotationWorkbench):
             api = get_api_client()
             results = api.run_detection(
                 tool_id=self._tool_id,
+                node_id=self._node_id,
+                task=self._task_key(),
                 model=self._model_name(),
                 conf=self._conf(),
+                iou=self._iou(),
                 sample_ids=[sample.db_id],
             )
             self.session.refresh_from_api()
             total = sum(r["count"] for r in results) if results else 0
             self.ws.refresh_all()
-            self.ws.message(f"当前图检测完成：{total} 个候选框", 2500)
+            self.ws.message(f"推理完成：{total} 条结果", 2500)
         except Exception as e:
-            self.ws.message(f"检测失败：{e}", 4000)
+            self.ws.message(f"推理失败：{e}", 4000)
 
     def run_all(self) -> None:
         if not self.session.samples:
-            self.ws.message("没有可检测的样本：请先选择图片文件夹", 3000)
+            self.ws.message("没有可推理的样本：请先选择图片文件夹", 3000)
             return
 
         try:
@@ -380,37 +338,40 @@ class DetectPage(AnnotationWorkbench):
             api = get_api_client()
             sample_ids = [s.db_id for s in self.session.samples if s.db_id]
             if not sample_ids:
-                self.ws.message("没有有效的样本可检测", 3000)
+                self.ws.message("没有有效的样本可推理", 3000)
                 return
             results = api.run_detection(
                 tool_id=self._tool_id,
+                node_id=self._node_id,
+                task=self._task_key(),
                 model=self._model_name(),
                 conf=self._conf(),
+                iou=self._iou(),
                 sample_ids=sample_ids,
             )
             self.session.refresh_from_api()
             total = sum(r["count"] for r in results) if results else 0
             self.session.collect_labels()
             self.ws.refresh_all()
-            self.ws.message(f"检测完成：{len(sample_ids)} 张，共 {total} 个候选框", 4000)
+            self.ws.message(f"推理完成：{len(sample_ids)} 张，共 {total} 条结果", 4000)
         except Exception as e:
-            self.ws.message(f"检测失败：{e}", 4000)
+            self.ws.message(f"推理失败：{e}", 4000)
 
     def clear_all(self) -> None:
         cleared = self.session.clear_auto_all(self._auto_prefix)
         self.ws.refresh_all()
-        self.ws.message(f"已清除本工具结果：{cleared} 条", 3000)
+        self.ws.message(f"已清除本节点结果：{cleared} 条", 3000)
 
     # ------------------------------------------------------------------ #
+    def _current(self) -> Optional[Sample]:
+        return self.session.current()
+
     def set_tool_info(self, name: str) -> None:
-        self.title.setText(name)
-        self.title.setToolTip(
-            "AI 推理预标注（当前 Mock）：生成候选框供人工参考/修改"
-        )
+        self._meta = {**self._meta, "name": name}
+        self._update_title()
 
     def refresh(self) -> None:
         super().refresh()  # 底部样本条
-        self._sync_label_combo()
         sample = self._current()
         if sample is None:
             self.canvas.set_image_path("")

@@ -1,0 +1,3 @@
+# 模型下载环境（魔搭 ModelScope / HuggingFace 模型一键下载）
+huggingface_hub>=0.25
+modelscope>=1.20

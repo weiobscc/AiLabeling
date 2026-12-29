@@ -49,6 +49,7 @@ CATEGORY_COLORS: Dict[str, str] = {
     "基础标注": PRIMARY,
     "辅助标注": "#0EA5E9",
     "视图工具": "#64748B",
+    "推理": "#F59E0B",
     "检测": "#F59E0B",
     "分割": VIOLET,
     "分类": "#EC4899",

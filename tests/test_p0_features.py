@@ -129,7 +129,7 @@ def main() -> int:
             "delete": [],
             "upsert": [
                 {"ann_id": "id-d", "type": "rect", "label": "dog",
-                 "coords": [5, 5, 50, 50], "producer": "auto:yolo_detect:mock"},
+                 "coords": [5, 5, 50, 50], "producer": "auto:model_infer:default:detect:mock"},
             ],
         })
 
@@ -197,7 +197,7 @@ def main() -> int:
 
         # 6. 项目级清除 AI 标注
         r = client.delete(f"/api/projects/{pid}/annotations/clear",
-                          params={"producer": "auto:yolo_detect:mock"})
+                          params={"producer": "auto:model_infer:default:detect:mock"})
         check("项目级清除自动标注", r.status_code == 200 and r.json().get("cleared") == 1, r.text)
         row = next(it for it in client.get(f"/api/projects/{pid}/samples").json()
                    if it["id"] == ordered_ids[2])

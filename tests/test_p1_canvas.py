@@ -85,6 +85,37 @@ class FakeSession:
             if a.ann_id == annotation.ann_id:
                 data = a.to_dict()
                 data["coords"] = list(coords)
+                if data.get("producer") != "manual":
+                    data["producer"] = "manual"
+                    data["locked"] = False
+                sample.annotations[i] = Annotation.from_dict(data)
+                return True
+        return False
+
+    def adopt_auto(self, sample):
+        count = 0
+        for i, a in enumerate(sample.annotations):
+            if a.producer != "manual":
+                data = a.to_dict()
+                data["producer"] = "manual"
+                data["locked"] = False
+                sample.annotations[i] = Annotation.from_dict(data)
+                count += 1
+        self.adopted = getattr(self, "adopted", 0) + count
+        return count
+
+    def adopt_auto_all(self):
+        return self.adopt_auto(self._sample)
+
+    def replace_annotation_geometry(self, sample, ann, coords, ann_type="poly"):
+        for i, a in enumerate(sample.annotations):
+            if a.ann_id == ann.ann_id:
+                data = a.to_dict()
+                data["coords"] = list(coords)
+                data["type"] = ann_type
+                if data.get("producer") != "manual":
+                    data["producer"] = "manual"
+                    data["locked"] = False
                 sample.annotations[i] = Annotation.from_dict(data)
                 return True
         return False
@@ -240,6 +271,150 @@ def main() -> int:
     check("Ctrl+D 复制上一个标注",
           len(sample2.annotations) == before + 1 and sess2.duplicates == 1,
           f"{len(sample2.annotations)} / {sess2.duplicates}")
+
+    # AI 标注人工微调（人工标注页可编辑，修改后转为 manual）
+    ai_ann = Annotation.new(
+        label="cat", coords=[100, 100, 300, 250],
+        producer="auto:model_infer:n1:detect:mock", ann_type="rect",
+        locked=True, confidence=0.8,
+    )
+    page3, sess3, sample3 = make_page(img, [ai_ann])
+    app.processEvents()
+    check("AI 标注在人工页可编辑",
+          len(page3.canvas._overlays) == 1
+          and page3.canvas._editable(page3.canvas._overlays[0]))
+    page3.set_active_tool("select")
+    app.processEvents()
+    c3 = page3.canvas
+    start = c3._i2w(QPointF(200, 175))
+    end = c3._i2w(QPointF(230, 195))
+    QTest.mousePress(c3, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, start.toPoint())
+    QTest.mouseMove(c3, end.toPoint())
+    QTest.mouseRelease(c3, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier, end.toPoint())
+    app.processEvents()
+    moved = sample3.annotations[0]
+    check("拖动 AI 标注后转为人工标注",
+          moved.producer == "manual" and not moved.locked
+          and moved.coords != [100, 100, 300, 250], str(moved))
+
+    ai2 = Annotation.new(
+        label="dog", coords=[60, 60, 180, 180],
+        producer="auto:model_infer:n2:detect:mock", ann_type="rect",
+        locked=True, confidence=0.6,
+    )
+    page4, sess4, sample4 = make_page(img, [ai2])
+    app.processEvents()
+    check("人工标注页提供采纳 AI 按钮",
+          hasattr(page4, "btn_adopt") and hasattr(page4, "btn_adopt_all"))
+    page4._on_adopt_current()
+    app.processEvents()
+    check("采纳本张 AI 按钮转为人工",
+          all(a.producer == "manual" and not a.locked for a in sample4.annotations)
+          and getattr(sess4, "adopted", 0) == 1, str(sample4.annotations))
+
+    ai3 = Annotation.new(
+        label="bird", coords=[100, 100, 300, 250],
+        producer="auto:model_infer:n3:detect:mock", ann_type="rect",
+        locked=True, confidence=0.7,
+    )
+    page5, sess5, sample5 = make_page(img, [ai3])
+    page5.set_active_tool("eraser")
+    app.processEvents()
+    c5 = page5.canvas
+    QTest.mouseClick(c5, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     c5._i2w(QPointF(200, 175)).toPoint())
+    app.processEvents()
+    check("橡皮擦可删除 AI 标注", len(sample5.annotations) == 0,
+          str(sample5.annotations))
+
+    # SAM 交互式辅助：提示点/框 → 生成多边形 / 精修选中标注
+    class FakeApi:
+        def __init__(self):
+            self.calls = []
+
+        def sam_segment(self, sample_id, model="sam2_tiny", points=None, box=None):
+            self.calls.append((model, points or [], box))
+            return {
+                "polygon": [[120, 100], [280, 110], [290, 230], [130, 240]],
+                "bbox": [120, 100, 290, 240], "confidence": 0.9,
+                "model": model, "engine": "mock",
+            }
+
+    import frontend.ui.tools.annotate_page as ap_mod
+    orig_get_api = ap_mod.get_api_client
+    fake_api = FakeApi()
+
+    page6, sess6, sample6 = make_page(img, [])
+    check("人工标注页提供 SAM 工具与 AI 辅助入口",
+          "sam" in page6._tool_btns and page6._tool_btns["sam"].isEnabled()
+          and hasattr(page6, "btn_sam_generate")
+          and hasattr(page6, "sam_model_combo"),
+          str(page6._tool_btns.keys()))
+    page6.set_active_tool("sam")
+    app.processEvents()
+    c6 = page6.canvas
+    QTest.mouseClick(c6, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     c6._i2w(QPointF(200, 175)).toPoint())
+    app.processEvents()
+    prompts = c6.sam_prompts()
+    check("SAM 点提示记录正样本点",
+          len(prompts["points"]) == 1 and prompts["points"][0][2] == 1
+          and abs(prompts["points"][0][0] - 200) < 2
+          and abs(prompts["points"][0][1] - 175) < 2, str(prompts))
+    QTest.mouseClick(c6, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier,
+                     c6._i2w(QPointF(260, 200)).toPoint())
+    app.processEvents()
+    prompts = c6.sam_prompts()
+    check("SAM 负样本点标签为 0",
+          len(prompts["points"]) == 2 and prompts["points"][1][2] == 0, str(prompts))
+    s_pos = c6._i2w(QPointF(100, 100))
+    e_pos = c6._i2w(QPointF(300, 220))
+    QTest.mousePress(c6, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     s_pos.toPoint())
+    QTest.mouseMove(c6, e_pos.toPoint())
+    QTest.mouseRelease(c6, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       e_pos.toPoint())
+    app.processEvents()
+    prompts = c6.sam_prompts()
+    check("SAM 拖框提示记录框并清空点",
+          prompts["box"] is not None and not prompts["points"]
+          and prompts["box"][0] < prompts["box"][2]
+          and prompts["box"][1] < prompts["box"][3], str(prompts))
+
+    ap_mod.get_api_client = lambda: fake_api
+    try:
+        page6._on_sam_generate()
+        app.processEvents()
+    finally:
+        ap_mod.get_api_client = orig_get_api
+    new_polys = [a for a in sample6.annotations
+                 if a.type == "poly" and a.producer == "manual"]
+    check("SAM 生成多边形写入人工标注",
+          len(new_polys) == 1 and len(new_polys[0].coords) == 4
+          and c6.sam_prompts()["box"] is None, str(new_polys))
+
+    rect_ann = Annotation.new(label="cat", coords=[100, 100, 300, 240], ann_type="rect")
+    page7, sess7, sample7 = make_page(img, [rect_ann])
+    page7.set_active_tool("select")
+    app.processEvents()
+    c7 = page7.canvas
+    QTest.mouseClick(c7, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     c7._i2w(QPointF(200, 170)).toPoint())
+    app.processEvents()
+    check("选择模式可选中待精修标注", c7.selected_annotation() is not None)
+    ap_mod.get_api_client = lambda: fake_api
+    try:
+        page7._on_sam_refine_selected()
+        app.processEvents()
+    finally:
+        ap_mod.get_api_client = orig_get_api
+    refined = sample7.annotations[0]
+    check("SAM 精修将矩形替换为人工多边形",
+          refined.type == "poly" and refined.producer == "manual"
+          and len(refined.coords) == 4, str(refined))
 
     print(f"结果: {PASS} PASS / {FAIL} FAIL")
     return 1 if FAIL else 0

@@ -639,7 +639,7 @@ class ToolFlowView(QGraphicsView):
         for raw in sorted_nodes:
             if not isinstance(raw, dict):
                 continue
-            tool_id = raw.get("tool_id", "")
+            tool_id = str(raw.get("tool_id", "") or "")
             try:
                 meta = get_tool(tool_id)
             except KeyError:

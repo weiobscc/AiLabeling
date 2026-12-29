@@ -183,6 +183,128 @@ def main() -> int:
         session.ensure_indices_loaded([1])
         check("按需加载后详情已就绪", other.annotations_loaded)
 
+        # 5.1 AI 预标注人工微调 / 采纳 / 删除 / OCR 文本微调
+        api.batch_annotations(other.db_id, upsert=[
+            {"ann_id": "ai-tune-rect", "type": "rect", "label": "cat",
+             "coords": [50, 50, 200, 180],
+             "producer": "auto:model_infer:n1:detect:mock",
+             "confidence": 0.8, "locked": True},
+            {"ann_id": "ai-tune-poly", "type": "poly", "label": "dog",
+             "coords": [[10, 10], [60, 10], [60, 60]],
+             "producer": "auto:model_infer:n2:segment:mock",
+             "confidence": 0.7, "locked": True},
+            {"ann_id": "ai-tune-del", "type": "rect", "label": "bird",
+             "coords": [300, 300, 400, 400],
+             "producer": "auto:model_infer:n3:detect:mock",
+             "confidence": 0.6, "locked": True},
+        ], delete=[])
+        session.refresh_from_api()
+        cur = session.current()
+        session.ensure_sample_loaded(cur)
+        other = session.samples[1]
+        session.ensure_sample_loaded(other)
+        check("AI 预标注加载为 auto",
+              len(other.annotations) == 3 and all(a.is_auto for a in other.annotations),
+              str(other.annotations))
+        ai_rect = next(a for a in other.annotations if a.ann_id == "ai-tune-rect")
+        ok = session.update_annotation(other, ai_rect, [55, 55, 205, 185])
+        edited = next(a for a in other.annotations if a.ann_id == "ai-tune-rect")
+        check("微调 AI 标注自动转为人工",
+              ok and edited.producer == "manual" and not edited.locked
+              and edited.coords == [55, 55, 205, 185], str(edited))
+        wait_events(500)
+        saved = backend_anns(api, other.db_id)
+        saved_rect = next((a for a in saved if a["ann_id"] == "ai-tune-rect"), None)
+        check("AI 微调同步后端为 manual",
+              saved_rect is not None and saved_rect["producer"] == "manual"
+              and saved_rect["locked"] is False
+              and saved_rect["coords"] == [55, 55, 205, 185], str(saved_rect))
+        label = session.undo(other)
+        restored = next(a for a in other.annotations if a.ann_id == "ai-tune-rect")
+        check("撤销 AI 微调恢复 auto",
+              label is not None and restored.producer.startswith("auto:")
+              and restored.coords == [50, 50, 200, 180], str(restored))
+        session.redo(other)
+        wait_events(500)
+        count = session.adopt_auto(other)
+        check("采纳本张 AI 标注转为人工",
+              count == 2 and all(a.producer == "manual" for a in other.annotations),
+              f"count={count}")
+        wait_events(500)
+        saved = backend_anns(api, other.db_id)
+        check("采纳结果同步后端",
+              len(saved) == 3 and all(a["producer"] == "manual" for a in saved),
+              str(saved))
+        ai_del = next(a for a in other.annotations if a.ann_id == "ai-tune-del")
+        ok = session.delete_annotation(other, ai_del)
+        check("删除 AI 标注成功",
+              ok and all(a.ann_id != "ai-tune-del" for a in other.annotations))
+        wait_events(500)
+        saved = backend_anns(api, other.db_id)
+        check("删除 AI 标注同步后端",
+              len(saved) == 2 and all(a["ann_id"] != "ai-tune-del" for a in saved),
+              str(saved))
+
+        api.batch_annotations(other.db_id, upsert=[{
+            "ann_id": "ai-ocr-1", "type": "ocr_quad", "label": "text",
+            "coords": [[20, 20], [120, 20], [120, 60], [20, 60]],
+            "text": "AI旧文本",
+            "producer": "auto:model_infer:n4:ocr:mock",
+            "confidence": 0.9, "locked": True,
+        }], delete=[])
+        session.refresh_from_api()
+        cur = session.current()
+        session.ensure_sample_loaded(cur)
+        other = session.samples[1]
+        session.ensure_sample_loaded(other)
+        ai_ocr = next(a for a in other.annotations if a.ann_id == "ai-ocr-1")
+        ok = session.update_annotation_text(other, ai_ocr, "人工修正文本")
+        edited_ocr = next(a for a in other.annotations if a.ann_id == "ai-ocr-1")
+        check("微调 AI OCR 文本转为人工",
+              ok and edited_ocr.producer == "manual"
+              and edited_ocr.text == "人工修正文本" and edited_ocr.label == "text",
+              str(edited_ocr))
+        wait_events(500)
+        saved = backend_anns(api, other.db_id)
+        saved_ocr = next((a for a in saved if a["ann_id"] == "ai-ocr-1"), None)
+        check("OCR 文本微调同步后端",
+              saved_ocr is not None and saved_ocr["producer"] == "manual"
+              and saved_ocr["text"] == "人工修正文本", str(saved_ocr))
+
+        # SAM 精修：替换标注几何（auto rect → manual poly）
+        api.batch_annotations(other.db_id, upsert=[{
+            "ann_id": "sam-refine-1", "type": "rect", "label": "cat",
+            "coords": [40, 40, 200, 160],
+            "producer": "auto:model_infer:n5:detect:mock",
+            "confidence": 0.85, "locked": True,
+        }], delete=[])
+        session.refresh_from_api()
+        cur = session.current()
+        session.ensure_sample_loaded(cur)
+        other = session.samples[1]
+        session.ensure_sample_loaded(other)
+        sam_ann = next(a for a in other.annotations if a.ann_id == "sam-refine-1")
+        poly_pts = [[50, 50], [190, 55], [195, 150], [55, 155]]
+        ok = session.replace_annotation_geometry(other, sam_ann, poly_pts, "poly")
+        refined = next(a for a in other.annotations if a.ann_id == "sam-refine-1")
+        check("SAM 精修替换几何并转人工",
+              ok and refined.type == "poly" and refined.producer == "manual"
+              and not refined.locked and refined.coords == poly_pts, str(refined))
+        wait_events(500)
+        saved = backend_anns(api, other.db_id)
+        saved_ref = next((a for a in saved if a["ann_id"] == "sam-refine-1"), None)
+        check("SAM 精修结果同步后端",
+              saved_ref is not None and saved_ref["type"] == "poly"
+              and saved_ref["producer"] == "manual"
+              and saved_ref["coords"] == poly_pts, str(saved_ref))
+
+        # 清理第二张样本标注，避免影响后续失败回滚断言
+        api.clear_annotations(other.db_id)
+        session.refresh_from_api()
+        cur = session.current()
+        session.ensure_sample_loaded(cur)
+        other = session.samples[1]
+
         # 6. 同步失败：回滚本地状态、提示错误并清理撤销栈
         original_batch = api.batch_annotations
 
@@ -206,6 +328,39 @@ def main() -> int:
               session.label_usage("bird") == 0 and session.label_usage("cat") == 1,
               str(session.label_usages()))
         check("失败未污染后端", len(backend_anns(api, cur.db_id)) == 2)
+
+        # 7. 采纳全部 AI 标注
+        api.batch_annotations(cur.db_id, upsert=[{
+            "ann_id": "ai-all-1", "type": "rect", "label": "cat",
+            "coords": [20, 20, 80, 80],
+            "producer": "auto:model_infer:n1:detect:mock",
+            "confidence": 0.8, "locked": True,
+        }], delete=[])
+        api.batch_annotations(other.db_id, upsert=[{
+            "ann_id": "ai-all-2", "type": "rect", "label": "dog",
+            "coords": [30, 30, 90, 90],
+            "producer": "auto:model_infer:n1:detect:mock",
+            "confidence": 0.7, "locked": True,
+        }], delete=[])
+        session.refresh_from_api()
+        cur = session.current()
+        session.ensure_sample_loaded(cur)
+        other = session.samples[1]
+        session.ensure_sample_loaded(other)
+        count = session.adopt_auto_all()
+        check("采纳全部 AI 标注",
+              count == 2
+              and "ai-all-1" not in [a.ann_id for a in cur.annotations if a.is_auto]
+              and all(a.producer == "manual" for a in cur.annotations)
+              and all(a.producer == "manual" for a in other.annotations),
+              f"count={count}, cur={cur.annotations}, other={other.annotations}")
+        wait_events(500)
+        saved_cur = backend_anns(api, cur.db_id)
+        saved_other = backend_anns(api, other.db_id)
+        check("采纳全部同步后端",
+              all(a["producer"] == "manual" for a in saved_cur + saved_other)
+              and len(saved_cur) == 3 and len(saved_other) == 1,
+              f"cur={saved_cur}, other={saved_other}")
 
         session.reset()
     finally:

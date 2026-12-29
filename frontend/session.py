@@ -478,6 +478,15 @@ class RuntimeSession(QObject):
     def _anns_from_snapshot(snap: List[dict]) -> List[Annotation]:
         return [Annotation.from_dict(d) for d in snap]
 
+    @staticmethod
+    def _as_manual_dict(ann: Annotation) -> dict:
+        """转为人工标注数据：保留 ann_id/坐标/文本/扩展字段，清除锁定。"""
+        data = ann.to_dict()
+        if data.get("producer") != PRODUCER_MANUAL:
+            data["producer"] = PRODUCER_MANUAL
+            data["locked"] = False
+        return data
+
     def _set_local(
         self,
         sample: Sample,
@@ -689,15 +698,15 @@ class RuntimeSession(QObject):
         return ann
 
     def update_annotation(self, sample: Sample, ann: Annotation, coords: list) -> bool:
-        """更新人工标注坐标（拖动/缩放/顶点编辑），走统一撤销与增量同步。"""
-        if sample is None or ann is None or ann.producer != PRODUCER_MANUAL:
+        """更新标注坐标（拖动/缩放/顶点编辑）；AI 标注微调后自动转为人工标注。"""
+        if sample is None or ann is None:
             return False
         self.ensure_sample_loaded(sample)
         new_anns = []
         found = False
         for a in sample.annotations:
             if a.ann_id == ann.ann_id:
-                data = a.to_dict()
+                data = self._as_manual_dict(a)
                 data["coords"] = list(coords)
                 new_anns.append(Annotation.from_dict(data))
                 found = True
@@ -705,11 +714,18 @@ class RuntimeSession(QObject):
                 new_anns.append(a)
         if not found:
             return False
-        return self._mutate_sample(sample, new_anns, f"编辑「{ann.label}」")
+        action = (
+            f"微调「{ann.label}」" if ann.producer != PRODUCER_MANUAL
+            else f"编辑「{ann.label}」"
+        )
+        ok = self._mutate_sample(sample, new_anns, action)
+        if ok and getattr(ann, "type", "") != "ocr_quad":
+            self._ensure_label_persisted(ann.label)
+        return ok
 
     def update_annotation_text(self, sample: Sample, ann: Annotation, text: str) -> bool:
-        """更新 OCR 标注文本（标签内联编辑），走统一撤销与增量同步。"""
-        if sample is None or ann is None or ann.producer != PRODUCER_MANUAL:
+        """更新 OCR 标注文本（标签内联编辑）；AI 标注修改后自动转为人工标注。"""
+        if sample is None or ann is None:
             return False
         if getattr(ann, "type", "") != "ocr_quad":
             return False
@@ -719,7 +735,7 @@ class RuntimeSession(QObject):
         found = False
         for a in sample.annotations:
             if a.ann_id == ann.ann_id:
-                data = a.to_dict()
+                data = self._as_manual_dict(a)
                 data["text"] = text
                 data["label"] = "text"
                 new_anns.append(Annotation.from_dict(data))
@@ -736,7 +752,7 @@ class RuntimeSession(QObject):
         self, sample: Sample, ann: Annotation, offset: float = 10.0
     ) -> Optional[Annotation]:
         """复制标注（Ctrl+D / Ctrl+R），坐标偏移后进入撤销与增量同步。"""
-        if sample is None or ann is None or ann.producer != PRODUCER_MANUAL:
+        if sample is None or ann is None:
             return None
         ann_type = getattr(ann, "type", "rect")
         if ann_type == "cls":
@@ -775,11 +791,99 @@ class RuntimeSession(QObject):
         return new_ann
 
     def delete_annotation(self, sample: Sample, ann: Annotation) -> bool:
-        if ann is None or ann.producer != PRODUCER_MANUAL:
+        if ann is None:
             return False
         self.ensure_sample_loaded(sample)
         new_anns = [a for a in sample.annotations if a.ann_id != ann.ann_id]
         return self._mutate_sample(sample, new_anns, f"删除「{ann.label}」")
+
+    def replace_annotation_geometry(
+        self, sample: Sample, ann: Annotation, coords: list, ann_type: str = "poly"
+    ) -> bool:
+        """替换标注几何类型与坐标（如 SAM 精修：矩形 → 多边形）；AI 标注自动转人工。"""
+        if sample is None or ann is None:
+            return False
+        if getattr(ann, "type", "") == "cls":
+            return False
+        self.ensure_sample_loaded(sample)
+        new_coords = (
+            [[float(p[0]), float(p[1])] for p in coords if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if coords and isinstance(coords[0], (list, tuple))
+            else list(coords)
+        )
+        new_anns = []
+        found = False
+        for a in sample.annotations:
+            if a.ann_id == ann.ann_id:
+                data = self._as_manual_dict(a)
+                data["type"] = ann_type
+                data["coords"] = new_coords
+                new_anns.append(Annotation.from_dict(data))
+                found = True
+            else:
+                new_anns.append(a)
+        if not found:
+            return False
+        action = (
+            f"SAM 精修「{ann.label}」" if ann.producer != PRODUCER_MANUAL
+            else f"精修「{ann.label}」"
+        )
+        ok = self._mutate_sample(sample, new_anns, action)
+        if ok and ann_type != "ocr_quad":
+            self._ensure_label_persisted(ann.label)
+        return ok
+
+    def adopt_annotation(self, sample: Sample, ann: Annotation) -> bool:
+        """将单条 AI 标注转为人工标注（保留坐标与 ann_id，走撤销与增量同步）。"""
+        if sample is None or ann is None or ann.producer == PRODUCER_MANUAL:
+            return False
+        self.ensure_sample_loaded(sample)
+        new_anns = []
+        found = False
+        for a in sample.annotations:
+            if a.ann_id == ann.ann_id:
+                new_anns.append(Annotation.from_dict(self._as_manual_dict(a)))
+                found = True
+            else:
+                new_anns.append(a)
+        if not found:
+            return False
+        ok = self._mutate_sample(sample, new_anns, f"采纳「{ann.label}」")
+        if ok and getattr(ann, "type", "") != "ocr_quad":
+            self._ensure_label_persisted(ann.label)
+        return ok
+
+    def adopt_auto(self, sample: Sample) -> int:
+        """把当前样本所有 AI 预标注转为人工标注，返回转换条数。"""
+        if sample is None:
+            return 0
+        self.ensure_sample_loaded(sample)
+        auto_anns = [a for a in sample.annotations if a.producer != PRODUCER_MANUAL]
+        if not auto_anns:
+            return 0
+        new_anns = []
+        labels: List[str] = []
+        for a in sample.annotations:
+            if a.producer != PRODUCER_MANUAL:
+                new_anns.append(Annotation.from_dict(self._as_manual_dict(a)))
+                if getattr(a, "type", "") != "ocr_quad" and a.label not in labels:
+                    labels.append(a.label)
+            else:
+                new_anns.append(a)
+        if not self._mutate_sample(sample, new_anns, "采纳本张 AI 标注"):
+            return 0
+        for lb in labels:
+            self._ensure_label_persisted(lb)
+        return len(auto_anns)
+
+    def adopt_auto_all(self) -> int:
+        """把当前项目中所有已加载样本的 AI 预标注转为人工标注，返回转换条数。"""
+        total = 0
+        for sm in list(self.samples):
+            if not sm.db_id:
+                continue
+            total += self.adopt_auto(sm)
+        return total
 
     def clear_auto(self, sample: Sample, prefix: str) -> int:
         self.ensure_sample_loaded(sample)

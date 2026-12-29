@@ -1,19 +1,18 @@
-"""矩形框人工标注页（rect_label），基于工作台基类。
+"""统一人工标注页（manual_label），基于工作台基类。
 
 在本页对一个样本：
-    - 拖拽绘制人工框（蓝色，producer=manual）
-    - 叠加显示 AI 预标注框（红色，可开关，不能在此删除）
-    - 双击 / Del 删除人工框
+    - 通过画布工具条切换矩形 / 多边形 / 画笔 / 橡皮擦 / OBB / 关键点 / 分类标注
+    - 拖拽绘制人工标注（蓝色，producer=manual）
+    - 叠加显示 AI 预标注（红色，可开关）；可直接拖动/缩放/改文本/删除微调，
+      首次修改自动转为人工标注，也可用「采纳本张 / 采纳全部 AI」批量转为人工
+    - 选择模式编辑/移动/缩放/拖点，Delete / Del 删除
     - 上/下一张切换样本
-
-布局沿用参考工作台：最左竖排工具条、中央画布、右侧「图片信息」
-面板（标签管理）、底部横向样本条。
 """
 from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,11 +24,19 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from frontend.schema import PRODUCER_MANUAL, Sample
+from frontend.api_client import get_api_client
+from frontend.schema import Sample
 from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 from frontend.ui.tools.image_canvas import ImageCanvas
 from frontend.ui.tools.view_common import build_overlays, label_color, sample_summary
 from frontend.ui.tools.workbench import AnnotationWorkbench, ToggleListWidget
+
+_SAM_MODELS = [
+    ("sam2_tiny", "SAM 2.1 Tiny（默认）"),
+    ("sam2_small", "SAM 2.1 Small"),
+    ("sam2_base_plus", "SAM 2.1 Base+"),
+    ("sam2_large", "SAM 2.1 Large"),
+]
 
 _BTN = """
 QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
@@ -50,18 +57,18 @@ QListWidget::item:selected { background: #EFF6FF; color: #1D4ED8; }
 
 
 class AnnotatePage(AnnotationWorkbench):
-    """人工矩形框标注页。"""
+    """统一人工标注页。"""
 
     enabled_tool_ids = frozenset({
-        "select", "rect", "obb", "keypoint", "cls", "polygon", "brush", "eraser",
+        "select", "rect", "obb", "keypoint", "cls", "polygon", "brush", "eraser", "sam",
     })
     default_active_tool = "rect"
 
     def __init__(self, ws, parent=None) -> None:
         super().__init__(ws, parent)
-        self._tool_name = "矩形框标注"
+        self._tool_name = "人工标注"
         self._node_id = ""
-        self._tool_id = "rect_label"
+        self._tool_id = "manual_label"
         self._labels_synced = 0
         self._selected_label: Optional[str] = None
         # 先建面板页（含 label_combo），供 _build_content 填充类别建议使用
@@ -86,7 +93,7 @@ class AnnotatePage(AnnotationWorkbench):
     def _build_content(self) -> None:
         lay = self.content_lay
 
-        self.title = QLabel("矩形框标注")
+        self.title = QLabel("人工标注")
         self.title.setStyleSheet(
             "font-size: 14px; font-weight: 700; color: #0F172A;"
         )
@@ -102,6 +109,17 @@ class AnnotatePage(AnnotationWorkbench):
         self.btn_prev.setIcon(fa_icon("chevron-left", size=15))
         self.btn_next.setIcon(fa_icon("chevron-right", size=15))
         for b in (self.btn_prev, self.btn_next):
+            b.setStyleSheet(_BTN)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            bar.addWidget(b)
+
+        self.btn_adopt = QPushButton("采纳本张 AI")
+        self.btn_adopt_all = QPushButton("采纳全部 AI")
+        self.btn_adopt.setIcon(fa_icon("check", size=14))
+        self.btn_adopt_all.setIcon(fa_icon("list-checks", size=14))
+        self.btn_adopt.setToolTip("把当前样本的 AI 预标注转为人工标注（也可直接拖动/编辑 AI 标注自动转为人工）")
+        self.btn_adopt_all.setToolTip("把项目中所有 AI 预标注转为人工标注")
+        for b in (self.btn_adopt, self.btn_adopt_all):
             b.setStyleSheet(_BTN)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             bar.addWidget(b)
@@ -127,7 +145,10 @@ class AnnotatePage(AnnotationWorkbench):
         self.canvas.sig_delete_annotation.connect(self._on_delete)
         self.btn_prev.clicked.connect(lambda: self._step(-1))
         self.btn_next.clicked.connect(lambda: self._step(1))
+        self.btn_adopt.clicked.connect(self._on_adopt_current)
+        self.btn_adopt_all.clicked.connect(self._on_adopt_all)
         self.show_auto.toggled.connect(self.refresh)
+        self.canvas.sig_sam_prompt_changed.connect(self._update_sam_prompt_label)
 
         self._fill_label_suggestions()
 
@@ -185,6 +206,101 @@ class AnnotatePage(AnnotationWorkbench):
         lay.addWidget(self.label_list, 1)
 
         tabs.addTab(page, "标注")
+        self._build_sam_tab(tabs)
+
+    def _build_sam_tab(self, tabs) -> None:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        icon = QLabel()
+        icon.setPixmap(icon_pixmap("wand-sparkles", color="#8B5CF6", size=14))
+        head.addWidget(icon)
+        title = QLabel("SAM 交互式辅助")
+        title.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        head.addWidget(title)
+        head.addStretch()
+        lay.addLayout(head)
+
+        tip = QLabel(
+            "切换到工具条「智能分割」工具（S）：左键点选目标或拖框提示，"
+            "Ctrl/Shift+点选为负样本；点「生成多边形」写入人工标注。"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet(
+            "font-size: 11px; color: #475569; background: #F5F3FF;"
+            " border: 1px solid #DDD6FE; border-radius: 10px; padding: 8px;"
+        )
+        lay.addWidget(tip)
+
+        model_row = QHBoxLayout()
+        model_row.setSpacing(6)
+        model_row.addWidget(QLabel("模型："))
+        self.sam_model_combo = QComboBox()
+        for mid, label in _SAM_MODELS:
+            self.sam_model_combo.addItem(label, mid)
+        model_row.addWidget(self.sam_model_combo, 1)
+        lay.addLayout(model_row)
+
+        tip_model_dir = QLabel(
+            "权重目录：backend/model_zoo/sam/（未安装权重时使用 Mock 演示）"
+        )
+        tip_model_dir.setWordWrap(True)
+        tip_model_dir.setStyleSheet("font-size: 10px; color: #94A3B8;")
+        lay.addWidget(tip_model_dir)
+        self.btn_sam_download = QPushButton("下载模型…")
+        self.btn_sam_download.setIcon(fa_icon("download", size=14))
+        self.btn_sam_download.setStyleSheet(_BTN)
+        self.btn_sam_download.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sam_download.setToolTip(
+            "打开模型下载中心（魔搭 ModelScope / HuggingFace 一键下载到 backend/model_zoo/）"
+        )
+        self.btn_sam_download.clicked.connect(self._open_sam_model_download)
+        lay.addWidget(self.btn_sam_download)
+
+        self.sam_prompt_label = QLabel(
+            "提示：尚未提供（左键点选或拖框，Ctrl/Shift 点为负样本）"
+        )
+        self.sam_prompt_label.setWordWrap(True)
+        self.sam_prompt_label.setStyleSheet(
+            "font-size: 11px; color: #475569; background: #F8FAFC;"
+            " border: 1px solid #E6EAF2; border-radius: 8px; padding: 7px;"
+        )
+        lay.addWidget(self.sam_prompt_label)
+
+        self.btn_sam_generate = QPushButton("生成多边形")
+        self.btn_sam_generate.setIcon(
+            fa_icon("wand-sparkles", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14)
+        )
+        self.btn_sam_generate.setStyleSheet(
+            "QPushButton { background: #7C3AED; color: #FFFFFF; border: none;"
+            " border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #6D28D9; }"
+            "QPushButton:pressed { background: #5B21B6; }"
+        )
+        self.btn_sam_generate.setIconSize(QSize(14, 14))
+        self.btn_sam_generate.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sam_generate.clicked.connect(self._on_sam_generate)
+        lay.addWidget(self.btn_sam_generate)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.btn_sam_clear = QPushButton("清除提示")
+        self.btn_sam_refine = QPushButton("用 SAM 精修选中")
+        for b in (self.btn_sam_clear, self.btn_sam_refine):
+            b.setStyleSheet(_BTN)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.addWidget(b)
+        self.btn_sam_clear.clicked.connect(self._on_sam_clear)
+        self.btn_sam_refine.clicked.connect(self._on_sam_refine_selected)
+        self.btn_sam_refine.setToolTip("用选择工具选中矩形/多边形等标注后，按 SAM 结果替换为贴合轮廓的多边形")
+        lay.addLayout(row)
+        lay.addStretch()
+
+        tabs.addTab(page, "AI 辅助")
 
     def _on_label_row(self, item: QListWidgetItem) -> None:
         """点击类别行 → 设为当前激活类别。"""
@@ -202,6 +318,8 @@ class AnnotatePage(AnnotationWorkbench):
 
     def on_tool_changed(self, tool_id: str) -> None:
         self._update_overlays()
+        if hasattr(self, "sam_prompt_label"):
+            self._update_sam_prompt_label()
 
     def _overlay_label_filter(self) -> Optional[str]:
         if self.active_tool == "select":
@@ -217,6 +335,7 @@ class AnnotatePage(AnnotationWorkbench):
             show_manual=True,
             show_auto=self.show_auto.isChecked(),
             only_label=self._overlay_label_filter(),
+            editable_auto=True,
         ))
 
     # ------------------------------------------------------------------ #
@@ -336,7 +455,7 @@ class AnnotatePage(AnnotationWorkbench):
         if sample is None:
             return
         for ann in list(sample.annotations):
-            if ann.producer == PRODUCER_MANUAL and ann.type == "cls":
+            if ann.type == "cls":
                 self.session.delete_annotation(sample, ann)
         self.session.add_manual_annotation(
             sample, label=label, coords=[], ann_type="cls"
@@ -350,10 +469,169 @@ class AnnotatePage(AnnotationWorkbench):
         sample = self._current()
         if sample is None or annotation is None:
             return
-        if annotation.producer != PRODUCER_MANUAL:
-            return
         self.session.delete_annotation(sample, annotation)
         self.ws.refresh_all()
+
+    def _on_adopt_current(self) -> None:
+        sample = self._current()
+        if sample is None:
+            self.ws.message("尚无样本", 2000)
+            return
+        count = self.session.adopt_auto(sample)
+        self.ws.refresh_all()
+        if count:
+            self.ws.message(f"已采纳当前样本 AI 标注 {count} 条为人工标注", 2500)
+        else:
+            self.ws.message("当前样本没有 AI 预标注", 2000)
+
+    def _on_adopt_all(self) -> None:
+        count = self.session.adopt_auto_all()
+        self.ws.refresh_all()
+        if count:
+            self.ws.message(f"已采纳 AI 标注 {count} 条为人工标注", 3000)
+        else:
+            self.ws.message("没有可采纳的 AI 预标注", 2000)
+
+    # ------------------------------------------------------------------ #
+    # SAM 交互式辅助分割
+    # ------------------------------------------------------------------ #
+    def _sam_model(self) -> str:
+        data = self.sam_model_combo.currentData()
+        return str(data) if data else "sam2_tiny"
+
+    def _open_sam_model_download(self) -> None:
+        from frontend.ui.common.model_download_dialog import ModelDownloadDialog
+
+        dlg = ModelDownloadDialog(self, preselect_model=self._sam_model())
+        dlg.model_downloaded.connect(
+            lambda _mid, path: self.ws.message(f"模型已下载：{path}", 3000)
+        )
+        dlg.exec()
+
+    def _update_sam_prompt_label(self) -> None:
+        if not hasattr(self, "sam_prompt_label") or self.canvas is None:
+            return
+        prompt = self.canvas.sam_prompts()
+        points = prompt.get("points") or []
+        box = prompt.get("box")
+        if box:
+            self.sam_prompt_label.setText(
+                f"提示框：({box[0]:.0f}, {box[1]:.0f}) - ({box[2]:.0f}, {box[3]:.0f})"
+            )
+        elif points:
+            pos = sum(1 for p in points if (p[2] if len(p) > 2 else 1))
+            neg = len(points) - pos
+            self.sam_prompt_label.setText(
+                f"提示点：{len(points)} 个（正样本 {pos} / 负样本 {neg}）"
+            )
+        else:
+            self.sam_prompt_label.setText(
+                "提示：尚未提供（左键点选或拖框，Ctrl/Shift 点为负样本）"
+            )
+
+    @staticmethod
+    def _annotation_bbox(ann) -> Optional[list]:
+        coords = getattr(ann, "coords", None) or []
+        if not coords:
+            return None
+        if isinstance(coords[0], (list, tuple)):
+            pts = [
+                (float(p[0]), float(p[1]))
+                for p in coords
+                if isinstance(p, (list, tuple)) and len(p) >= 2
+            ]
+            if not pts:
+                return None
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            return [min(xs), min(ys), max(xs), max(ys)]
+        if len(coords) >= 4:
+            x1, y1, x2, y2 = [float(v) for v in coords[:4]]
+            return [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+        return None
+
+    def _on_sam_clear(self) -> None:
+        if self.canvas is not None:
+            self.canvas.clear_sam_prompts()
+            self.ws.message("已清除 SAM 提示", 1500)
+
+    def _on_sam_generate(self) -> None:
+        sample = self._current()
+        if sample is None:
+            self.ws.message("尚无样本", 2000)
+            return
+        if not sample.db_id:
+            self.ws.message("当前样本尚未入库，请重新扫描文件夹", 2500)
+            return
+        if self.canvas is None:
+            return
+        prompt = self.canvas.sam_prompts()
+        if not prompt.get("points") and not prompt.get("box"):
+            self.ws.message("请先在画布上点选目标或拖框给出提示", 2500)
+            return
+        try:
+            api = get_api_client()
+            resp = api.sam_segment(
+                sample.db_id,
+                model=self._sam_model(),
+                points=prompt.get("points") or [],
+                box=prompt.get("box"),
+            )
+            polygon = resp.get("polygon") or []
+            if len(polygon) < 3:
+                self.ws.message("SAM 未返回有效多边形", 2500)
+                return
+            label = self._current_label()
+            self.session.add_manual_annotation(
+                sample, label=label, coords=polygon, ann_type="poly"
+            )
+            self.session.observe_labels([label])
+            self.canvas.clear_sam_prompts()
+            self.ws.update_active_node_params({"label": label})
+            self.ws.refresh_all()
+            self.ws.message(
+                f"SAM 已生成多边形（{self._sam_model()}，{len(polygon)} 个顶点）", 2500
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.ws.message(f"SAM 分割失败：{exc}", 4000)
+
+    def _on_sam_refine_selected(self) -> None:
+        sample = self._current()
+        if sample is None:
+            self.ws.message("尚无样本", 2000)
+            return
+        if not sample.db_id:
+            self.ws.message("当前样本尚未入库，请重新扫描文件夹", 2500)
+            return
+        ann = self.canvas.selected_annotation() if self.canvas is not None else None
+        if ann is None:
+            self.ws.message("请先用「选择」工具点击选中要精修的标注", 3000)
+            return
+        if getattr(ann, "type", "") == "cls":
+            self.ws.message("分类标注没有轮廓，无法使用 SAM 精修", 2500)
+            return
+        box = self._annotation_bbox(ann)
+        if box is None:
+            self.ws.message("选中标注缺少坐标，无法使用 SAM 精修", 2500)
+            return
+        try:
+            api = get_api_client()
+            resp = api.sam_segment(
+                sample.db_id, model=self._sam_model(), points=[], box=box
+            )
+            polygon = resp.get("polygon") or []
+            if len(polygon) < 3:
+                self.ws.message("SAM 未返回有效多边形", 2500)
+                return
+            if self.session.replace_annotation_geometry(sample, ann, polygon, "poly"):
+                self.ws.refresh_all()
+                self.ws.message(
+                    f"已用 SAM 精修「{ann.label}」为多边形（{len(polygon)} 个顶点）", 2500
+                )
+            else:
+                self.ws.message("精修替换失败", 2500)
+        except Exception as exc:  # noqa: BLE001
+            self.ws.message(f"SAM 精修失败：{exc}", 4000)
 
     # ------------------------------------------------------------------ #
     # 导航与刷新
@@ -382,6 +660,7 @@ class AnnotatePage(AnnotationWorkbench):
         self._sync_label_combo()
         self._populate_label_list()
         self._update_overlays()
+        self._update_sam_prompt_label()
         self.sample_info.setText(
             f"{sample.name}（{sample.width}×{sample.height}）\n{sample_summary(sample)}"
         )

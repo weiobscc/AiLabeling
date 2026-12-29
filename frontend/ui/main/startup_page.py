@@ -105,15 +105,15 @@ _FALLBACK_TEMPLATES = [
     {"id": "blank", "name": "空白项目",
      "description": "仅创建项目目录与默认标签，流程自行搭建。"},
     {"id": "yolo_detect", "name": "YOLO 目标检测",
-     "description": "加载图片 → 矩形/多工具标注 → 导出 YOLO 检测数据集"},
+     "description": "加载图片 → 人工标注 → 导出 YOLO 检测数据集"},
     {"id": "yolo_seg", "name": "YOLO 实例分割",
-     "description": "加载图片 → 多边形标注 → 导出 YOLO 分割数据集"},
+     "description": "加载图片 → 人工标注（多边形/画笔） → 导出 YOLO 分割数据集"},
     {"id": "yolo_obb", "name": "YOLO 旋转框（OBB）",
-     "description": "加载图片 → 标注页 OBB 旋转框 → 导出 YOLO OBB 数据集"},
+     "description": "加载图片 → 人工标注（OBB 旋转框） → 导出 YOLO OBB 数据集"},
     {"id": "yolo_pose", "name": "YOLO 姿态关键点",
-     "description": "加载图片 → 关键点标注 → 导出 YOLO Pose 数据集"},
+     "description": "加载图片 → 人工标注（关键点） → 导出 YOLO Pose 数据集"},
     {"id": "yolo_cls", "name": "YOLO 图像分类",
-     "description": "加载图片 → 分类标注 → 导出 YOLO Classify 数据集"},
+     "description": "加载图片 → 人工标注（图像分类） → 导出 YOLO Classify 数据集"},
     {"id": "ocr", "name": "OCR 文本标注（PaddleOCR）",
      "description": "加载图片 → OCR 四点文本标注 → 导出 PaddleOCR 数据集"},
 ]
@@ -380,7 +380,7 @@ class StartupPage(QWidget):
         for icon_name, color, value, caption in (
             ("shapes", PRIMARY, "6 种标注类型", "矩形 / 多边形 / OBB / 关键点 / 分类 / OCR"),
             ("file-output", "#6366F1", "7 种导出格式", "YOLO · COCO · PaddleOCR 数据集互通"),
-            ("cpu", SUCCESS_DARK, "5 类隔离环境", "common / ui / cuda / yolo / paddleocr"),
+            ("cpu", SUCCESS_DARK, "6 类隔离环境", "common · ui · cuda(torch) · yolo · paddleocr · models"),
         ):
             row = QHBoxLayout()
             row.setSpacing(10)
@@ -516,7 +516,9 @@ class StartupPage(QWidget):
 
         env_tip = QLabel(
             "基于 envmanger 管理各环境独立 site-packages；勾选缺少依赖的环境后点击"
-            "「一键安装缺失依赖」，CUDA 环境默认不勾选（体积较大，可按需安装）。"
+            "「一键安装缺失依赖」。cuda 环境作为共享 Torch 运行时，会自动检测 NVIDIA 显卡："
+            "有显卡装 GPU 版、无显卡装 CPU 版，yolo 等工具环境自动复用（默认不勾选，安装工具环境时会自动补齐）；"
+            "模型权重可通过「模型下载」从魔搭 ModelScope / HuggingFace 一键获取到 backend/model_zoo/。"
         )
         env_tip.setWordWrap(True)
         env_tip.setStyleSheet(
@@ -554,6 +556,16 @@ class StartupPage(QWidget):
         self.btn_env_install.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_env_install.clicked.connect(self._on_env_install)
         env_actions.addWidget(self.btn_env_install)
+        self.btn_model_download = QPushButton("模型下载")
+        self.btn_model_download.setIcon(
+            fa_icon("package", normal="#475569", active="#2563EB", size=14)
+        )
+        self.btn_model_download.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_model_download.setToolTip(
+            "从魔搭 ModelScope / HuggingFace 一键下载模型权重到 backend/model_zoo/"
+        )
+        self.btn_model_download.clicked.connect(self._open_model_download)
+        env_actions.addWidget(self.btn_model_download)
         env_actions.addStretch()
         env_lay.addLayout(env_actions)
 
@@ -642,8 +654,14 @@ class StartupPage(QWidget):
             self.project_open_requested.emit(name)
 
     # ------------------------------------------------------------------ #
-    # 环境检查 / 一键安装
+    # 环境检查 / 一键安装 / 模型下载
     # ------------------------------------------------------------------ #
+    def _open_model_download(self) -> None:
+        from frontend.ui.common.model_download_dialog import ModelDownloadDialog
+
+        dlg = ModelDownloadDialog(self)
+        dlg.exec()
+
     def _populate_env_list(self, report: List[dict]) -> None:
         self._env_report = report
         self.env_list.clear()
@@ -654,6 +672,8 @@ class StartupPage(QWidget):
             missing = list(info.get("missing") or [])
             ok = bool(info.get("ok"))
             text = f"{name} · {info.get('label', name)}"
+            if info.get("variant") and name == "cuda":
+                text += f"（{'GPU' if info.get('variant') == 'gpu' else 'CPU'} 版）"
             if ok:
                 ok_count += 1
                 text += "　✓ 已就绪"
