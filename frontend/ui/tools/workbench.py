@@ -101,6 +101,7 @@ QListWidget#labels { border: 1px solid #EEF2F7; border-radius: 10px;
   background: #FFFFFF; outline: none; padding: 3px; }
 QListWidget#labels::item { border-bottom: 1px solid #F4F6FA; border-radius: 7px; }
 QListWidget#labels::item:hover { background: #F8FAFC; border-bottom-color: transparent; }
+QListWidget#labels::item:selected { background: #EFF6FF; border-bottom-color: transparent; }
 """
 
 
@@ -498,10 +499,48 @@ class AnnotationWorkbench(QWidget):
         # 已有标签列表（色点 + 名称 + 用量 + 删除）
         self.manage_list = QListWidget()
         self.manage_list.setObjectName("labels")
-        self.manage_list.setToolTip("已有标签及标注用量；点击 ✕ 删除标签")
+        self.manage_list.setToolTip("已有标签及标注用量；点击标签设为当前标注类别，点击 ✕ 删除标签")
+        self.manage_list.itemClicked.connect(self._on_manage_label_clicked)
         lay.addWidget(self.manage_list, 1)
 
         self.tabs.addTab(page, "标签管理")
+
+    def set_active_label(self, name: str) -> None:
+        """将标签设为新标注的默认标签（支持选择标签的子类重写）。"""
+        return None
+
+    def active_label(self) -> str:
+        """当前默认标注标签（用于标签管理列表的选中反馈）。"""
+        return ""
+
+    def _on_manage_label_clicked(self, item: QListWidgetItem) -> None:
+        name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if name:
+            self._activate_label_from_manage(name)
+
+    def _activate_label_from_manage(self, name: str) -> None:
+        self.set_active_label(name)
+        self._sync_manage_label_selection(name)
+
+    def _sync_manage_label_selection(self, name: str) -> None:
+        if not hasattr(self, "manage_list"):
+            return
+        self.manage_list.blockSignals(True)
+        try:
+            matched = None
+            for i in range(self.manage_list.count()):
+                item = self.manage_list.item(i)
+                if str(item.data(Qt.ItemDataRole.UserRole) or "") == name:
+                    matched = item
+                    break
+            if matched is not None:
+                self.manage_list.setCurrentItem(matched)
+                matched.setSelected(True)
+            else:
+                self.manage_list.clearSelection()
+                self.manage_list.setCurrentRow(-1)
+        finally:
+            self.manage_list.blockSignals(False)
 
     def _on_new_label(self) -> None:
         name = self.label_edit.text().strip()
@@ -561,26 +600,35 @@ class AnnotationWorkbench(QWidget):
 
     def refresh_label_list(self) -> None:
         """重建「标签管理」列表（会话标签 + 用量 + 删除按钮）。"""
-        self.manage_list.clear()
-        labels = list(self.session.labels)
-        if not labels:
-            empty = QListWidgetItem("暂无标签，请在上方新建")
-            empty.setForeground(QColor("#94A3B8"))
-            empty.setSizeHint(QSize(0, 34))
-            self.manage_list.addItem(empty)
-            return
-        usages = self._label_usages()
-        for lb in labels:
-            item = QListWidgetItem()
-            row = self._make_label_row(lb, usages.get(lb, 0))
-            self.manage_list.addItem(item)
-            self.manage_list.setItemWidget(item, row)
-            item.setSizeHint(row.sizeHint())
+        self.manage_list.blockSignals(True)
+        try:
+            self.manage_list.clear()
+            labels = list(self.session.labels)
+            if not labels:
+                empty = QListWidgetItem("暂无标签，请在上方新建")
+                empty.setForeground(QColor("#94A3B8"))
+                empty.setSizeHint(QSize(0, 34))
+                self.manage_list.addItem(empty)
+                return
+            usages = self._label_usages()
+            for lb in labels:
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole, lb)
+                row = self._make_label_row(lb, usages.get(lb, 0))
+                self.manage_list.addItem(item)
+                self.manage_list.setItemWidget(item, row)
+                item.setSizeHint(row.sizeHint())
+        finally:
+            self.manage_list.blockSignals(False)
+        self._sync_manage_label_selection(self.active_label())
 
     def _make_label_row(self, name: str, usage: int) -> QWidget:
         color = label_color(name)
         container = QWidget()
         container.setStyleSheet("background: transparent;")
+        container.setCursor(Qt.CursorShape.PointingHandCursor)
+        container.setProperty("labelName", name)
+        container.installEventFilter(self)
         h = QHBoxLayout(container)
         h.setContentsMargins(6, 5, 4, 5)
         h.setSpacing(8)
@@ -590,6 +638,7 @@ class AnnotationWorkbench(QWidget):
         dot.setStyleSheet(
             f"background: {color.name()}; border-radius: 5px;"
         )
+        dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         h.addWidget(dot)
 
         nm = QLabel(name)
@@ -597,6 +646,7 @@ class AnnotationWorkbench(QWidget):
             "font-size: 12px; font-weight: 600; color: #1E293B;"
             " background: transparent;"
         )
+        nm.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         h.addWidget(nm, 1)
 
         cnt = QLabel(f"{usage}")
@@ -604,6 +654,7 @@ class AnnotationWorkbench(QWidget):
             "font-size: 10px; font-weight: 600; color: #64748B;"
             " background: #F1F5F9; border-radius: 8px; padding: 1px 7px;"
         )
+        cnt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         cnt.setToolTip(f"共 {usage} 处标注")
         h.addWidget(cnt)
 
@@ -702,6 +753,14 @@ class AnnotationWorkbench(QWidget):
             QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Move,
         ):
             self._position_floating_toolbar()
+        label_name = obj.property("labelName")
+        if (
+            label_name
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self._activate_label_from_manage(str(label_name))
+            return True
         return super().eventFilter(obj, event)
 
     def _position_floating_toolbar(self) -> None:

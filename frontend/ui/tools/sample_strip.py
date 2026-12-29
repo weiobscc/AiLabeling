@@ -323,6 +323,7 @@ class SampleStrip(QWidget):
         self.list.blockSignals(False)
         self._update_pager()
         self._highlight_current()
+        QTimer.singleShot(0, self._align_list_with_buttons)
 
     @staticmethod
     def _apply_item_text(item: QListWidgetItem, sm) -> None:
@@ -499,16 +500,37 @@ class SampleStrip(QWidget):
         self.btn_fold.setToolTip("折叠 / 展开图片面板")
         self.setFixedHeight(_EXPAND_H if self._expanded else _COLLAPSE_H)
         QTimer.singleShot(0, self._reposition_fold)
+        QTimer.singleShot(0, self._align_list_with_buttons)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         # 布局变更在 resize 之后才生效，延迟到本帧结束再定位
         QTimer.singleShot(0, self._reposition_fold)
+        QTimer.singleShot(0, self._align_list_with_buttons)
         QTimer.singleShot(0, self._on_resize_page)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        QTimer.singleShot(0, self._align_list_with_buttons)
         QTimer.singleShot(0, self._on_resize_page)
+
+    def _align_list_with_buttons(self) -> None:
+        """让缩略图卡片底边与「所有类别 / 添加图片」按钮底边对齐。"""
+        if not self._expanded or not self.list.isVisible():
+            return
+        item = self.list.item(0)
+        item_rect = self.list.visualItemRect(item) if item is not None else None
+        if item_rect is not None and item_rect.height() > 0:
+            bottom_offset = item_rect.y() + item_rect.height()
+        else:
+            bottom_offset = _THUMB_H + 22
+        btn_bottom = self.btn_filter.mapTo(
+            self._content, QPoint(0, self.btn_filter.height())
+        ).y()
+        list_top = self.list.mapTo(self._content, QPoint(0, 0)).y()
+        margin = max(0, btn_bottom - list_top - bottom_offset)
+        if self.list.viewportMargins().top() != margin:
+            self.list.setViewportMargins(0, margin, 0, 0)
 
     def _on_resize_page(self) -> None:
         """可视宽度变化后重新计算每页数量，重新居中当前页。"""
