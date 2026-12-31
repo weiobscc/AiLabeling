@@ -537,6 +537,57 @@ def test_flow_workspace(app: QApplication) -> None:
         app.processEvents()
 
 
+def test_link_type_guards(app: QApplication) -> None:
+    import frontend.tools_registry as tools_reg
+    from backend.services.pipeline_service import normalize_pipeline
+    from frontend.ui.common.tool_flow_view import ToolFlowView
+
+    tools_reg._load_defaults()
+    base = {
+        "schema_version": 3,
+        "nodes": [
+            _node("n1", "image_loader", 0, 0),
+            _node("n2", "manual_label", 1, 0, params={"annotation_set_id": "set_a"}),
+            _node("n3", "export_dataset", 2, 0, params={"format": "yolo_det"}),
+        ],
+        "links": [
+            {"from": "n1", "to": "n2"},
+            {"from": "n2", "to": "n3"},
+        ],
+    }
+    view = ToolFlowView()
+    view.set_pipeline(base)
+    new_id = view.add_tool_to_flow("preprocess_denoise", emit=False)
+    p_out = view.pipeline()
+    ok_norm = True
+    try:
+        normalize_pipeline(p_out)
+    except ValueError:
+        ok_norm = False
+    check("追加中值去噪不会生成非法连线且流程可保存",
+          bool(new_id) and ok_norm
+          and all(l.get("to") != new_id for l in p_out.get("links", [])),
+          str(p_out.get("links")))
+
+    view2 = ToolFlowView()
+    view2.set_pipeline(base)
+    node = view2._add_after_tool(view2._nodes["n1"], "preprocess_denoise")
+    p2 = view2.pipeline()
+    ok_norm2 = True
+    try:
+        normalize_pipeline(p2)
+    except ValueError:
+        ok_norm2 = False
+    links2 = {(l["from"], l["to"]) for l in p2.get("links", [])}
+    check("在加载图片后插入中值去噪自动接入兼容链路",
+          node is not None and ok_norm2
+          and ("n1", node.node_id) in links2
+          and (node.node_id, "n2") in links2
+          and ("n2", "n3") in links2,
+          str(links2))
+    app.processEvents()
+
+
 def main() -> int:
     app = QApplication.instance() or QApplication([])
     test_flow_plan()
@@ -544,6 +595,7 @@ def main() -> int:
     test_tool_menu_types(app)
     test_flow_relations(app)
     test_flow_workspace(app)
+    test_link_type_guards(app)
     print(f"结果: {PASS} PASS / {FAIL} FAIL")
     return 1 if FAIL else 0
 

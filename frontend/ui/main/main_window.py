@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
 
 from frontend.core.sync import SyncQueue
 from frontend.project_manager import ProjectManager, is_valid_name
-from frontend.tools_registry import get_tool, init_from_api
+from frontend.tools_registry import get_tool, init_from_api, kind_of
 from frontend.ui.common.fa_icons import fa_icon, logo_icon
 from frontend.ui.common.tool_flow_view import ToolFlowView
 from frontend.ui.common.tool_panel import ToolPanel
@@ -149,11 +149,15 @@ class MainWindow(QMainWindow):
         self._home_page.project_create_requested.connect(
             self._create_project_from_home
         )
+        self._home_page.project_import_requested.connect(
+            self._import_project_from_home
+        )
         self._home_page.project_delete_requested.connect(
             self._delete_project_from_home
         )
 
         self._workspace = FlowWorkspace()
+        self._workspace.set_pipeline_flush_callback(self._sync.flush)
         self._workspace.sig_message.connect(self._on_workspace_message)
         self._workspace.sig_source_changed.connect(self._on_source_changed)
 
@@ -422,7 +426,15 @@ class MainWindow(QMainWindow):
         if not instance_id:
             return
         self._workspace.activate_node(instance_id, tool_id, meta.get("name", tool_id))
-        self.statusBar().showMessage(f"已添加：{meta.get('name', tool_id)}", 2500)
+        prevs = self.tool_flow_view.predecessors_of(instance_id)
+        nexts = self.tool_flow_view.successors_of(instance_id)
+        if not prevs and not nexts and kind_of(meta) != "source":
+            self.statusBar().showMessage(
+                f"已添加：{meta.get('name', tool_id)}（右键节点设置「上一个节点/后一个节点」后可参与数据流）",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(f"已添加：{meta.get('name', tool_id)}", 2500)
 
     def _flow_tool_ids(self) -> List[str]:
         return self.tool_flow_view.tool_ids()
@@ -594,6 +606,56 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"已创建项目「{name}」{tpl_tail}，双击左侧项目进入工作区", 4000
         )
+
+    def _import_project_from_home(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("导入项目")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(
+            "选择要导入的项目来源：\n"
+            "可直接选择项目文件夹，或选择由项目文件夹压缩得到的 .zip 压缩包。"
+        )
+        zip_btn = box.addButton("选择压缩包…", QMessageBox.ButtonRole.AcceptRole)
+        dir_btn = box.addButton("选择项目文件夹…", QMessageBox.ButtonRole.AcceptRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(dir_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is None or clicked is cancel_btn:
+            return
+        if clicked is zip_btn:
+            source, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择项目压缩包",
+                os.path.expanduser("~"),
+                "项目压缩包 (*.zip)",
+            )
+        else:
+            source = QFileDialog.getExistingDirectory(
+                self, "选择项目文件夹", os.path.expanduser("~")
+            )
+        if not source:
+            return
+        try:
+            report = self._pm.import_project(source)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "导入失败", f"导入项目失败：{exc}")
+            return
+        proj = report.get("project") or {}
+        pname = str(proj.get("name") or "")
+        self._refresh_home_projects(select=pname or None)
+        summary = str(report.get("summary") or "项目导入完成")
+        warn_lines = "\n".join(str(x) for x in (report.get("warnings") or []))
+        done = QMessageBox(self)
+        done.setWindowTitle("导入完成")
+        done.setIcon(QMessageBox.Icon.Information)
+        done.setText(summary)
+        if pname:
+            done.setInformativeText(f"项目「{pname}」已添加到列表，双击即可继续标注。")
+        if warn_lines:
+            done.setDetailedText(warn_lines)
+        done.exec()
+        self.statusBar().showMessage(summary, 5000)
 
     def _delete_project_from_home(self, name: str) -> None:
         try:

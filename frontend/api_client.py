@@ -61,6 +61,14 @@ class ApiClient:
     def update_project(self, project_id: int, **fields) -> dict:
         return self._put(f"/api/projects/{project_id}", fields)
 
+    def import_project(self, source_path: str, name: str = "", root_dir: str = "") -> dict:
+        body: Dict[str, Any] = {"source_path": source_path}
+        if name:
+            body["name"] = name
+        if root_dir:
+            body["root_dir"] = root_dir
+        return self._post("/api/projects/import", body)
+
     def delete_project(self, project_id: int, delete_files: bool = False) -> dict:
         return self._delete(
             f"/api/projects/{project_id}",
@@ -394,6 +402,22 @@ class ApiClient:
             "node_id": node_id,
             "sample_ids": sample_ids,
             "use_cache": use_cache,
+        })
+
+    def preview_preprocess_node(
+        self,
+        project_id: int,
+        node_id: str = "",
+        sample_id: int = 0,
+        include_self: bool = True,
+        max_size: int = 1600,
+    ) -> dict:
+        return self._post("/api/preprocess/preview", {
+            "project_id": project_id,
+            "node_id": node_id,
+            "sample_id": sample_id,
+            "include_self": include_self,
+            "max_size": max_size,
         })
 
     def start_preprocess_task(

@@ -354,6 +354,36 @@ class ImageCanvas(QWidget):
         self.update()
         return True
 
+    def set_image_data(self, data: bytes, cache_key: str = "") -> bool:
+        """从内存字节加载图像（如未落盘的预处理预览）；失败保留原图。"""
+        if not data:
+            return False
+        key = cache_key or f"bytes:{len(data)}"
+        if key == self._current_path and self._pixmap is not None:
+            return True
+        self._close_label_editor(commit=True)
+        pm = self._pixmap_cache.pop(key, None)
+        if pm is None or pm.isNull():
+            pm = QPixmap()
+            if not pm.loadFromData(data):
+                return False
+            self._pixmap_cache[key] = pm
+            while len(self._pixmap_cache) > _PIXMAP_CACHE_MAX:
+                self._pixmap_cache.popitem(last=False)
+        else:
+            self._pixmap_cache[key] = pm
+        self._current_path = key
+        self._pixmap = pm
+        self._selected = None
+        self._sam_points = []
+        self._sam_box = None
+        self._sam_drag_start = None
+        self._sam_drag_rect = None
+        self._reset_edit()
+        self.fit_image()
+        self.update()
+        return True
+
     def _reset_edit(self) -> None:
         self._editing_overlay = None
         self._edit_kind = ""

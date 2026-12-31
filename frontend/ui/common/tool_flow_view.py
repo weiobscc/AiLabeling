@@ -680,14 +680,16 @@ class ToolFlowView(QGraphicsView):
     # ------------------------------------------------------------------ #
     @staticmethod
     def _default_links_for_nodes(raw_nodes: List[dict]) -> List[tuple[str, str]]:
-        """旧流程（无显式 links）按层级兼容生成相邻层全连接关系。"""
+        """旧流程（无显式 links）按层级生成类型兼容的相邻层关系。"""
         by_level: Dict[int, List[tuple[int, str]]] = {}
+        tool_by_id: Dict[str, str] = {}
         for raw in raw_nodes or []:
             if not isinstance(raw, dict):
                 continue
             nid = str(raw.get("id") or "").strip()
             if not nid:
                 continue
+            tool_by_id[nid] = str(raw.get("tool_id") or "")
             lv = int(raw.get("level", 0) or 0)
             order = int(raw.get("order", 0) or 0)
             by_level.setdefault(lv, []).append((order, nid))
@@ -700,7 +702,9 @@ class ToolFlowView(QGraphicsView):
         for i in range(len(levels) - 1):
             for src in levels[i]:
                 for dst in levels[i + 1]:
-                    if src != dst:
+                    if src != dst and ports_compatible(
+                        tool_by_id.get(src, ""), tool_by_id.get(dst, "")
+                    ):
                         links.add((src, dst))
         return sorted(links)
 
@@ -741,6 +745,20 @@ class ToolFlowView(QGraphicsView):
         order = {n.node_id: i for i, n in enumerate(self._ordered_tool_nodes())}
         return sorted(set(ids), key=lambda x: (order.get(x, 9999), x))
 
+    def _ports_ok(self, src_id: str, dst_id: str) -> bool:
+        if not src_id or not dst_id or src_id == dst_id:
+            return False
+        src = self._nodes.get(str(src_id))
+        dst = self._nodes.get(str(dst_id))
+        if src is None or dst is None:
+            return False
+        if src.node_type != "tool" or dst.node_type != "tool":
+            return False
+        try:
+            return ports_compatible(str(src.tool_id or ""), str(dst.tool_id or ""))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _apply_links_change(self, changed: bool, emit: bool = True) -> None:
         if not changed:
             return
@@ -759,9 +777,7 @@ class ToolFlowView(QGraphicsView):
             str(pid or "").strip()
             for pid in (predecessor_ids or [])
             if str(pid or "").strip() in self._nodes
-            and str(pid or "").strip() != target
-            and self._nodes.get(str(pid or "").strip()) is not None
-            and self._nodes[str(pid or "").strip()].node_type == "tool"
+            and self._ports_ok(str(pid or "").strip(), target)
         }
         old = {(src, dst) for src, dst in self._links if dst == target}
         new = {(src, target) for src in new_sources}
@@ -782,8 +798,7 @@ class ToolFlowView(QGraphicsView):
             str(nid or "").strip()
             for nid in (successor_ids or [])
             if str(nid or "").strip() in self._nodes
-            and str(nid or "").strip() != source
-            and self._nodes[str(nid or "").strip()].node_type == "tool"
+            and self._ports_ok(source, str(nid or "").strip())
         }
         old = {(src, dst) for src, dst in self._links if src == source}
         new = {(source, dst) for dst in new_targets}
@@ -971,7 +986,15 @@ class ToolFlowView(QGraphicsView):
                     continue
                 src = str(src or "").strip()
                 dst = str(dst or "").strip()
-                if (src in valid_ids and dst in valid_ids and src != dst):
+                if (
+                    src in valid_ids
+                    and dst in valid_ids
+                    and src != dst
+                    and ports_compatible(
+                        str(self._nodes[src].tool_id or ""),
+                        str(self._nodes[dst].tool_id or ""),
+                    )
+                ):
                     links.add((src, dst))
             self._links = links
             self._relayout(emit=False)
@@ -1031,10 +1054,12 @@ class ToolFlowView(QGraphicsView):
                 })
             level_index += 1
         valid_ids = {str(n["id"]) for n in nodes}
+        tool_by_id = {str(n["id"]): str(n["tool_id"] or "") for n in nodes}
         links = [
             {"from": src, "to": dst}
             for src, dst in sorted(self._links)
             if src in valid_ids and dst in valid_ids and src != dst
+            and ports_compatible(tool_by_id.get(src, ""), tool_by_id.get(dst, ""))
         ]
         return {
             "schema_version": 3,
@@ -1134,7 +1159,8 @@ class ToolFlowView(QGraphicsView):
             return ""
         self._level_nodes.append([node])
         for src in prev_ids:
-            self._links.add((src, node.node_id))
+            if self._ports_ok(src, node.node_id):
+                self._links.add((src, node.node_id))
         self._relayout(emit=False)
         if emit:
             self.pipeline_changed.emit()
@@ -1143,20 +1169,29 @@ class ToolFlowView(QGraphicsView):
     def _add_after_tool(
         self, after: FlowNodeItem, tool_id: str, params: Optional[dict] = None
     ) -> Optional[FlowNodeItem]:
-        """顺序添加：在 after 所在层级之后插入一个新层级，并保持链路衔接。"""
+        """顺序添加：在 after 所在层级之后插入一个新层级，并保持类型兼容链路。"""
         node = self._create_tool_node(tool_id, params)
         if node is None:
             return None
         old_targets = [
             dst for src, dst in self._links if src == after.node_id
         ]
-        self._links = {
+        kept: set[tuple[str, str]] = {
             (src, dst) for src, dst in self._links if src != after.node_id
         }
-        self._links.add((after.node_id, node.node_id))
-        for dst in old_targets:
-            if dst != node.node_id:
-                self._links.add((node.node_id, dst))
+        if self._ports_ok(after.node_id, node.node_id):
+            kept.add((after.node_id, node.node_id))
+            for dst in old_targets:
+                if dst == node.node_id:
+                    continue
+                if self._ports_ok(node.node_id, dst):
+                    kept.add((node.node_id, dst))
+                elif self._ports_ok(after.node_id, dst):
+                    kept.add((after.node_id, dst))
+        else:
+            for dst in old_targets:
+                kept.add((after.node_id, dst))
+        self._links = kept
         for li, level in enumerate(self._level_nodes):
             if after in level:
                 self._level_nodes.insert(li + 1, [node])
@@ -1183,7 +1218,8 @@ class ToolFlowView(QGraphicsView):
         else:
             self._level_nodes.append([node])
         for src in pred_ids:
-            self._links.add((src, node.node_id))
+            if self._ports_ok(src, node.node_id):
+                self._links.add((src, node.node_id))
         self._relayout(emit=False)
         return node
 

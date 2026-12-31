@@ -484,6 +484,9 @@ class DetectPage(AnnotationWorkbench):
             self.session.flush_pending()
         except Exception:  # noqa: BLE001
             pass
+        flush = getattr(self.ws, "flush_pipeline", None)
+        if callable(flush):
+            flush()
         requested_engine = self._engine_key()
         try:
             job = get_api_client().start_inference_task(

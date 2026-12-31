@@ -182,6 +182,28 @@ def main() -> int:
               ocr_ann is not None and ocr_ann["text"] == "PLC-01" and len(ocr_ann["coords"]) == 4)
 
         # 5. 预处理生成派生图
+        derived_dir = os.path.join(tmp_root, "derived", "chains")
+        before_preview_files = []
+        if os.path.isdir(derived_dir):
+            for _root, _dirs, _files in os.walk(derived_dir):
+                before_preview_files.extend(_files)
+        r = client.post("/api/preprocess/preview", json={
+            "project_id": pid, "node_id": "n3", "sample_id": sid,
+            "include_self": False,
+        })
+        pv = r.json()
+        after_preview_files = []
+        if os.path.isdir(derived_dir):
+            for _root, _dirs, _files in os.walk(derived_dir):
+                after_preview_files.extend(_files)
+        sample_meta = client.get(f"/api/samples/{sid}").json().get("meta") or {}
+        check("内存预处理预览 200 且不落盘",
+              r.status_code == 200
+              and pv.get("ops") == ["preprocess_resize"]
+              and bool(pv.get("image_base64"))
+              and len(after_preview_files) == len(before_preview_files)
+              and not (sample_meta.get("derived") or {}),
+              f"{r.status_code} ops={pv.get('ops')} files={len(after_preview_files)} meta={sample_meta}")
         r = client.post("/api/preprocess/run", json={
             "project_id": pid, "tool_id": "preprocess_resize",
             "params": {"width": 320, "height": 320, "keep_ratio": True},

@@ -1,7 +1,7 @@
 """传统预处理工具页（preprocess_*）—— 右侧参数表单 + 派生图预览。"""
 from __future__ import annotations
 
-import os
+import base64
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer
@@ -19,15 +19,8 @@ from frontend.schema import Sample
 from frontend.ui.common.fa_icons import fa_icon
 from frontend.ui.common.schema_form import SchemaFormWidget
 from frontend.ui.tools.image_canvas import ImageCanvas
+from frontend.ui.tools.preview_async import AsyncPreviewRequester
 from frontend.ui.tools.workbench import AnnotationWorkbench
-
-_RUN_STYLE = """
-QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px;
-  padding: 5px 14px; font-size: 12px; font-weight: 600; }
-QPushButton:hover { background: #1D4ED8; }
-QPushButton:pressed { background: #1E40AF; }
-QPushButton:disabled { background: #BFDBFE; color: #FFFFFF; }
-"""
 
 _BTN = """
 QPushButton { background: #FFFFFF; border: 1px solid #D5DDE9; border-radius: 8px;
@@ -56,8 +49,12 @@ class PreprocessPage(AnnotationWorkbench):
         self._tool_id = ""
         self._meta: dict = {}
         self._form: Optional[SchemaFormWidget] = None
-        self._derived_sample_id: int = -1
-        self._last_derived = ""
+        self._preview_sample_id: int = -1
+        self._last_preview_chain = ""
+        self._preview_token = -1
+        self._preview_req = AsyncPreviewRequester(self, delay_ms=160)
+        self._preview_req.ready.connect(self._on_preview_ready)
+        self._preview_req.failed.connect(self._on_preview_failed)
         self._task_id = None
         self._mock_interval = 0.0
         self._task_timer = QTimer(self)
@@ -76,21 +73,22 @@ class PreprocessPage(AnnotationWorkbench):
         bar.setSpacing(8)
         bar.addWidget(self.title)
         bar.addStretch()
-        self.btn_run_chain = QPushButton("生成节点预处理链图")
-        self.btn_run_chain.setIcon(fa_icon("layer-group", size=14))
-        self.btn_run_chain.setStyleSheet(_BTN)
-        self.btn_run_chain.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_run_chain.setToolTip(
-            "按当前节点上游全部预处理节点顺序生成链式派生图（按链哈希缓存复用）"
+        self.btn_preview = QPushButton("预览预处理效果")
+        self.btn_preview.setIcon(fa_icon("eye", size=14))
+        self.btn_preview.setStyleSheet(_BTN)
+        self.btn_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preview.setCheckable(True)
+        self.btn_preview.setToolTip(
+            "在原始图片与当前节点预处理链预览之间切换（预览在内存中生成，不落盘）"
         )
-        self.btn_run_chain.clicked.connect(self.run_chain_preview)
-        bar.addWidget(self.btn_run_chain)
-        self.btn_run_batch = QPushButton("整批生成预处理链")
+        self.btn_preview.toggled.connect(self._on_preview_toggled)
+        bar.addWidget(self.btn_preview)
+        self.btn_run_batch = QPushButton("整批生成派生图")
         self.btn_run_batch.setIcon(fa_icon("layer-group", size=14))
         self.btn_run_batch.setStyleSheet(_BTN)
         self.btn_run_batch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_batch.setToolTip(
-            "在后台为项目全部样本生成当前节点预处理链派生图（支持进度/取消）"
+            "在后台为项目全部样本生成当前节点预处理链派生图并缓存（供下游推理/导出/预览复用，支持进度/取消）"
         )
         self.btn_run_batch.clicked.connect(self.run_chain_batch)
         bar.addWidget(self.btn_run_batch)
@@ -100,12 +98,6 @@ class PreprocessPage(AnnotationWorkbench):
         self.btn_stop_task.setEnabled(False)
         self.btn_stop_task.clicked.connect(self._cancel_task)
         bar.addWidget(self.btn_stop_task)
-        self.btn_run = QPushButton("生成预处理图")
-        self.btn_run.setIcon(fa_icon("play", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
-        self.btn_run.setStyleSheet(_RUN_STYLE)
-        self.btn_run.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_run.clicked.connect(self.run_preview)
-        bar.addWidget(self.btn_run)
         lay.addLayout(bar)
 
         status_row = QHBoxLayout()
@@ -157,13 +149,6 @@ class PreprocessPage(AnnotationWorkbench):
         self.form_lay.setSpacing(6)
         lay.addWidget(self.form_host)
 
-        self.btn_apply = QPushButton("应用预处理（生成派生图）")
-        self.btn_apply.setIcon(fa_icon("wand-sparkles", normal="#FFFFFF", active="#FFFFFF", on="#FFFFFF", size=14))
-        self.btn_apply.setStyleSheet(_RUN_STYLE)
-        self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_apply.clicked.connect(self.run_preview)
-        lay.addWidget(self.btn_apply)
-
         self.result_label = QLabel("")
         self.result_label.setWordWrap(True)
         self.result_label.setVisible(False)
@@ -201,12 +186,20 @@ class PreprocessPage(AnnotationWorkbench):
         self._form = SchemaFormWidget(meta.get("params", []), params, self.form_host)
         self._form.params_changed.connect(self._on_params_changed)
         self.form_lay.addWidget(self._form)
-        self._derived_sample_id = -1
-        self._last_derived = ""
+        self._preview_req.cancel()
+        self._preview_token = -1
+        self._preview_sample_id = -1
+        self._last_preview_chain = ""
+        self.btn_preview.blockSignals(True)
+        self.btn_preview.setChecked(False)
+        self.btn_preview.setText("预览预处理效果")
+        self.btn_preview.blockSignals(False)
         self._set_result("")
 
     def _on_params_changed(self, values: dict) -> None:
         self.ws.update_active_node_params(values)
+        if self.btn_preview.isChecked():
+            self._schedule_preview(self._current(), push_params=False)
 
     def _current(self) -> Optional[Sample]:
         return self.session.current()
@@ -233,6 +226,9 @@ class PreprocessPage(AnnotationWorkbench):
         if not self.session.project_id:
             self.ws.message("未绑定项目或未选择预处理节点", 2500)
             return
+        flush = getattr(self.ws, "flush_pipeline", None)
+        if callable(flush):
+            flush()
         try:
             job = get_api_client().start_preprocess_task(
                 int(self.session.project_id),
@@ -296,10 +292,10 @@ class PreprocessPage(AnnotationWorkbench):
             )
             self._set_task_status(text, "#059669", True)
             self.ws.message(text, 3500)
-            self._derived_sample_id = -1
             self.refresh()
             self._set_result(
-                text + "\n预处理链：" + " → ".join(str(o) for o in (res.get("ops") or []))
+                text + "\n派生图已缓存，供后续预处理推理/导出复用；预处理链："
+                + " → ".join(str(o) for o in (res.get("ops") or []))
             )
         elif status == "cancelled":
             self._set_task_status(f"预处理任务 #{job_id} 已取消", "#B45309", True)
@@ -339,96 +335,131 @@ class PreprocessPage(AnnotationWorkbench):
         self._task_timer.stop()
         super().hideEvent(event)
 
-    def run_chain_preview(self) -> None:
-        sample = self._current()
-        if sample is None or not sample.db_id:
-            self.ws.message("请先在底部样本条中选择一张图片", 2500)
+    def _on_preview_toggled(self, checked: bool) -> None:
+        if checked:
+            sample = self._current()
+            if sample is None or not sample.db_id:
+                self.btn_preview.blockSignals(True)
+                self.btn_preview.setChecked(False)
+                self.btn_preview.blockSignals(False)
+                self.ws.message("请先在底部样本条中选择一张图片", 2500)
+                return
+            self.btn_preview.setText("查看原图")
+            self._schedule_preview(sample)
+        else:
+            self._preview_req.cancel()
+            self._preview_token = -1
+            self.btn_preview.setText("预览预处理效果")
+            sample = self._current()
+            if sample is not None:
+                self.canvas.set_image_path(sample.path)
+                self.sample_info.setText(
+                    f"{sample.name}（{sample.width}×{sample.height}）"
+                )
+            self._preview_sample_id = -1
+            self._set_result("")
+
+    def _schedule_preview(self, sample: Sample, push_params: bool = True) -> None:
+        if sample is None or not sample.db_id or not self.btn_preview.isChecked():
             return
         if not self.session.project_id:
-            self.ws.message("未绑定项目", 2500)
+            self._on_preview_failed(-1, "未绑定项目")
             return
-        try:
-            report = get_api_client().preprocess_node(
-                self.session.project_id,
-                node_id=self._node_id_safe(),
-                sample_ids=[sample.db_id],
-                use_cache=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.ws.message(f"预处理链失败：{exc}", 4000)
-            self._set_result(f"失败：{exc}", ok=False)
-            return
-        results = report.get("results") or []
-        ops = report.get("ops") or []
-        if not ops:
-            self.ws.message("当前节点上游未配置预处理节点", 3000)
-            self._set_result("当前没有预处理节点", ok=False)
-            return
-        if not results:
-            self.ws.message("预处理未产生结果（图片可能不存在）", 3000)
-            return
-        r = results[0]
-        derived = r.get("derived_path", "")
-        if derived and os.path.isfile(derived):
-            self.canvas.set_image_path(derived)
-            self._derived_sample_id = sample.db_id
-            self._last_derived = derived
-            cached = "缓存命中" if r.get("cached") else "新生成"
-            chain = " → ".join(str(o) for o in ops)
-            self._set_result(
-                f"节点预处理链（{cached} · {r.get('chain_hash', '')}）\n"
-                f"{chain}\n结果图：{r.get('width')}×{r.get('height')}\n{derived}"
-            )
-            self.ws.message(f"预处理完成：{os.path.basename(derived)}（{cached}）", 3000)
-        else:
-            self.ws.message("预处理结果文件不存在", 3000)
+        if push_params:
+            params = self._form.values() if self._form is not None else {}
+            self.ws.update_active_node_params(params)
+        flush = getattr(self.ws, "flush_pipeline", None)
+        if callable(flush):
+            flush()
+        project_id = int(self.session.project_id)
+        node_id = self._node_id_safe()
+        sample_id = int(sample.db_id)
 
-    def run_preview(self) -> None:
+        def fetch():
+            return get_api_client().preview_preprocess_node(
+                project_id,
+                node_id=node_id,
+                sample_id=sample_id,
+                include_self=True,
+            )
+
+        self._set_result("正在生成预处理预览…")
+        self._preview_token = self._preview_req.request(fetch)
+
+    def _on_preview_ready(self, token: int, report: object) -> None:
+        if int(token) != int(self._preview_token) or not self.btn_preview.isChecked():
+            return
         sample = self._current()
-        if sample is None:
-            self.ws.message("请先在底部样本条中选择一张图片", 2500)
+        if sample is None or not isinstance(report, dict):
             return
-        if not self.session.project_id or not self._tool_id:
-            self.ws.message("未绑定项目或未选择预处理节点", 2500)
-            return
-        params = self._form.values() if self._form is not None else {}
-        self.ws.update_active_node_params(params)
         try:
-            report = get_api_client().preprocess_run(
-                self.session.project_id, self._tool_id, params, [sample.db_id],
-                node_id=self._node_id_safe(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.ws.message(f"预处理失败：{exc}", 4000)
-            self._set_result(f"失败：{exc}", ok=False)
+            data = base64.b64decode(str(report.get("image_base64") or ""))
+        except Exception:  # noqa: BLE001
+            data = b""
+        if not data:
+            self._fail_preview("未生成预览图")
             return
-        results = report.get("results") or []
-        if not results:
-            self.ws.message("预处理未产生结果（图片可能不存在）", 3000)
+        key = (
+            f"preview:{sample.db_id}:{self._node_id_safe()}:"
+            f"{report.get('chain_hash', '')}"
+        )
+        if not self.canvas.set_image_data(data, cache_key=key):
+            self._fail_preview("预处理预览图无法显示")
             return
-        r = results[0]
-        derived = r.get("derived_path", "")
-        if derived and os.path.isfile(derived):
-            self.canvas.set_image_path(derived)
-            self._derived_sample_id = sample.db_id
-            self._last_derived = derived
-            self._set_result(
-                f"派生图：{r.get('width')}×{r.get('height')}\n{derived}"
+        self._preview_sample_id = sample.db_id
+        self._last_preview_chain = str(report.get("chain_hash") or "")
+        ops = report.get("ops") or []
+        chain = " → ".join(str(o) for o in ops) or "原图"
+        self.sample_info.setText(
+            f"{sample.name}（{sample.width}×{sample.height}）\n"
+            f"当前显示：预处理预览（{report.get('width', 0)}×{report.get('height', 0)}，未落盘）"
+        )
+        self._set_result(
+            f"预览预处理效果（内存预览，未落盘）\n{chain}\n"
+            f"链哈希：{self._last_preview_chain}"
+        )
+        self.ws.message("已切换到预处理预览（再次点击可切回原图）", 2500)
+
+    def _on_preview_failed(self, token: int, err: str) -> None:
+        if int(token) != int(self._preview_token):
+            return
+        self._fail_preview(str(err))
+
+    def _fail_preview(self, err: str) -> None:
+        self._preview_req.cancel()
+        self._preview_token = -1
+        self.btn_preview.blockSignals(True)
+        self.btn_preview.setChecked(False)
+        self.btn_preview.blockSignals(False)
+        self.btn_preview.setText("预览预处理效果")
+        sample = self._current()
+        if sample is not None:
+            self.canvas.set_image_path(sample.path)
+            self.sample_info.setText(
+                f"{sample.name}（{sample.width}×{sample.height}）"
             )
-            self.ws.message(f"预处理完成：{os.path.basename(derived)}", 3000)
-        else:
-            self.ws.message("预处理结果文件不存在", 3000)
+        self.ws.message(f"预处理预览失败：{err}", 4000)
+        self._set_result(f"失败：{err}", ok=False)
 
     def refresh(self) -> None:
         super().refresh()
         sample = self._current()
         if sample is None:
+            self._preview_req.cancel()
+            self._preview_token = -1
             self.canvas.set_image_path("")
             self.sample_info.setText("尚无样本\n请先加载图片文件夹并选择一个样本")
+            self.btn_preview.setEnabled(False)
             return
+        self.btn_preview.setEnabled(
+            bool(sample.db_id and getattr(self.session, "project_id", None))
+        )
         self.sample_info.setText(
             f"{sample.name}（{sample.width}×{sample.height}）"
         )
-        if self._derived_sample_id != sample.db_id:
+        if self.btn_preview.isChecked():
+            if self._preview_sample_id != sample.db_id:
+                self.canvas.set_image_path(sample.path)
+            self._schedule_preview(sample)
+        else:
             self.canvas.set_image_path(sample.path)
-            self._set_result("")

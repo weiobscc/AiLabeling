@@ -13,12 +13,18 @@ from backend.schemas import (
     ChainPreprocessResponse,
     ChainPreprocessResult,
     JobResponse,
+    PreprocessPreviewRequest,
+    PreprocessPreviewResponse,
     PreprocessRequest,
     PreprocessResponse,
     PreprocessResult,
 )
 from backend.services import job_service
-from backend.services.preprocess_service import run_node_preprocess, run_preprocess
+from backend.services.preprocess_service import (
+    preview_node_preprocess,
+    run_node_preprocess,
+    run_preprocess,
+)
 
 router = APIRouter(prefix="/api/preprocess", tags=["preprocess"])
 
@@ -62,6 +68,25 @@ def preprocess_node(body: ChainPreprocessRequest, db: Session = Depends(get_db))
         ops=report["ops"],
         results=[ChainPreprocessResult(**r) for r in report["results"]],
     )
+
+
+@router.post("/preview", response_model=PreprocessPreviewResponse)
+def preprocess_preview(
+    body: PreprocessPreviewRequest, db: Session = Depends(get_db)
+):
+    """内存中预览预处理链效果（不落盘、不写缓存，用于原图/预览切换）。"""
+    try:
+        report = preview_node_preprocess(
+            db,
+            project_id=body.project_id,
+            node_id=body.node_id,
+            sample_id=body.sample_id,
+            include_self=body.include_self,
+            max_size=body.max_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PreprocessPreviewResponse(**report)
 
 
 @router.post("/tasks", response_model=JobResponse, status_code=201)

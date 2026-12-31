@@ -35,6 +35,9 @@ class ProjectManager:
     def create_project(self, name: str, template: str = "", root_dir: str = "") -> dict:
         return self.api.create_project(name, template=template, root_dir=root_dir)
 
+    def import_project(self, source_path: str, name: str = "", root_dir: str = "") -> dict:
+        return self.api.import_project(source_path, name=name, root_dir=root_dir)
+
     def get_project(self, project_id: int) -> dict:
         return self.api.get_project(project_id)
 

@@ -573,6 +573,81 @@ def main() -> int:
               pre_page.task_status_label.text())
         pre_page._task_timer.stop()
         pre_page.deleteLater()
+
+        # 5.1 预处理页：原图/预览切换（内存预览不落盘）
+        import base64 as _b64
+        import frontend.ui.tools.preprocess_page as pre_mod
+        sample_now = session.current()
+        img_bytes = b""
+        if sample_now is not None and os.path.isfile(sample_now.path):
+            img_bytes = open(sample_now.path, "rb").read()
+        b64_img = _b64.b64encode(img_bytes).decode("ascii")
+
+        class FakePreviewApi:
+            def __init__(self):
+                self.calls = []
+
+            def preview_preprocess_node(self, project_id, node_id="", sample_id=0, include_self=True):
+                self.calls.append((project_id, node_id, int(sample_id), include_self))
+                return {
+                    "node_id": node_id, "sample_id": sample_id,
+                    "ops": ["preprocess_resize"],
+                    "image_base64": b64_img,
+                    "width": 160, "height": 120,
+                    "affine": [0.5, 0, 0, 0, 0.5, 0],
+                    "chain_hash": "chain_preview",
+                }
+
+        ws3 = FakeWs(session)
+        pre_view = PreprocessPage(ws3)
+        pre_view._task_timer.stop()
+        pre_meta = tools_reg.TOOL_REGISTRY["preprocess_resize"]
+        pre_view.set_node(
+            "n2", "preprocess_resize", pre_meta,
+            tools_reg.default_params("preprocess_resize"),
+        )
+        pre_view.refresh()
+        orig_get_pre_api = pre_mod.get_api_client
+        fake_preview = FakePreviewApi()
+        pre_mod.get_api_client = lambda: fake_preview
+        try:
+            pre_view.btn_preview.setChecked(True)
+            preview_on = wait_until(
+                lambda: pre_view.btn_preview.isChecked()
+                and pre_view.btn_preview.text() == "查看原图"
+                and bool(pre_view._last_preview_chain)
+                and bool(fake_preview.calls)
+                and pre_view.canvas._current_path.startswith("preview:"),
+                timeout=3.0,
+            )
+            pre_view.btn_preview.setChecked(False)
+            app.processEvents()
+            preview_off = (
+                not pre_view.btn_preview.isChecked()
+                and pre_view.btn_preview.text() == "预览预处理效果"
+                and pre_view.canvas._current_path == (sample_now.path if sample_now else "")
+            )
+        finally:
+            pre_mod.get_api_client = orig_get_pre_api
+        check("预处理页预览按钮异步切换原图与预览（内存预览）",
+              preview_on and preview_off,
+              f"on={preview_on} off={preview_off} path={pre_view.canvas._current_path}")
+
+        # 5.2 预览请求防抖：高频触发只回调最新一次
+        from frontend.ui.tools.preview_async import AsyncPreviewRequester
+        debounce_hits = []
+        debounce_req = AsyncPreviewRequester(delay_ms=80)
+        debounce_req.ready.connect(lambda tok, val: debounce_hits.append((tok, val)))
+        debounce_req.request(lambda: "first")
+        app.processEvents()
+        debounce_req.request(lambda: "second")
+        wait_until(lambda: bool(debounce_hits), timeout=2.0)
+        check("预览请求防抖合并且只回调最新结果",
+              len(debounce_hits) == 1 and debounce_hits[0][1] == "second",
+              str(debounce_hits))
+        debounce_req.cancel()
+        pre_view._task_timer.stop()
+        pre_view.deleteLater()
         app.processEvents()
     finally:
         if pid is not None:

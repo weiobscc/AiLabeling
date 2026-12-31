@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -468,6 +469,63 @@ def main() -> int:
     check("SAM 精修将矩形替换为人工多边形",
           refined.type == "poly" and refined.producer == "manual"
           and len(refined.coords) == 4, str(refined))
+
+    # 人工标注页预处理图预览：可勾选、先刷新流程、保持预览状态
+    import base64 as _b64
+    _img_b64 = _b64.b64encode(open(img, "rb").read()).decode("ascii")
+
+    class FakePreviewApi:
+        def __init__(self):
+            self.node_ids = []
+
+        def preview_preprocess_node(self, project_id, node_id="", sample_id=0, include_self=True):
+            self.node_ids.append(node_id)
+            return {
+                "node_id": node_id,
+                "sample_id": sample_id,
+                "ops": ["preprocess_denoise"],
+                "image_base64": _img_b64,
+                "width": 640,
+                "height": 480,
+                "affine": [1, 0, 0, 0, 1, 0],
+                "chain_hash": "h",
+            }
+
+    page8, sess8, sample8 = make_page(img, [])
+    sess8.project_id = 1
+    flushed = []
+    page8.ws.flush_pipeline = lambda: flushed.append(True)
+    page8.ws.has_upstream_preprocess = lambda _nid: True
+    page8.set_node("n3", "manual_label", {"name": "人工标注"}, {})
+    fake_preview_api = FakePreviewApi()
+    ap_mod.get_api_client = lambda: fake_preview_api
+    try:
+        page8.preview_pre.setChecked(True)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not page8._preview_active:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        check("人工标注页预处理图预览异步加载并先保存最新流程",
+              page8.preview_pre.isEnabled()
+              and page8.preview_pre.isChecked()
+              and page8._preview_active
+              and bool(flushed)
+              and fake_preview_api.node_ids == ["n3"],
+              f"checked={page8.preview_pre.isChecked()} active={page8._preview_active} "
+              f"flushed={flushed} nodes={fake_preview_api.node_ids}")
+    finally:
+        ap_mod.get_api_client = orig_get_api
+
+    page8.preview_pre.setChecked(False)
+    page8.ws.has_upstream_preprocess = lambda _nid: False
+    page8.set_node("n3", "manual_label", {"name": "人工标注"}, {})
+    app.processEvents()
+    check("预处理工具在标注节点下游时预览勾选禁用",
+          not page8.preview_pre.isEnabled()
+          and not page8.preview_pre.isChecked()
+          and "上游没有预处理" in page8.preview_pre.toolTip(),
+          f"enabled={page8.preview_pre.isEnabled()} tip={page8.preview_pre.toolTip()}")
 
     print(f"结果: {PASS} PASS / {FAIL} FAIL")
     return 1 if FAIL else 0

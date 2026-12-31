@@ -1,7 +1,9 @@
 """传统预处理服务 —— 生成派生图并记录变换参数。"""
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import math
 import os
@@ -447,3 +449,62 @@ def run_node_preprocess(
         use_cache=use_cache, on_progress=on_progress, cancel_check=cancel_check,
     )
     return {"node_id": str(node_id or ""), **report}
+
+
+def preview_node_preprocess(
+    db: Session,
+    project_id: int,
+    node_id: str,
+    sample_id: int,
+    *,
+    include_self: bool = True,
+    max_size: int = 1600,
+) -> Dict[str, Any]:
+    """内存中生成单张预处理预览（不落盘、不写样本元数据；按 max_size 降采样后以 JPEG 返回）。"""
+    from backend.services.pipeline_service import upstream_preprocess_ops
+
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise ValueError("项目不存在")
+    sample = (
+        db.query(SampleModel)
+        .filter(SampleModel.id == int(sample_id), SampleModel.project_id == project_id)
+        .first()
+    )
+    if not sample:
+        raise ValueError("样本不存在")
+    if not sample.path or not os.path.isfile(sample.path):
+        raise ValueError(f"样本原图不存在：{sample.path}")
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    ops = upstream_preprocess_ops(
+        pipeline, str(node_id or ""), include_self=include_self
+    )
+    with Image.open(sample.path) as im:
+        src = im.convert("RGB")
+    out_img, affine, steps = apply_preprocess_chain(src, ops)
+    full_w, full_h = out_img.size
+    limit = max(0, int(max_size or 0))
+    if limit and max(full_w, full_h) > limit:
+        scale = limit / float(max(full_w, full_h))
+        pw = max(1, int(round(full_w * scale)))
+        ph = max(1, int(round(full_h * scale)))
+        out_img = out_img.resize((pw, ph), Image.Resampling.BILINEAR)
+        scale_affine: Affine = (
+            pw / max(1, full_w), 0.0, 0.0,
+            0.0, ph / max(1, full_h), 0.0,
+        )
+        affine = compose_affine(scale_affine, affine)
+    buf = io.BytesIO()
+    out_img.save(buf, format="JPEG", quality=85)
+    return {
+        "node_id": str(node_id or ""),
+        "sample_id": int(sample.id),
+        "source_path": sample.path,
+        "chain_hash": chain_hash(ops),
+        "ops": [tool_id for tool_id, _ in ops],
+        "width": int(out_img.width),
+        "height": int(out_img.height),
+        "affine": [float(v) for v in affine],
+        "steps": steps,
+        "image_base64": base64.b64encode(buf.getvalue()).decode("ascii"),
+    }

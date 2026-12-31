@@ -290,6 +290,7 @@ class StartupPage(QWidget):
 
     project_open_requested = pyqtSignal(str)  # 项目名
     project_create_requested = pyqtSignal()
+    project_import_requested = pyqtSignal()
     project_delete_requested = pyqtSignal(str)  # 项目名
 
     def __init__(self, parent=None) -> None:
@@ -468,6 +469,23 @@ class StartupPage(QWidget):
         self.btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_new.clicked.connect(self.project_create_requested.emit)
         btn_row.addWidget(self.btn_new, 1)
+        self.btn_import = QPushButton("导入项目")
+        self.btn_import.setIcon(
+            fa_icon(
+                "import",
+                normal="#475569",
+                active="#2563EB",
+                on="#2563EB",
+                disabled="#CBD5E1",
+                size=15,
+            )
+        )
+        self.btn_import.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_import.setToolTip(
+            "导入其他电脑发来的项目文件夹或压缩包（.zip），继续未完成的标注"
+        )
+        self.btn_import.clicked.connect(self.project_import_requested.emit)
+        btn_row.addWidget(self.btn_import, 1)
         self.btn_delete = QPushButton("删除项目")
         self.btn_delete.setIcon(
             fa_icon(
@@ -621,11 +639,11 @@ class StartupPage(QWidget):
             self.count_label.setText(f"{len(names)} 个项目")
             if not names:
                 self.hint_label.setText(
-                    "暂无项目：点击下方「新建项目」创建，创建后会出现在此列表中。"
+                    "暂无项目：点击下方「新建项目」创建，或通过「导入项目」导入其他电脑发来的项目文件夹/压缩包。"
                 )
             else:
                 self.hint_label.setText(
-                    "双击左侧项目进入工作区；可通过下方按钮新建或删除项目。"
+                    "双击左侧项目进入工作区；可通过下方按钮新建、导入或删除项目。"
                 )
             if select and select in names:
                 for i in range(self.project_list.count()):

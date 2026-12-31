@@ -38,6 +38,7 @@ AiLabeling/
 │   │   └── tools.py                      # 工具注册表与模板 API
 │   ├── services/
 │   │   ├── project_service.py            # 项目目录骨架、根目录解析与安全目录删除
+│   │   ├── project_snapshot.py           # ★ 项目目录便携快照（project.json/标注侧车/图片副本）自动同步与项目导入（文件夹/zip）
 │   │   ├── pipeline_service.py           # pipeline_json v3 校验、默认参数/标注集补齐、上游来源解析
 │   │   ├── templates.py                  # ★ 项目与流程模板（空白/YOLO/OCR）
 │   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链、链哈希缓存与坐标逆映射
@@ -104,17 +105,18 @@ AiLabeling/
 │
 ├── tests/
 │   ├── test_e2e.py                       # 端到端 API 测试（101 条）
-│   ├── test_new_features.py              # 新功能测试（60 条）
+│   ├── test_new_features.py              # 新功能测试（61 条）
 │   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
 │   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑/AI 微调测试（49 条）
 │   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
-│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助/标签选择链路与底部对齐测试（26 条）
+│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助/标签选择链路与预处理预览可用性测试（28 条）
 │   ├── test_p1_annotation_sets.py        # 单流程 + 标注集隔离/端口类型校验/链哈希预处理缓存/导出上游来源分别与合并/前端活动标注集测试（35 条）
+│   ├── test_p1_project_import.py         # 项目便携快照自动维护/zip 与文件夹导入/标注集重映射/导入后继续标注/主页导入按钮测试（35 条）
 │   ├── test_p1_tasks.py                  # 训练池任务闭环：Mock 长任务/进度日志/运行中取消/训练页日志面板与统一训练工具测试（22 条）
 │   ├── test_p1_infer_tasks.py            # 8.2 推理页非阻塞：后台推理任务/进度失败统计/取消/推理页交互测试（25 条）
-│   ├── test_p1_flow_status.py            # 流程节点状态/串行执行/单节点与执行到当前/失败定位/过期/统一工具/节点关系连线与刷新界面测试（32 条）
-│   ├── test_p1_export_tasks.py           # 8.4 预览 image_source/后台导出与预处理任务/取消/统一导出页与预处理页测试（39 条）
+│   ├── test_p1_flow_status.py            # 流程节点状态/串行执行/单节点与执行到当前/失败定位/过期/统一工具/节点关系连线/链路类型保护与刷新界面测试（34 条）
+│   ├── test_p1_export_tasks.py           # 8.4 预览 image_source/后台导出与预处理任务/取消/统一导出页与预处理页异步预览与防抖测试（41 条）
 │   ├── test_p1_sample_tool_ux.py         # 8.5 样本条状态筛选/缩略图占位重试/工具面板最近使用与系统工具规则测试（29 条）
 │   ├── test_p2_engines.py                # P2-8 推理引擎：状态接口/Mock与auto回退/显式提示/YOLO/PaddleOCR/SAM适配与推理页测试（39 条）
 │   ├── test_p4_prepare.py                # P4 envmanger 报告、共享 torch 机制、模板 API、首页环境面板与模型下载对话框测试（34 条）
@@ -212,6 +214,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等，按 
 |------|------|------|
 | GET | `/api/projects` | 项目列表 |
 | POST | `/api/projects` | 创建项目（支持自定义 `root_dir` 并创建目录骨架；可传 `template` 带出任务类型、标签与流程节点） |
+| POST | `/api/projects/import` | 导入项目文件夹或 `.zip` 压缩包（读取 `project.json` 快照与 `annotations/sample_*.json` 侧车，重建项目/流程/标签/标注集/样本/标注并重映射图片与冲突标注集 ID） |
 | GET/PUT/DELETE | `/api/projects/{id}` | 项目详情/更新/删除；DELETE 支持 `delete_files=false`（默认，保留本地目录）/`true`（经安全校验后删除 `root_dir`） |
 | GET/PUT | `/api/projects/{id}/pipeline` | 读取/保存规范化流程（v3：`nodes` + `links`，校验端口兼容并补齐标注集 ID） |
 | GET/POST | `/api/projects/{id}/annotation-sets` | 标注集列表/新建（`id/name/labels`；流程规范化和标注写入时也会自动补建） |
@@ -240,6 +243,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等，按 
 | 方法 | 路由 | 说明 |
 |------|------|------|
 | POST | `/api/preprocess/run` | 单节点预处理，生成派生图并返回变换参数（支持 `node_id` 上游链） |
+| POST | `/api/preprocess/preview` | 在内存中计算单张样本的节点预处理链预览并返回 base64 PNG（不落盘、不写样本元数据），用于原图/预览切换与标注页只读预览 |
 | POST | `/api/preprocess/node` | 按节点上游完整预处理链生成/复用派生图（同步单张/整批）：按 `(sample_id, chain_hash)` 缓存到 `derived/chains/<chain_hash>/`，返回 `affine/steps/cached/chain_hash` |
 | POST | `/api/preprocess/tasks` | 创建后台预处理链任务（整批派生图，进度/日志/取消，结果含 `processed/total/cached/generated/chain_hash/ops`） |
 | GET/POST | `/api/preprocess/tasks/{job_id}` / `cancel` | 查询/取消预处理任务；`GET /api/preprocess/projects/{id}/preprocess-tasks` 列表 |
@@ -364,13 +368,29 @@ coco_det|coco_seg/
 - `manifest.json` 记录 `splits.counts`、`splits.files`、`val_ratio/test_ratio/seed`；
 - `image_source=preprocessed` 时按节点 `links` 解析各标注来源的上游预处理节点链，对原图执行链式处理并生成结果图，同时把标注坐标经组合仿射变换映射到结果图坐标系。缓存按稳定身份 `(sample_id, chain_hash)` 落在 `derived/chains/<chain_hash>/<sample_id>_<stem>.png`，元数据写入 `sample.meta_json["derived"][chain_hash]`，同一预处理链跨节点/来源复用。当前支持 `resize / rotate / gray / denoise / brightness` 的组合。
 
+### 6.5 项目目录便携快照与项目导入
+
+项目数据提交后由 SQLAlchemy Session 监听器自动同步便携快照到项目根目录，用于直接把项目文件夹压缩/拷贝到另一台电脑继续标注：
+
+```
+<项目根目录>/
+├── project.json                     # 格式标记、项目元数据/流程/标签/标注集、样本清单与相对图片路径
+├── annotations/sample_<id>.json     # 每个样本的标注列表（标注变更时增量更新）
+└── images/                          # 样本图片便携副本（原图不在项目目录内时自动复制，重名自动加后缀）
+```
+
+- `project.json` 中 `format="ailabeling_project"`、`schema_version=1`；样本条目记录相对图片路径、原始路径、宽高、状态、元数据与标注侧车路径。
+- 导入 API 支持项目文件夹或 `.zip` 压缩包（安全解压、拒绝路径穿越与符号链接、自动识别压缩包内的项目顶层目录）；默认复制到本地 `project/<唯一项目名>/`，也支持指定 `root_dir`。
+- 导入时重建项目、流程、标签、标注集、样本与标注；样本路径重定向到新项目目录内的图片；`image_loader` 的图片目录与旧项目根目录下的流程路径自动重映射；与其他项目冲突的标注集 ID 自动生成新 ID 并同步更新流程节点与标注；缺失图片保留样本并给出警告。
+- 重名项目自动追加 `_2`、`_3` 等后缀；导入后项目立即出现在首页列表，可双击打开继续标注，后续修改会继续同步新目录的快照。
+
 ---
 
 ## 7. 前端界面架构
 
 ### 7.1 主窗口布局
 
-- 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 删除项目」左右按钮，右侧为「环境准备」面板（各环境依赖就绪状态、重新检查、勾选后一键安装缺失依赖，CUDA 默认不勾选；「模型下载」打开模型下载中心对话框，可从魔搭 ModelScope / HuggingFace / 镜像 / 官方直链一键下载模型到 `backend/model_zoo/`，显示列表/状态/进度并支持取消/删除）；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；
+- 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 导入项目 / 删除项目」按钮，右侧为「环境准备」面板（各环境依赖就绪状态、重新检查、勾选后一键安装缺失依赖，CUDA 默认不勾选；「模型下载」打开模型下载中心对话框，可从魔搭 ModelScope / HuggingFace / 镜像 / 官方直链一键下载模型到 `backend/model_zoo/`，显示列表/状态/进度并支持取消/删除）；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；「导入项目」支持选择项目文件夹或 `.zip` 压缩包，导入后可继续标注；
 - 新建项目对话框：输入项目名称并选择项目/流程模板（空白、YOLO 检测/分割/OBB/姿态/分类、OCR），创建时由后端带出任务类型、标签与流程节点；
 - 菜单栏最前面的「主页」可随时保存待同步数据并返回启动首页；菜单栏不再单独提供「项目管理」菜单；
 - 打开项目后切换为工作区，左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、流程节点视图（单流程节点，拖拽/连线/右键编辑前后关系）；启动首页时隐藏该 Dock；
@@ -390,7 +410,7 @@ coco_det|coco_seg/
 - **AI 预标注微调**：人工标注页与 OCR 标注页中 AI 标注（`auto:*`）解锁为可直接编辑：选择模式拖动/缩放/拖顶点/Alt 删顶点/双击边插点、OCR 标签内联改文本、橡皮擦或双击/Delete 删除、Ctrl+D 复制；首次修改（或删除）即转为人工标注（保留 `ann_id`，`producer=manual`、`locked=false`，进入撤销栈与批量同步，撤销可恢复 auto）；另提供「采纳本张 AI / 采纳全部 AI」按钮把未改动的 AI 标注批量转为人工；模型推理页仍只读展示 AI 结果；
 - **SAM 交互式辅助**：人工标注页工具条新增「智能分割（SAM）」工具（`wand-sparkles` 图标，快捷键 `S`），画布左键点选正样本 / Ctrl 或 Shift 点为负样本 / 拖框提示，右键或 Esc 清除提示（显示绿正点、红负点与提示框）；右侧新增「AI 辅助」Tab，含模型下拉（SAM 2.1 Tiny / Small / Base+ / Large）、提示状态、「生成多边形」「清除提示」「用 SAM 精修选中」及「下载模型…」（打开模型下载中心）；生成结果写入人工多边形（走撤销/同步），精修可把选中矩形/多边形等替换为贴合轮廓的 manual 多边形；模型权重统一放 `backend/model_zoo/sam/`，未安装时使用 Mock；
 - **画布行为**：面板折叠/展开、窗口缩放时图片保持居中；自动适应状态重新适配，手动缩放状态保持倍率居中；同路径刷新不重解码并保留缩放；
-- **标注集与预处理预览**：人工标注 / OCR 标注页按当前活动节点标注集读写标注，并提供「预处理图预览」只读开关（调用 `/api/preprocess/node` 显示节点上游预处理链派生图，按返回仿射映射叠加层，标注坐标真值仍为原图坐标）；推理页支持「使用预处理图」并按节点标注集写入 AI 标注；预处理页可一键生成当前节点上游完整预处理链图（显示缓存命中）与整批链任务；导出页按导出节点上游 `links` 选择标注来源并支持合并上游来源。
+- **标注集与预处理预览**：人工标注 / OCR 标注页按当前活动节点标注集读写标注，并提供「预处理图预览」只读开关；仅当当前标注节点通过上游 `links` 连接了预处理节点时才可勾选（预处理工具位于标注工具下游时勾选禁用并提示原因）。预览调用 `/api/preprocess/preview` 在内存中生成 base64 图像（最长边降采样至 1600 并以 JPEG 返回，异步后台线程执行 + 防抖，过期请求按令牌丢弃），不落盘、不写样本缓存，按返回仿射映射叠加层，标注坐标真值仍为原图坐标；推理页支持「使用预处理图」并按节点标注集写入 AI 标注；预处理页提供「预览预处理效果」按钮在原始图片与当前节点预处理链内存预览之间切换（同样异步防抖），另提供「整批生成派生图」后台任务把派生图缓存到 `derived/chains/` 供下游预处理推理/导出复用；导出页按导出节点上游 `links` 选择标注来源并支持合并上游来源。
 
 ### 7.3 图片切换与绘制性能
 
@@ -475,6 +495,7 @@ python tests\test_p1_import.py
 python tests\test_p1_complete.py
 python tests\test_p1_canvas.py
 python tests\test_p1_annotation_sets.py
+python tests\test_p1_project_import.py
 python tests\test_p1_tasks.py
 python tests\test_p1_infer_tasks.py
 python tests\test_p1_flow_status.py

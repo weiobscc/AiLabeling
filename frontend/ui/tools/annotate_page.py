@@ -28,6 +28,7 @@ from frontend.api_client import get_api_client
 from frontend.schema import Sample
 from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 from frontend.ui.tools.image_canvas import ImageCanvas
+from frontend.ui.tools.preview_async import AsyncPreviewRequester
 from frontend.ui.tools.view_common import build_overlays, label_color, sample_summary
 from frontend.ui.tools.workbench import AnnotationWorkbench, ToggleListWidget
 
@@ -74,6 +75,10 @@ class AnnotatePage(AnnotationWorkbench):
         self._preview_cache: dict = {}
         self._preview_affine = None
         self._preview_active = False
+        self._preview_token = -1
+        self._preview_req = AsyncPreviewRequester(self, delay_ms=140)
+        self._preview_req.ready.connect(self._on_preview_ready)
+        self._preview_req.failed.connect(self._on_preview_failed)
         # 先建面板页（含 label_combo），供 _build_content 填充类别建议使用
         self.populate_param_panel(self.param_body)
         self._build_content()
@@ -82,6 +87,9 @@ class AnnotatePage(AnnotationWorkbench):
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
         self._node_id = node_id
         self._tool_id = tool_id
+        self._preview_req.cancel()
+        self._preview_token = -1
+        self._preview_cache.clear()
         self._tool_name = meta.get("name", self._tool_name)
         self.title.setText(self._tool_name)
         label = str(params.get("label") or "").strip()
@@ -89,6 +97,7 @@ class AnnotatePage(AnnotationWorkbench):
             if self.label_combo.findText(label) < 0:
                 self.label_combo.addItem(label)
             self.label_combo.setCurrentText(label)
+        self.update_preview_availability()
 
     # ------------------------------------------------------------------ #
     # 中央内容（工具条 + 画布）
@@ -370,47 +379,128 @@ class AnnotatePage(AnnotationWorkbench):
     def _current_node_id(self) -> str:
         return str(getattr(self, "_node_id", "") or "")
 
-    def _preview_info_for(self, sample, force: bool = False) -> Optional[dict]:
-        if sample is None or not getattr(sample, "db_id", 0):
-            return None
-        project_id = getattr(self.session, "project_id", None)
-        if not project_id:
-            return None
-        key = (int(sample.db_id), self._current_node_id())
-        if not force and key in self._preview_cache:
-            return self._preview_cache[key]
-        try:
-            report = get_api_client().preprocess_node(
-                project_id, node_id=self._current_node_id(),
-                sample_ids=[sample.db_id], use_cache=True,
-            )
-        except Exception:  # noqa: BLE001
-            return None
-        if not report or not report.get("ops"):
-            return None
-        results = report.get("results") or []
-        if not results:
-            return None
-        info = results[0]
-        if not info.get("derived_path"):
-            return None
-        self._preview_cache[key] = info
-        return info
+    def _preview_available(self) -> bool:
+        checker = getattr(self.ws, "has_upstream_preprocess", None)
+        if callable(checker):
+            try:
+                return bool(checker(self._current_node_id()))
+            except Exception:  # noqa: BLE001
+                return False
+        return True
 
-    def _on_preview_toggled(self, checked: bool) -> None:
-        self._preview_active = bool(checked)
-        self._preview_affine = None
-        if checked:
-            sample = self._current()
-            if sample is not None and self._preview_info_for(sample, force=True) is None:
-                self.ws.message("当前节点上游未配置预处理节点或预览生成失败，已保持原图显示", 3000)
-                self._preview_active = False
+    def update_preview_availability(self) -> None:
+        """按当前标注节点上游是否有预处理节点，启用/禁用预处理图预览勾选。"""
+        if not hasattr(self, "preview_pre"):
+            return
+        available = self._preview_available()
+        self.preview_pre.setEnabled(available)
+        self._preview_req.cancel()
+        self._preview_token = -1
+        self._preview_cache.clear()
+        if available:
+            self.preview_pre.setToolTip(
+                "按当前节点上游预处理链生成内存预览图并叠加映射后的标注（只读预览，"
+                "不落盘；标注坐标真值仍为原图坐标）"
+            )
+            if self.preview_pre.isChecked() and self.isVisible():
+                self.refresh()
+        else:
+            self.preview_pre.setToolTip(
+                "当前标注节点上游没有预处理节点（预处理工具需放在标注节点上游并建立连线），"
+                "无法开启预处理图预览"
+            )
+            was_checked = self.preview_pre.isChecked()
+            if was_checked:
                 self.preview_pre.blockSignals(True)
                 self.preview_pre.setChecked(False)
                 self.preview_pre.blockSignals(False)
-        if self.canvas is not None:
-            self.canvas.set_readonly(False)
+                self._preview_active = False
+                self._preview_affine = None
+            if was_checked and self.isVisible():
+                self.refresh()
+
+    def _preview_cache_key(self, sample) -> tuple:
+        return (int(getattr(sample, "db_id", 0) or 0), self._current_node_id())
+
+    def _schedule_preview(self, sample) -> None:
+        if sample is None or not getattr(sample, "db_id", 0):
+            return
+        if not self.preview_pre.isChecked():
+            return
+        project_id = getattr(self.session, "project_id", None)
+        if not project_id:
+            return
+        key = self._preview_cache_key(sample)
+        if key in self._preview_cache:
+            return
+        flush = getattr(self.ws, "flush_pipeline", None)
+        if callable(flush):
+            flush()
+        pid = int(project_id)
+        node_id = self._current_node_id()
+        sample_id = int(sample.db_id)
+
+        def fetch():
+            return get_api_client().preview_preprocess_node(
+                pid,
+                node_id=node_id,
+                sample_id=sample_id,
+                include_self=False,
+            )
+
+        self._preview_token = self._preview_req.request(fetch)
+
+    def _on_preview_ready(self, token: int, report: object) -> None:
+        if int(token) != int(self._preview_token) or not self.preview_pre.isChecked():
+            return
+        sample = self._current()
+        if sample is None or not isinstance(report, dict):
+            return
+        if not report.get("ops") or not report.get("image_base64"):
+            self._fail_preview("上游未产生预处理结果")
+            return
+        self._preview_cache[self._preview_cache_key(sample)] = report
         self.refresh()
+
+    def _on_preview_failed(self, token: int, err: str) -> None:
+        if int(token) != int(self._preview_token):
+            return
+        self._fail_preview(str(err))
+
+    def _fail_preview(self, err: str) -> None:
+        self._preview_req.cancel()
+        self._preview_token = -1
+        self._preview_active = False
+        self._preview_affine = None
+        if self.preview_pre.isChecked():
+            self.preview_pre.blockSignals(True)
+            self.preview_pre.setChecked(False)
+            self.preview_pre.blockSignals(False)
+        self.ws.message(
+            f"预处理图预览失败：{err}（请确认预处理节点位于当前标注节点上游并已连线）",
+            4500,
+        )
+        self.refresh()
+
+    def _on_preview_toggled(self, checked: bool) -> None:
+        if checked:
+            sample = self._current()
+            if sample is None or not self._preview_available():
+                self.preview_pre.blockSignals(True)
+                self.preview_pre.setChecked(False)
+                self.preview_pre.blockSignals(False)
+                return
+            self._preview_active = False
+            self._preview_affine = None
+            self.refresh()
+        else:
+            self._preview_req.cancel()
+            self._preview_token = -1
+            self._preview_active = False
+            self._preview_affine = None
+            if self.canvas is not None:
+                self.canvas.set_readonly(False)
+            self.refresh()
 
     # ------------------------------------------------------------------ #
     # 数据访问
@@ -751,6 +841,8 @@ class AnnotatePage(AnnotationWorkbench):
         super().refresh()  # 底部样本条与标签管理
         sample = self._current()
         if sample is None:
+            self._preview_req.cancel()
+            self._preview_token = -1
             self.canvas.set_readonly(False)
             self.canvas.set_image_path("")
             self.sample_info.setText("尚无样本\n请先加载图片文件夹并选择一个样本")
@@ -759,23 +851,45 @@ class AnnotatePage(AnnotationWorkbench):
         self._preview_affine = None
         display_path = sample.path
         preview_note = ""
+        available = self._preview_available()
+        self.preview_pre.setEnabled(available)
+        if not available and self.preview_pre.isChecked():
+            self.preview_pre.blockSignals(True)
+            self.preview_pre.setChecked(False)
+            self.preview_pre.blockSignals(False)
+        info = None
         if self.preview_pre.isChecked():
-            info = self._preview_info_for(sample)
+            info = self._preview_cache.get(self._preview_cache_key(sample))
             if info is not None:
                 self._preview_active = True
-                display_path = str(info.get("derived_path") or sample.path)
                 affine = info.get("affine") or []
                 self._preview_affine = (
                     [float(v) for v in affine] if len(affine) == 6 else None
                 )
                 preview_note = (
-                    "\n当前显示：预处理图预览（只读，标注坐标仍为原图坐标）"
+                    "\n当前显示：预处理图预览（只读，内存预览未落盘，标注坐标仍为原图坐标）"
                 )
             else:
                 self._preview_active = False
+                preview_note = "\n当前显示：原图（正在生成预处理预览…）"
+                self._schedule_preview(sample)
         else:
             self._preview_active = False
-        ok = self.canvas.set_image_path(display_path)
+            self._preview_req.cancel()
+            self._preview_token = -1
+        if self._preview_active and info is not None:
+            import base64 as _base64
+            try:
+                data = _base64.b64decode(str(info.get("image_base64") or ""))
+            except Exception:  # noqa: BLE001
+                data = b""
+            key = (
+                f"preview:{sample.db_id}:{self._current_node_id()}:"
+                f"{info.get('chain_hash', '')}"
+            )
+            ok = self.canvas.set_image_data(data, cache_key=key) if data else False
+        else:
+            ok = self.canvas.set_image_path(display_path)
         if not ok:
             self.sample_info.setText(f"无法加载图像：{display_path}")
             return

@@ -45,6 +45,22 @@ class ProjectResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ProjectImportRequest(BaseModel):
+    source_path: str = Field(..., min_length=1)
+    name: str = ""
+    root_dir: str = ""
+
+
+class ProjectImportResponse(BaseModel):
+    project: ProjectResponse
+    samples_imported: int = 0
+    annotations_imported: int = 0
+    labels_created: int = 0
+    annotation_sets_created: int = 0
+    warnings: List[str] = []
+    summary: str = ""
+
+
 class LabelCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
 
@@ -226,6 +242,27 @@ class ChainPreprocessResponse(BaseModel):
     chain_hash: str = ""
     ops: List[str] = []
     results: List[ChainPreprocessResult] = []
+
+
+class PreprocessPreviewRequest(BaseModel):
+    project_id: int
+    node_id: str = ""
+    sample_id: int = 0
+    include_self: bool = True
+    max_size: int = 1600
+
+
+class PreprocessPreviewResponse(BaseModel):
+    node_id: str = ""
+    sample_id: int = 0
+    source_path: str = ""
+    chain_hash: str = ""
+    ops: List[str] = []
+    width: int = 0
+    height: int = 0
+    affine: List[float] = []
+    steps: List[Dict[str, Any]] = []
+    image_base64: str = ""
 
 
 class PreprocessResult(BaseModel):

@@ -22,10 +22,12 @@ from backend.routers import (
 )
 from backend.services.job_service import worker as job_worker
 from backend.services.model_store import ensure_model_dirs
+from backend.services.project_snapshot import register_project_snapshot_listeners
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    register_project_snapshot_listeners()
     init_db()
     ensure_model_dirs()
     job_worker.start()

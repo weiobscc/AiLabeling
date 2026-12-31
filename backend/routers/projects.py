@@ -27,6 +27,8 @@ from backend.schemas import (
     LabelDeleteResponse,
     MessageResponse,
     ProjectCreate,
+    ProjectImportRequest,
+    ProjectImportResponse,
     ProjectResponse,
     ProjectUpdate,
 )
@@ -170,6 +172,23 @@ def create_project(body: ProjectCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(project)
     return _project_to_response(project)
+
+
+@router.post("/import", response_model=ProjectImportResponse, status_code=201)
+def import_project(body: ProjectImportRequest, db: Session = Depends(get_db)):
+    from backend.services.project_snapshot import import_project_from_path
+
+    try:
+        report = import_project_from_path(
+            db,
+            source_path=body.source_path,
+            name=body.name,
+            root_dir=body.root_dir,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    project = report.pop("project")
+    return ProjectImportResponse(project=_project_to_response(project), **report)
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)

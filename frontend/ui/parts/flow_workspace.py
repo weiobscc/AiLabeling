@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from PyQt6.QtCore import QEventLoop, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QImageReader
@@ -160,13 +160,85 @@ class FlowWorkspace(QWidget):
         self.session.sig_reloaded.connect(self._on_session_reloaded)
         self.store = Store(self)
         self._pipeline_ctrl = None
+        self._pipeline_flush: Optional[Callable[[], None]] = None
         self._active_node_id: str = ""
         self._active_tool_id: str = ""
         self._active_kind: str = ""
         self._build_ui()
 
+    def set_pipeline_flush_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        self._pipeline_flush = callback
+
+    def flush_pipeline(self) -> None:
+        """立即提交尚未保存的流程结构/参数变更，避免预览/推理读取旧流程。"""
+        if self._pipeline_flush is None:
+            return
+        try:
+            self._pipeline_flush()
+        except Exception:  # noqa: BLE001
+            pass
+
     def flush_pending(self) -> None:
         self.session.flush_pending()
+        self.flush_pipeline()
+
+    def upstream_preprocess_tools(
+        self, node_id: str, include_self: bool = False
+    ) -> List[str]:
+        """沿当前流程 links 向上游收集预处理工具 id（按流程顺序）。"""
+        ctrl = self._pipeline_ctrl
+        if ctrl is None:
+            return []
+        try:
+            pipeline = ctrl.pipeline()
+        except Exception:  # noqa: BLE001
+            return []
+        nodes = {
+            str(n.get("id")): n
+            for n in (pipeline.get("nodes") or [])
+            if isinstance(n, dict) and n.get("id")
+        }
+        rev: dict = {}
+        for link in pipeline.get("links") or []:
+            if not isinstance(link, dict):
+                continue
+            src = str(link.get("from") or "")
+            dst = str(link.get("to") or "")
+            if src and dst:
+                rev.setdefault(dst, []).append(src)
+        target = str(node_id or "")
+        found = set()
+        if include_self and target in nodes:
+            found.add(target)
+        stack = list(rev.get(target, []))
+        while stack:
+            cur = stack.pop()
+            if cur in found or cur not in nodes:
+                continue
+            found.add(cur)
+            stack.extend(rev.get(cur, []))
+        def _key(nid: str):
+            node = nodes[nid]
+            return (
+                int(node.get("level", 0) or 0),
+                int(node.get("order", 0) or 0),
+                nid,
+            )
+        out: List[str] = []
+        for nid in sorted(found, key=_key):
+            tid = str(nodes[nid].get("tool_id") or "")
+            if tid.startswith("preprocess_"):
+                out.append(tid)
+        return out
+
+    def has_upstream_preprocess(self, node_id: str) -> bool:
+        return bool(self.upstream_preprocess_tools(node_id, include_self=False))
+
+    def _refresh_preview_availability(self) -> None:
+        for page in (self.annotate_page, self.ocr_page):
+            fn = getattr(page, "update_preview_availability", None)
+            if callable(fn):
+                fn()
 
     def _on_session_reloaded(self) -> None:
         self.refresh_all()
@@ -182,6 +254,8 @@ class FlowWorkspace(QWidget):
             controller.node_params_changed.connect(self.mark_nodes_stale)
         if hasattr(controller, "structure_changed"):
             controller.structure_changed.connect(self.mark_structure_stale)
+        if hasattr(controller, "pipeline_changed"):
+            controller.pipeline_changed.connect(self._refresh_preview_availability)
         if hasattr(controller, "execute_requested"):
             controller.execute_requested.connect(self._on_execute_requested)
 
@@ -428,6 +502,7 @@ class FlowWorkspace(QWidget):
 
     def activate_node(self, instance_id: str, tool_id: str, name: str = "") -> None:
         """点击左侧流程节点：按节点类型加载右侧工具工作区。"""
+        self.flush_pipeline()
         try:
             meta = get_tool(tool_id)
         except KeyError:

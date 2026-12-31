@@ -545,6 +545,9 @@ class ExportPage(QWidget):
             return
         if self._task_id is None:
             self.btn_generate.setEnabled(True)
+        flush = getattr(self.ws, "flush_pipeline", None)
+        if callable(flush):
+            flush()
         fmt = self._format()
         is_ocr = self._is_ocr(fmt)
         ctx = {
@@ -663,6 +666,9 @@ class ExportPage(QWidget):
         out = self._current_dir()
         self.ws.update_active_node_params(self._collect_params())
         self.session.flush_pending()
+        flush = getattr(self.ws, "flush_pipeline", None)
+        if callable(flush):
+            flush()
         api = get_api_client()
         is_ocr = self._is_ocr()
         source_ids = self._source_set_ids()
