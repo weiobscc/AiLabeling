@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import os
+import threading
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -48,9 +50,19 @@ _CARD_STYLE = (
     " border-radius: 12px; }"
 )
 
+_STOP_BTN = """
+QPushButton { background: #FFFFFF; color: #B91C1C; border: 1px solid #FECACA;
+  border-radius: 8px; padding: 5px 12px; font-size: 12px; }
+QPushButton:hover { background: #FEF2F2; border-color: #FCA5A5; }
+QPushButton:disabled { color: #E2E8F0; border-color: #F1F5F9; background: #FFFFFF; }
+"""
+
 
 class ExportPage(QWidget):
     """生成数据集导出页（支持 export_yolo / export_paddleocr 节点）。"""
+
+    preview_ready = pyqtSignal(int, object)
+    preview_failed = pyqtSignal(int, str)
 
     def __init__(self, ws) -> None:
         super().__init__()
@@ -62,6 +74,14 @@ class ExportPage(QWidget):
         self._manual_dir = False
         self._loading = False
         self._last_output_dir = ""
+        self._preview_gen = 0
+        self._preview_ctx: dict = {}
+        self._task_id = None
+        self._task_timer = QTimer(self)
+        self._task_timer.setInterval(300)
+        self._task_timer.timeout.connect(self._poll_task)
+        self.preview_ready.connect(self._on_preview_ready)
+        self.preview_failed.connect(self._on_preview_failed)
         self._build_ui()
         self.refresh()
 
@@ -236,10 +256,38 @@ class ExportPage(QWidget):
         self.btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open.setStyleSheet(_BTN)
         self.btn_open.setIcon(fa_icon("folder-open", size=14))
+        self.btn_cancel_task = QPushButton("停止导出")
+        self.btn_cancel_task.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel_task.setStyleSheet(_STOP_BTN)
+        self.btn_cancel_task.setIcon(fa_icon("circle-stop", normal="#DC2626", active="#B91C1C", size=14))
+        self.btn_cancel_task.setToolTip("取消当前导出任务（在检查点停止）")
+        self.btn_cancel_task.setEnabled(False)
+        self.btn_cancel_task.clicked.connect(self._cancel_task)
         act.addWidget(self.btn_generate)
+        act.addWidget(self.btn_cancel_task)
         act.addWidget(self.btn_open)
         act.addStretch()
         root.addLayout(act)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.task_status_label = QLabel("就绪（导出任务在后台执行）")
+        self.task_status_label.setStyleSheet("font-size: 12px; color: #475569;")
+        status_row.addWidget(self.task_status_label, 1)
+        self.task_progress = QProgressBar()
+        self.task_progress.setRange(0, 100)
+        self.task_progress.setValue(0)
+        self.task_progress.setFixedWidth(180)
+        self.task_progress.setTextVisible(True)
+        self.task_progress.setStyleSheet(
+            "QProgressBar { border: 1px solid #D5DDE9; border-radius: 7px;"
+            " background: #F8FAFC; text-align: center; font-size: 11px;"
+            " color: #334155; height: 16px; }"
+            "QProgressBar::chunk { background: #2563EB; border-radius: 6px; }"
+        )
+        self.task_progress.setVisible(False)
+        status_row.addWidget(self.task_progress)
+        root.addLayout(status_row)
 
         log_head = QHBoxLayout()
         log_head.setSpacing(6)
@@ -274,6 +322,17 @@ class ExportPage(QWidget):
         self.btn_browse.clicked.connect(self._browse)
         self.btn_generate.clicked.connect(self.generate)
         self.btn_open.clicked.connect(self._open_output)
+        self.btn_cancel_task.clicked.connect(self._cancel_task)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._task_id is not None and not self._task_timer.isActive():
+            self._task_timer.start()
+            self._poll_task()
+
+    def hideEvent(self, event) -> None:
+        self._task_timer.stop()
+        super().hideEvent(event)
 
     # ------------------------------------------------------------------ #
     def _mode(self) -> str:
@@ -420,63 +479,130 @@ class ExportPage(QWidget):
             self.ws.message(f"无法打开目录：{out}", 3000)
 
     # ------------------------------------------------------------------ #
+    def _set_task_running(self, running: bool) -> None:
+        self.btn_generate.setEnabled(
+            (not running) and bool(self.session.samples) and bool(self.session.project_id)
+        )
+        self.btn_cancel_task.setEnabled(running and self._task_id is not None)
+
+    def _set_task_status(self, text: str, color: str = "#475569", bold: bool = False) -> None:
+        weight = "font-weight: 600;" if bold else ""
+        self.task_status_label.setStyleSheet(f"font-size: 12px; color: {color}; {weight}")
+        self.task_status_label.setText(text)
+
     def refresh(self) -> None:
         self._update_dir_display()
         if hasattr(self, "branch_label"):
             self.branch_label.setText(f"分支：{self._branch_name()}")
         s = self.session
         if not s.samples or not s.project_id:
+            self._preview_gen += 1
             self.preview_label.setText(
                 "尚无数据：请先通过「加载图片」选择文件夹并完成标注。"
             )
-            self.btn_generate.setEnabled(False)
+            if self._task_id is None:
+                self.btn_generate.setEnabled(False)
             return
-        self.btn_generate.setEnabled(True)
-        inc = self.chk_auto.isChecked()
-        api = get_api_client()
-        branch = self._branch_id()
-        if self._tool_id == "export_paddleocr":
-            try:
-                st = api.preview_export(
-                    s.project_id,
-                    include_auto=inc,
-                    format=f"paddleocr_{self._mode()}",
-                    branch_id=branch,
-                )
-            except Exception:
-                st = {"images": 0, "boxes": 0, "texts": 0, "empty": 0}
-            src = "人工 + AI" if inc else "仅人工真值"
-            self.preview_label.setText(
-                f"分支：{self._branch_name()}　来源：{src}　样本 {len(s.samples)} 张\n"
-                f"将导出 OCR 模式 {self._mode()}：{st.get('images', 0)} 张图 · "
-                f"{st.get('boxes', 0)} 个文本框（含文本 {st.get('texts', 0)} 条）\n"
-                f"输出：{self._target_dir()}"
-                + (f"\n（{st.get('empty', 0)} 张无有效OCR标注会被跳过）"
-                   if st.get("empty") else "")
-            )
-            return
-        try:
-            st = api.preview_export(
-                s.project_id, include_auto=inc, format=self._format(),
-                branch_id=branch,
-            )
-        except Exception:
-            st = {"images": 0, "boxes": 0, "classes": 0, "empty": 0, "no_size": 0}
-        src = "人工 + AI" if inc else "仅人工真值"
-        img_src = "流程预处理后" if self._image_source() == "preprocessed" else "原图"
-        no_manual = sum(1 for sm in s.samples if s.has_manual(sm))
+        if self._task_id is None:
+            self.btn_generate.setEnabled(True)
+        is_ocr = self._tool_id == "export_paddleocr"
+        ctx = {
+            "project_id": int(s.project_id),
+            "include_auto": self.chk_auto.isChecked(),
+            "is_paddle": is_ocr,
+            "mode": self._mode(),
+            "format": self._format(),
+            "fmt": f"paddleocr_{self._mode()}" if is_ocr else self._format(),
+            "branch_id": self._branch_id(),
+            "branch_name": self._branch_name(),
+            "requested_source": self._image_source(),
+            "sample_count": len(s.samples),
+            "no_manual": sum(1 for sm in s.samples if s.has_manual(sm)),
+            "target_dir": self._target_dir(),
+            "val": float(self.val_spin.value()),
+            "test": float(self.test_spin.value()),
+            "seed": int(self.seed_spin.value()),
+            "configs": self.chk_configs.isChecked(),
+        }
+        token = self._preview_gen + 1
+        self._preview_gen = token
+        self._preview_ctx = ctx
         self.preview_label.setText(
-            f"分支：{self._branch_name()} · 格式：{self._format()} · 图片源：{img_src}　来源：{src}\n"
-            f"样本 {len(s.samples)} 张 · 人工已标注 {no_manual} 张\n"
-            f"将导出：{st['images']} 张图 · {st['boxes']} 条标注 · "
-            f"{st['classes']} 个类别\n"
-            f"划分：train / val={self.val_spin.value():.2f} / test={self.test_spin.value():.2f}"
-            f" · seed={int(self.seed_spin.value())}\n输出：{self._target_dir()}"
-            + (f"\n（{st.get('empty', 0)} 张无有效标注会被跳过）" if st.get("empty") else "")
+            f"正在统计导出效果（分支：{ctx['branch_name']}）…"
         )
+        threading.Thread(
+            target=self._fetch_preview, args=(token, ctx), daemon=True
+        ).start()
+
+    def _fetch_preview(self, token: int, ctx: dict) -> None:
+        try:
+            api = get_api_client()
+            st = api.preview_export(
+                ctx["project_id"],
+                include_auto=ctx["include_auto"],
+                format=ctx["fmt"],
+                branch_id=ctx["branch_id"],
+                image_source=ctx["requested_source"],
+            )
+            self.preview_ready.emit(int(token), st)
+        except Exception as exc:  # noqa: BLE001
+            self.preview_failed.emit(int(token), str(exc))
+
+    def _on_preview_ready(self, token: int, st: object) -> None:
+        if int(token) != self._preview_gen:
+            return
+        ctx = dict(self._preview_ctx)
+        data = st if isinstance(st, dict) else {}
+        requested = str(ctx.get("requested_source") or "original")
+        effective = str(data.get("image_source") or "original")
+        chain = [str(c) for c in (data.get("preprocess_chain") or [])]
+        fallback = str(data.get("fallback_note") or "")
+        cached = int(data.get("cached_derived") or 0)
+        if requested == "preprocessed":
+            if effective == "preprocessed":
+                chain_text = " → ".join(chain) if chain else "无"
+                img_note = (
+                    f"流程预处理后（链：{chain_text}；已缓存派生图 {cached} 张）"
+                )
+            else:
+                img_note = f"原图（回退：{fallback or '分支未配置预处理节点'}）"
+        else:
+            img_note = "原图"
+        src = "人工 + AI" if ctx.get("include_auto") else "仅人工真值"
+        if ctx.get("is_paddle"):
+            self.preview_label.setText(
+                f"分支：{ctx.get('branch_name')}　来源：{src}　样本 {ctx.get('sample_count', 0)} 张\n"
+                f"图片源：{img_note}\n"
+                f"将导出 OCR 模式 {ctx.get('mode')}：{data.get('images', 0)} 张图 · "
+                f"{data.get('boxes', 0)} 个文本框（含文本 {data.get('texts', 0)} 条）\n"
+                f"输出：{ctx.get('target_dir')}"
+                + (f"\n（{data.get('empty', 0)} 张无有效OCR标注会被跳过）"
+                   if data.get("empty") else "")
+            )
+            return
+        self.preview_label.setText(
+            f"分支：{ctx.get('branch_name')} · 格式：{ctx.get('format')}　来源：{src}\n"
+            f"图片源：{img_note}\n"
+            f"样本 {ctx.get('sample_count', 0)} 张 · 人工已标注 {ctx.get('no_manual', 0)} 张\n"
+            f"将导出：{data.get('images', 0)} 张图 · {data.get('boxes', 0)} 条标注 · "
+            f"{data.get('classes', 0)} 个类别\n"
+            f"划分：train / val={float(ctx.get('val', 0.0)):.2f} / "
+            f"test={float(ctx.get('test', 0.0)):.2f} · seed={int(ctx.get('seed', 42))}\n"
+            f"输出：{ctx.get('target_dir')}"
+            + (f"\n（{data.get('empty', 0)} 张无有效标注会被跳过）"
+               if data.get("empty") else "")
+        )
+
+    def _on_preview_failed(self, token: int, err: str) -> None:
+        if int(token) != self._preview_gen:
+            return
+        self.preview_label.setText(f"导出统计计算失败：{err}")
 
     # ------------------------------------------------------------------ #
     def generate(self) -> None:
+        if self._task_id is not None:
+            self.ws.message("已有导出任务正在运行，请等待完成或先停止", 2500)
+            return
         if not self.session.samples:
             self.ws.message("没有数据可导出：请先加载图片并标注", 3000)
             return
@@ -488,9 +614,10 @@ class ExportPage(QWidget):
         self.session.flush_pending()
         api = get_api_client()
         branch = self._branch_id()
+        is_ocr = self._tool_id == "export_paddleocr"
         try:
-            if self._tool_id == "export_paddleocr":
-                report = api.export_paddleocr(
+            if is_ocr:
+                job = api.start_export_paddleocr_task(
                     project_id=self.session.project_id,
                     output_dir=out,
                     mode=self._mode(),
@@ -500,7 +627,7 @@ class ExportPage(QWidget):
                     image_source=self._image_source(),
                 )
             else:
-                report = api.export_dataset(
+                job = api.start_export_dataset_task(
                     project_id=self.session.project_id,
                     output_dir=out,
                     include_auto=self.chk_auto.isChecked(),
@@ -514,12 +641,114 @@ class ExportPage(QWidget):
                     branch_id=branch,
                 )
         except Exception as exc:  # noqa: BLE001
-            self.log.appendPlainText(f"[错误] 写入失败：{exc}")
+            self.log.appendPlainText(f"[错误] 启动导出任务失败：{exc}")
             self.ws.message(f"导出失败：{exc}", 4000)
             return
+        self._task_id = int((job or {}).get("id") or 0)
+        self._task_is_ocr = is_ocr
+        self._task_mode = self._mode()
+        self.task_progress.setValue(0)
+        self.task_progress.setVisible(True)
+        self._set_task_running(True)
+        self._set_task_status(
+            f"已提交导出任务 #{self._task_id}（后台执行）…", "#2563EB", True
+        )
+        logs = (job or {}).get("logs") or ["已加入导出队列"]
+        self.log.setPlainText("\n".join(str(line) for line in logs))
+        self._task_timer.start()
+        self._poll_task()
 
+    def _poll_task(self) -> None:
+        if self._task_id is None:
+            self._task_timer.stop()
+            return
+        try:
+            job = get_api_client().get_export_task(self._task_id)
+        except Exception as exc:  # noqa: BLE001
+            self._task_timer.stop()
+            self._task_id = None
+            self._set_task_running(False)
+            self._set_task_status(f"查询导出任务失败：{exc}", "#DC2626", True)
+            self.log.appendPlainText(f"[错误] 查询导出任务失败：{exc}")
+            self.ws.message(f"查询导出任务失败：{exc}", 4000)
+            return
+        status = str(job.get("status") or "")
+        logs = [str(line) for line in (job.get("logs") or [])]
+        progress = int(round(float(job.get("progress") or 0.0) * 100))
+        self.task_progress.setValue(max(0, min(100, progress)))
+        if status in ("pending", "running"):
+            if job.get("cancel_requested"):
+                prefix = "正在取消导出任务"
+            elif status == "pending":
+                prefix = "导出排队中"
+            else:
+                prefix = "导出中"
+            self._set_task_status(
+                f"{prefix}：{job.get('message') or ''}", "#2563EB", True
+            )
+            if logs:
+                self.log.setPlainText("\n".join(logs))
+            return
+
+        self._task_timer.stop()
+        job_id = self._task_id
+        self._task_id = None
+        self._set_task_running(False)
+        if status == "success":
+            self.task_progress.setValue(100)
+            report = job.get("result") or {}
+            report_dir = self._render_report(report)
+            exported = int(report.get("exported_images", 0) or 0)
+            if exported:
+                self._set_task_status(
+                    f"导出完成：{exported} 张图 · {report.get('total_boxes', 0)} 标注 → {report_dir}",
+                    "#059669", True,
+                )
+                self.ws.message(
+                    f"数据集已生成：{exported} 条 · {report.get('total_boxes', 0)} 标注 → {report_dir}",
+                    4000,
+                )
+            else:
+                self._set_task_status("导出完成，但没有可用的有效标注", "#B45309", True)
+                self.ws.message("未导出图片：没有可用的有效标注", 4000)
+            self.refresh()
+        elif status == "cancelled":
+            self._set_task_status(f"导出任务 #{job_id} 已取消", "#B45309", True)
+            if logs:
+                self.log.setPlainText("\n".join(logs))
+            self.log.appendPlainText(f"[已取消] {job.get('message') or ''}")
+            self.ws.message(f"导出任务 #{job_id} 已取消", 3500)
+        else:
+            err = str(job.get("message") or "未知错误")
+            self._set_task_status(f"导出失败：{err}", "#DC2626", True)
+            if logs:
+                self.log.setPlainText("\n".join(logs))
+            self.log.appendPlainText(f"[错误] {err}")
+            self.ws.message(f"导出失败：{err}", 4500)
+
+    def _cancel_task(self) -> None:
+        if self._task_id is None:
+            return
+        job_id = self._task_id
+        try:
+            job = get_api_client().cancel_export_task(job_id)
+        except Exception as exc:  # noqa: BLE001
+            self.ws.message(f"取消导出任务失败：{exc}", 3500)
+            return
+        if str(job.get("status")) == "cancelled":
+            self._poll_task()
+        else:
+            self.btn_cancel_task.setEnabled(False)
+            self._set_task_status(
+                f"正在取消导出任务 #{job_id}…（等待检查点停止）", "#B45309", True
+            )
+            self._poll_task()
+
+    def _render_report(self, report: dict) -> str:
         report_dir = os.path.abspath(report.get("output_dir", "") or self._target_dir())
         self._last_output_dir = report_dir
+        is_ocr = bool(getattr(self, "_task_is_ocr", self._tool_id == "export_paddleocr"))
+        mode = str(getattr(self, "_task_mode", self._mode()))
         lines = [
             report.get("summary", ""),
             "",
@@ -528,8 +757,8 @@ class ExportPage(QWidget):
             "  ├─ validation.json · export_log.txt",
             "  ├─ manifest.json",
         ]
-        if self._tool_id == "export_paddleocr":
-            label_file = "label.txt" if self._mode() == "det" else "rec_gt.txt"
+        if is_ocr:
+            label_file = "label.txt" if mode == "det" else "rec_gt.txt"
             lines.append(f"  ├─ {label_file}")
             lines.append("  └─ images/*")
         else:
@@ -558,10 +787,4 @@ class ExportPage(QWidget):
             lines.append("")
             lines.append("⚠ 没有任何包含有效标注的图片被导出（请先标注，或勾选包含 AI 预标注）。")
         self.log.setPlainText("\n".join(lines))
-        if exported:
-            self.ws.message(
-                f"数据集已生成：{exported} 条 · {report.get('total_boxes', 0)} 标注 → {report_dir}",
-                4000,
-            )
-        else:
-            self.ws.message("未导出图片：没有可用的有效标注", 4000)
+        return report_dir

@@ -19,11 +19,16 @@ from sqlalchemy.orm import Session
 from backend.database import SessionLocal
 from backend.models import JobModel, ProjectModel, SampleModel
 from backend.schemas import JobCreate
+from backend.services.dataset_export import (
+    export_dataset,
+    export_paddleocr_dataset,
+)
 from backend.services.inference_service import (
     MOCK_ENGINE,
     normalize_request,
     run_inference_sample,
 )
+from backend.services.preprocess_service import run_branch_preprocess
 from backend.services.project_service import resolve_project_root
 from backend.services.task_status import (
     STATUS_CANCELLED,
@@ -31,16 +36,17 @@ from backend.services.task_status import (
     STATUS_PENDING,
     STATUS_RUNNING,
     STATUS_SUCCESS,
+    TaskCancelled,
     normalize_status,
 )
 
 TRAIN_JOB_TYPES = {"train_yolo", "train_paddleocr"}
 INFER_JOB_TYPE = "infer"
+EXPORT_JOB_TYPES = {"export_dataset", "export_paddleocr"}
+PREPROCESS_JOB_TYPE = "preprocess"
 _LOG_MAX_LINES = 300
 
-
-class JobCancelled(Exception):
-    """任务在检查点检测到取消请求。"""
+JobCancelled = TaskCancelled
 
 
 def _now() -> str:
@@ -432,6 +438,131 @@ def _run_infer_job(
     return "", result
 
 
+def _run_export_job(
+    db: Session,
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[..., None],
+    cancel_event: threading.Event,
+) -> tuple:
+    branch = str(params.get("branch_id") or "default")
+    image_source = str(params.get("image_source") or "original")
+    mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
+
+    def _progress(pct: float, message: str, log_line: str = "") -> None:
+        on_progress(pct, message, log_line)
+        if mock_interval > 0:
+            _sleep_cancellable(mock_interval, cancel_event)
+
+    if job.job_type == "export_paddleocr":
+        result = export_paddleocr_dataset(
+            db,
+            project,
+            mode=str(params.get("mode") or "det"),
+            output_dir=str(params.get("output_dir") or ""),
+            include_auto=bool(params.get("include_auto", False)),
+            copy_images=bool(params.get("copy_images", True)),
+            branch_id=branch,
+            image_source=image_source,
+            on_progress=_progress,
+            cancel_event=cancel_event,
+        )
+    else:
+        result = export_dataset(
+            db,
+            project,
+            fmt=str(params.get("format") or "yolo_det"),
+            output_dir=str(params.get("output_dir") or ""),
+            include_auto=bool(params.get("include_auto", False)),
+            copy_images=bool(params.get("copy_images", True)),
+            image_source=image_source,
+            val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
+            test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
+            seed=int(params.get("seed", 42) or 0),
+            generate_configs=bool(params.get("generate_configs", False)),
+            branch_id=branch,
+            on_progress=_progress,
+            cancel_event=cancel_event,
+        )
+    return str(result.get("output_dir") or ""), result
+
+
+def _run_preprocess_job(
+    db: Session,
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[..., None],
+    cancel_event: threading.Event,
+) -> tuple:
+    branch = str(params.get("branch_id") or "default").strip() or "default"
+    raw_ids = params.get("sample_ids")
+    sample_ids = [int(x) for x in raw_ids] if raw_ids else None
+    use_cache = bool(params.get("use_cache", True))
+    mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
+    if sample_ids:
+        total = len(sample_ids)
+    else:
+        total = db.query(SampleModel).filter(
+            SampleModel.project_id == project.id
+        ).count()
+    state: Dict[str, Any] = {
+        "branch_id": branch,
+        "chain_hash": "",
+        "ops": [],
+        "total": int(total),
+        "processed": 0,
+        "failed": 0,
+        "cached": 0,
+    }
+    on_progress(
+        0.0,
+        f"预处理中（分支 {branch}）：0/{total}",
+        f"开始生成分支预处理链（分支 {branch}，共 {total} 张，缓存复用={use_cache}）",
+        result=dict(state),
+    )
+    if mock_interval > 0:
+        _sleep_cancellable(mock_interval, cancel_event)
+
+    def _progress(done: int, all_count: int, sample, info, error: str) -> None:
+        state["total"] = int(all_count)
+        state["processed"] = int(done)
+        if info is not None:
+            if info.get("cached"):
+                state["cached"] = int(state.get("cached") or 0) + 1
+            detail = "缓存命中" if info.get("cached") else "已生成"
+            msg = f"预处理中（分支 {branch}）：{done}/{all_count} · {detail}"
+            log = f"样本 #{sample.id} 预处理完成（{detail}）"
+        else:
+            state["failed"] = int(state.get("failed") or 0) + 1
+            msg = f"预处理中（分支 {branch}）：{done}/{all_count} · 跳过（{error}）"
+            log = f"样本 #{sample.id} 跳过：{error or '未知原因'}"
+        on_progress(
+            done / max(1, all_count), msg, log, result=dict(state)
+        )
+        if mock_interval > 0:
+            _sleep_cancellable(mock_interval, cancel_event)
+
+    def _cancel_check() -> None:
+        if cancel_event.is_set():
+            raise TaskCancelled()
+
+    report = run_branch_preprocess(
+        db,
+        project.id,
+        branch_id=branch,
+        sample_ids=sample_ids,
+        use_cache=use_cache,
+        on_progress=_progress,
+        cancel_check=_cancel_check,
+    )
+    state["chain_hash"] = report.get("chain_hash", "")
+    state["ops"] = list(report.get("ops") or [])
+    state["generated"] = len(report.get("results") or [])
+    return "", state
+
+
 def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) -> None:
     db = SessionLocal()
     try:
@@ -485,6 +616,14 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
                 output_dir, result_payload = _run_infer_job(
                     db, job, project, params, on_progress, event
                 )
+            elif job.job_type in EXPORT_JOB_TYPES:
+                output_dir, result_payload = _run_export_job(
+                    db, job, project, params, on_progress, event
+                )
+            elif job.job_type == PREPROCESS_JOB_TYPE:
+                output_dir, result_payload = _run_preprocess_job(
+                    db, job, project, params, on_progress, event
+                )
             elif mock:
                 output_dir = _run_mock_train(job, project, params, on_progress, event)
             elif job.job_type == "train_yolo":
@@ -512,6 +651,36 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
                     log_line=summary,
                     result=res,
                 )
+            elif job.job_type in EXPORT_JOB_TYPES:
+                res = result_payload or _load_result(job)
+                summary = (
+                    f"导出完成：{res.get('output_dir', '')}"
+                    f" · 图片 {res.get('exported_images', 0)}"
+                    f" · 标注 {res.get('total_boxes', 0)}"
+                )
+                _write_state(
+                    db, job,
+                    status=STATUS_SUCCESS,
+                    progress=1.0,
+                    message=summary,
+                    log_line=summary,
+                    result=res,
+                )
+            elif job.job_type == PREPROCESS_JOB_TYPE:
+                res = result_payload or _load_result(job)
+                summary = (
+                    f"分支预处理完成：{res.get('processed', 0)}/{res.get('total', 0)}"
+                    f" · 分支 {res.get('branch_id', '')}"
+                    f"（缓存命中 {res.get('cached', 0)}）"
+                )
+                _write_state(
+                    db, job,
+                    status=STATUS_SUCCESS,
+                    progress=1.0,
+                    message=summary,
+                    log_line=summary,
+                    result=res,
+                )
             else:
                 _write_state(
                     db, job,
@@ -521,13 +690,18 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
                     log_line=f"训练完成：{output_dir}",
                 )
         except JobCancelled:
+            res = _load_result(job)
             msg = "已取消"
-            if job.job_type == INFER_JOB_TYPE:
-                res = _load_result(job)
-                msg = (
-                    f"已取消（已处理 {res.get('processed', 0)}/"
-                    f"{res.get('total', 0)}）"
-                )
+            if job.job_type in (
+                INFER_JOB_TYPE, PREPROCESS_JOB_TYPE, *EXPORT_JOB_TYPES
+            ):
+                if res.get("total") is not None:
+                    msg = (
+                        f"已取消（已处理 {res.get('processed', 0)}/"
+                        f"{res.get('total', 0)}）"
+                    )
+                if job.job_type in EXPORT_JOB_TYPES:
+                    msg += "；部分文件可能保留，重跑将覆盖目标目录"
             _write_state(
                 db, job,
                 status=STATUS_CANCELLED,
@@ -675,24 +849,43 @@ def create_inference_job(
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise ValueError("项目不存在")
-    count = db.query(JobModel).filter(
-        JobModel.project_id == project_id,
-        JobModel.job_type == INFER_JOB_TYPE,
-    ).count()
-    now = _now()
     payload = dict(params or {})
     payload.setdefault("engine", MOCK_ENGINE)
     payload.setdefault("mock", True)
+    return _create_task_job(
+        db, project_id, INFER_JOB_TYPE, payload,
+        name=name, default_name="推理任务", initial_message="已加入推理队列",
+    )
+
+
+def _create_task_job(
+    db: Session,
+    project_id: int,
+    job_type: str,
+    params: Dict[str, Any],
+    *,
+    name: str = "",
+    default_name: str = "",
+    initial_message: str = "已加入任务队列",
+) -> Dict[str, Any]:
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise ValueError("项目不存在")
+    count = db.query(JobModel).filter(
+        JobModel.project_id == project_id,
+        JobModel.job_type == job_type,
+    ).count()
+    now = _now()
     job = JobModel(
         project_id=project_id,
-        name=(name or "").strip() or f"推理任务#{count + 1}",
-        job_type=INFER_JOB_TYPE,
+        name=(name or "").strip() or f"{default_name or job_type}#{count + 1}",
+        job_type=job_type,
         dataset_path="",
-        params_json=json.dumps(payload, ensure_ascii=False),
+        params_json=json.dumps(dict(params or {}), ensure_ascii=False),
         status=STATUS_PENDING,
         progress=0.0,
-        message="已加入推理队列",
-        log_json=json.dumps(["已加入推理队列"], ensure_ascii=False),
+        message=initial_message,
+        log_json=json.dumps([initial_message], ensure_ascii=False),
         result_json="{}",
         created_at=now,
         updated_at=now,
@@ -702,6 +895,33 @@ def create_inference_job(
     db.refresh(job)
     worker.submit(job.id)
     return job_to_dict(job)
+
+
+def create_export_job(
+    db: Session,
+    project_id: int,
+    job_type: str,
+    params: Dict[str, Any],
+    name: str = "",
+) -> Dict[str, Any]:
+    if job_type not in EXPORT_JOB_TYPES:
+        raise ValueError(f"不支持的导出任务类型：{job_type}")
+    return _create_task_job(
+        db, project_id, job_type, dict(params or {}),
+        name=name, default_name="导出任务", initial_message="已加入导出队列",
+    )
+
+
+def create_preprocess_job(
+    db: Session,
+    project_id: int,
+    params: Dict[str, Any],
+    name: str = "",
+) -> Dict[str, Any]:
+    return _create_task_job(
+        db, project_id, PREPROCESS_JOB_TYPE, dict(params or {}),
+        name=name, default_name="预处理任务", initial_message="已加入预处理队列",
+    )
 
 
 def create_job(db: Session, project_id: int, body: JobCreate) -> Dict[str, Any]:

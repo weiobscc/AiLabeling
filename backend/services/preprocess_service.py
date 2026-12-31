@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import os
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image, ImageEnhance, ImageFilter
 from sqlalchemy.orm import Session
@@ -410,8 +410,10 @@ def run_branch_preprocess(
     sample_ids: Optional[List[int]] = None,
     *,
     use_cache: bool = True,
+    on_progress: Optional[Callable[..., None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """批量生成/复用指定分支的预处理链派生图。"""
+    """批量生成/复用指定分支的预处理链派生图（支持进度回调与取消检查）。"""
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise ValueError("项目不存在")
@@ -422,17 +424,24 @@ def run_branch_preprocess(
     if sample_ids:
         q = q.filter(SampleModel.id.in_(sample_ids))
     samples = q.order_by(SampleModel.path).all()
+    total = len(samples)
     results: List[Dict[str, Any]] = []
-    for sample in samples:
+    for idx, sample in enumerate(samples):
+        if cancel_check is not None:
+            cancel_check()
         if not sample.path or not os.path.isfile(sample.path):
+            if on_progress is not None:
+                on_progress(idx + 1, total, sample, None, "原图不存在")
             continue
         try:
             info = ensure_branch_derived(
                 project, sample, target, ops, use_cache=use_cache, save_file=True
             )
-        except Exception:  # noqa: BLE001 - 单张失败不影响批处理
+        except Exception as exc:  # noqa: BLE001 - 单张失败不影响批处理
+            if on_progress is not None:
+                on_progress(idx + 1, total, sample, None, str(exc))
             continue
-        results.append({
+        item = {
             "sample_id": sample.id,
             "source_path": sample.path,
             "derived_path": info["path"],
@@ -443,7 +452,10 @@ def run_branch_preprocess(
             "cached": info["cached"],
             "affine": [float(v) for v in info["affine"]],
             "steps": info["steps"],
-        })
+        }
+        results.append(item)
+        if on_progress is not None:
+            on_progress(idx + 1, total, sample, info, "")
     db.commit()
     return {
         "branch_id": target,

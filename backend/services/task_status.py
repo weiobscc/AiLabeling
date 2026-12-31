@@ -21,6 +21,10 @@ STATUS_LABELS = {
 }
 
 
+class TaskCancelled(Exception):
+    """后台任务在检查点检测到取消请求。"""
+
+
 def normalize_status(value: str) -> str:
     """兼容旧状态别名（done/queued/succeeded）。"""
     text = str(value or "").strip().lower()

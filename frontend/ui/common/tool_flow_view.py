@@ -59,6 +59,23 @@ PARALLEL_GAP = 206.0      # 并行（左右）间距
 
 _BG_COLOR = QColor("#F8FAFC")
 _EDGE_COLOR = QColor("#B6C2D2")
+_STATUS_BADGE_COLORS = {
+    "pending": QColor("#F59E0B"),
+    "running": QColor("#2563EB"),
+    "success": QColor("#16A34A"),
+    "failed": QColor("#DC2626"),
+    "stale": QColor("#94A3B8"),
+    "cancelled": QColor("#94A3B8"),
+}
+_STATUS_TEXT = {
+    "idle": "待执行",
+    "pending": "排队中",
+    "running": "运行中",
+    "success": "成功",
+    "failed": "失败",
+    "stale": "已过期",
+    "cancelled": "已取消",
+}
 
 
 # ---------------------------------------------------------------------- #
@@ -164,6 +181,8 @@ class FlowNodeItem(QGraphicsObject):
         self._dragging = False
         self._moved_any = False
         self._press_scene_pos = QPointF()
+        self.status: str = ""
+        self.status_detail: str = ""
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsFocusable
@@ -217,6 +236,11 @@ class FlowNodeItem(QGraphicsObject):
     def center(self) -> QPointF:
         return self.scenePos()
 
+    def set_status(self, status: str, detail: str = "") -> None:
+        self.status = str(status or "")
+        self.status_detail = str(detail or "")
+        self.update()
+
     def bottom_anchor(self) -> QPointF:
         return QPointF(self.center().x(), self.center().y() + NODE_H / 2)
 
@@ -260,6 +284,19 @@ class FlowNodeItem(QGraphicsObject):
             painter.setBrush(tint)
             painter.setPen(QPen(accent, 1.8))
             painter.drawRoundedRect(rect, 12, 12)
+
+        # 节点执行状态：边框着色/虚线 + 右上角状态圆点
+        status_color = _STATUS_BADGE_COLORS.get(self.status)
+        if status_color is not None and self.node_type == "tool":
+            pen = QPen(status_color, 1.9)
+            if self.status in ("stale", "cancelled", "pending"):
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(pen)
+            painter.drawRoundedRect(rect, 12, 12)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(status_color)
+            painter.drawEllipse(QPointF(rect.right() - 10.0, rect.top() + 10.0), 4.2, 4.2)
 
         # 左侧色条
         if self.node_type == "group":
@@ -448,6 +485,12 @@ class ToolFlowView(QGraphicsView):
     pipeline_changed = pyqtSignal()
     # 节点被移除时发射 instance_id
     node_removed = pyqtSignal(str)
+    # 节点参数变化（用于下游节点过期提示）instance_id
+    node_params_changed = pyqtSignal(str)
+    # 分支内流程结构变化（新增/移除节点）branch_id
+    structure_changed = pyqtSignal(str)
+    # 右键菜单请求执行：mode("single"|"to_node"), instance_id
+    execute_requested = pyqtSignal(str, str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -465,6 +508,8 @@ class ToolFlowView(QGraphicsView):
         ]
         self._branch_nodes: Dict[str, List[dict]] = {"default": []}
         self._active_branch: str = "default"
+        # 节点执行状态（运行时状态，不持久化）：instance_id -> {status, detail}
+        self._node_status: Dict[str, Dict[str, str]] = {}
         self._hint_item: Optional[QGraphicsItem] = None
         self._picker_panel: Optional[ToolPanel] = None
         self._panning = False
@@ -563,6 +608,9 @@ class ToolFlowView(QGraphicsView):
                 pass
         elif node_type == "group":
             node.setToolTip(f"<b>{title}</b><br>{subtitle}")
+        node._base_tooltip = node.toolTip()
+        if node_type == "tool" and node_id in self._node_status:
+            self._apply_status_to_node(node)
         self._scene.addItem(node)
         self._nodes[node_id] = node
         if node_type == "tool":
@@ -613,6 +661,7 @@ class ToolFlowView(QGraphicsView):
         self._branches = [{"id": "default", "name": "默认分支", "labels": []}]
         self._branch_nodes = {"default": []}
         self._active_branch = "default"
+        self._node_status = {}
         self._hint_item = None
         self._fitted = False
         self._build_graph()
@@ -656,6 +705,64 @@ class ToolFlowView(QGraphicsView):
     def active_branch(self) -> str:
         return self._active_branch
 
+    # ------------------------------------------------------------------ #
+    # 节点执行状态（待执行/排队/运行/成功/失败/过期）
+    # ------------------------------------------------------------------ #
+    def _refresh_node_tooltip(self, node: FlowNodeItem) -> None:
+        base = getattr(node, "_base_tooltip", "") or ""
+        info = self._node_status.get(node.node_id) or {}
+        status = str(info.get("status") or "")
+        if status:
+            line = f"<br><b>状态：</b>{_STATUS_TEXT.get(status, status)}"
+            if info.get("detail"):
+                line += f"<br>{info['detail']}"
+            node.setToolTip(base + line)
+        else:
+            node.setToolTip(base)
+
+    def _apply_status_to_node(self, node: FlowNodeItem) -> None:
+        info = self._node_status.get(node.node_id) or {}
+        node.set_status(str(info.get("status") or ""), str(info.get("detail") or ""))
+        self._refresh_node_tooltip(node)
+
+    def set_node_status(self, node_id: str, status: str, detail: str = "") -> None:
+        """设置节点执行状态；status 为空时清除状态。"""
+        node_id = str(node_id or "")
+        if not node_id:
+            return
+        status = str(status or "")
+        if status:
+            self._node_status[node_id] = {
+                "status": status,
+                "detail": str(detail or ""),
+            }
+        else:
+            self._node_status.pop(node_id, None)
+        node = self._nodes.get(node_id)
+        if node is not None:
+            self._apply_status_to_node(node)
+
+    def get_node_status(self, node_id: str) -> str:
+        info = self._node_status.get(str(node_id or "")) or {}
+        return str(info.get("status") or "")
+
+    def get_node_status_detail(self, node_id: str) -> str:
+        info = self._node_status.get(str(node_id or "")) or {}
+        return str(info.get("detail") or "")
+
+    def node_statuses(self) -> Dict[str, str]:
+        return {
+            nid: str(info.get("status") or "")
+            for nid, info in self._node_status.items()
+            if str(info.get("status") or "")
+        }
+
+    def clear_node_statuses(self) -> None:
+        self._node_status.clear()
+        for node in self._nodes.values():
+            node.set_status("")
+            self._refresh_node_tooltip(node)
+
     def branch_name(self, branch_id: Optional[str] = None) -> str:
         target = branch_id or self._active_branch
         for b in self._branches:
@@ -693,10 +800,11 @@ class ToolFlowView(QGraphicsView):
             self._build_graph()
             return
         gnode = self._ensure_group_node()
-        gnode.subtitle = f"分支「{self.branch_name(branch_id)}」· 可添加各类工具"
+        gnode.subtitle = f"分支「{self.branch_name(branch_id)}」· 从上到下串行执行"
         gnode.setToolTip(
             f"<b>{self.branch_name(branch_id)}</b><br>"
-            "该分支拥有独立的预处理链、标注集与导出配置"
+            "该分支拥有独立的预处理链、标注集与导出配置；"
+            "节点按层级从上到下、同层从左到右串行执行"
         )
         gnode.update()
         sorted_nodes = sorted(
@@ -929,6 +1037,7 @@ class ToolFlowView(QGraphicsView):
         merged.update(params or {})
         self._node_params[instance_id] = merged
         if emit:
+            self.node_params_changed.emit(instance_id)
             self.pipeline_changed.emit()
 
     def tool_ids(self) -> List[str]:
@@ -955,7 +1064,7 @@ class ToolFlowView(QGraphicsView):
             return gnode
         gnode = self._create_node(
             f"group:{DEFAULT_GROUP}", DEFAULT_GROUP,
-            "可添加各类标注 / 推理工具",
+            "层级从上到下、同层从左到右串行执行",
             node_type="group", accent=DEFAULT_ACCENT,
         )
         gnode.setPos(0, 0)
@@ -979,6 +1088,7 @@ class ToolFlowView(QGraphicsView):
         if isinstance(params, dict):
             merged.update(params)
         self._node_params[inst_id] = merged
+        self.structure_changed.emit(self._active_branch)
         return node
 
     def add_tool_to_flow(
@@ -1028,12 +1138,14 @@ class ToolFlowView(QGraphicsView):
 
     def _remove_tool_node(self, node: FlowNodeItem) -> None:
         """删除指定工具节点及其连线，其余节点按层级重新布局。"""
+        branch_id = self._active_branch
         for level in self._level_nodes:
             if node in level:
                 level.remove(node)
                 break
         self._nodes.pop(node.node_id, None)
         self._node_params.pop(node.node_id, None)
+        self._node_status.pop(node.node_id, None)
         # 先删除与节点相关的连线，再删除节点本身
         for item in list(self._scene.items()):
             if isinstance(item, ArrowItem) and (
@@ -1043,6 +1155,7 @@ class ToolFlowView(QGraphicsView):
         self._scene.removeItem(node)
         self._relayout(emit=False)
         self.node_removed.emit(node.node_id)
+        self.structure_changed.emit(branch_id)
         self.pipeline_changed.emit()
 
     # ------------------------------------------------------------------ #
@@ -1284,18 +1397,31 @@ class ToolFlowView(QGraphicsView):
             self._pick_and_add_tool(node)
 
     def _show_tool_menu(self, node: FlowNodeItem, event) -> None:
-        """工具节点右键菜单：顺序/并行添加、移除此工具、选择添加工具。
+        """工具节点右键菜单：执行节点/执行到此、顺序/并列添加、移除、清除状态。
 
-        添加类操作均展开工具选择列表，由用户挑选要添加的工具。
+        流程按 (level, order) 串行执行；同层节点仅并列展示，仍从左到右串行执行。
         """
         menu = QMenu(self)
+        act_run = menu.addAction(
+            fa_icon("play", normal="#059669", active="#059669", size=14),
+            "执行此节点",
+        )
+        act_run_to = menu.addAction(
+            fa_icon("forward-step", normal="#2563EB", active="#2563EB", size=14),
+            "执行到此节点（串行至此）",
+        )
+        act_clear_status = menu.addAction(
+            fa_icon("eraser", normal="#64748B", active="#0F172A", size=14),
+            "清除节点状态",
+        )
+        menu.addSeparator()
         act_add = menu.addAction(
             fa_icon("plus", normal="#475569", active="#2563EB", size=14),
             "在其后添加工具…",
         )
         act_parallel = menu.addAction(
             fa_icon("git-branch", normal="#475569", active="#2563EB", size=14),
-            "并行添加工具…",
+            "并列添加工具（同层，仍串行执行）…",
         )
         act_remove = menu.addAction(
             fa_icon("trash", normal="#DC2626", active="#DC2626", size=14),
@@ -1307,11 +1433,17 @@ class ToolFlowView(QGraphicsView):
             "选择添加工具…",
         )
         chosen = menu.exec(event.globalPos())
-        if chosen in (act_add, act_pick):
+        if chosen == act_run:
+            self.execute_requested.emit("single", node.node_id)
+        elif chosen == act_run_to:
+            self.execute_requested.emit("to_node", node.node_id)
+        elif chosen == act_clear_status:
+            self.set_node_status(node.node_id, "")
+        elif chosen in (act_add, act_pick):
             # 顺序添加：在该工具所在层级之后插入新层级
             self._pick_and_add_tool(node)
         elif chosen == act_parallel:
-            # 并行添加：与该工具同层级并排
+            # 并列添加：与该工具同层级并排（执行仍按从左到右串行）
             self._pick_and_add_tool(node, parallel=True)
         elif chosen == act_remove:
             self._remove_tool_node(node)
@@ -1324,6 +1456,10 @@ class ToolFlowView(QGraphicsView):
             "选择添加工具…",
         )
         menu.addSeparator()
+        act_clear = menu.addAction(
+            fa_icon("eraser", normal="#64748B", active="#0F172A", size=14),
+            "清除全部节点状态",
+        )
         act_fit = menu.addAction(
             fa_icon("maximize", normal="#475569", active="#2563EB", size=14),
             "适应视图",
@@ -1339,6 +1475,8 @@ class ToolFlowView(QGraphicsView):
         chosen = menu.exec(event.globalPos())
         if chosen == act_pick:
             self._pick_and_add_tool(None)
+        elif chosen == act_clear:
+            self.clear_node_statuses()
         elif chosen == act_fit:
             self.fit_graph()
         elif chosen == act_zoom_in:

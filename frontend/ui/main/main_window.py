@@ -240,7 +240,9 @@ class MainWindow(QMainWindow):
             )
         )
         self.run_btn.setProperty("variant", "success")
-        self.run_btn.setToolTip("执行当前工具流程")
+        self.run_btn.setToolTip(
+            "执行当前工具流程（串行：层级从上到下，同层从左到右）"
+        )
         self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.run_btn.setStyleSheet(
             "QPushButton { padding: 6px 10px; font-size: 12px; border-radius: 8px; }"

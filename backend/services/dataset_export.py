@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import time
 from collections import Counter
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image
 from sqlalchemy.orm import Session
@@ -32,6 +33,7 @@ from backend.services.preprocess_service import (
     ensure_branch_derived,
 )
 from backend.services.project_service import resolve_project_root
+from backend.services.task_status import TaskCancelled
 from backend.tools_registry import TOOL_REGISTRY, default_params
 
 EXPORT_FORMATS = (
@@ -176,6 +178,8 @@ def _build_records(
     include_auto: bool,
     image_source: str,
     branch_id: str = DEFAULT_BRANCH_ID,
+    on_step: Optional[Callable[[int, int, SampleModel], None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     seg = fmt.endswith("_seg")
     cls_task = fmt == "yolo_cls"
@@ -215,7 +219,13 @@ def _build_records(
             "message": message,
         })
 
-    for sm in sorted(project.samples, key=lambda s: s.path):
+    sorted_samples = sorted(project.samples, key=lambda s: s.path)
+    total_samples = len(sorted_samples)
+    for sample_idx, sm in enumerate(sorted_samples):
+        if cancel_check is not None:
+            cancel_check()
+        if on_step is not None:
+            on_step(sample_idx + 1, total_samples, sm)
         raw: List[AnnotationModel] = []
         for ann in sm.annotations:
             ann_branch = str(ann.branch_id or DEFAULT_BRANCH_ID)
@@ -459,6 +469,8 @@ def _write_yolo_split(
     copy_images: bool,
     image_source: str,
     kpt_count: int = 0,
+    on_record: Optional[Callable[[], None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> Tuple[int, int, int]:
     img_dir = os.path.join(output_dir, "images", split)
     lbl_dir = os.path.join(output_dir, "labels", split)
@@ -468,6 +480,8 @@ def _write_yolo_split(
     total_shapes = 0
     copied = 0
     for rec in records:
+        if cancel_check is not None:
+            cancel_check()
         sm: SampleModel = rec["sample"]
         w, h = rec["w"], rec["h"]
         stem = os.path.splitext(os.path.basename(sm.path))[0]
@@ -548,6 +562,8 @@ def _write_yolo_split(
             f.write("\n".join(lines) + ("\n" if lines else ""))
         exported += 1
         total_shapes += len(lines)
+        if on_record is not None:
+            on_record()
     return exported, total_shapes, copied
 
 
@@ -557,12 +573,16 @@ def _write_yolo_cls_split(
     records: List[Dict[str, Any]],
     copy_images: bool,
     image_source: str,
+    on_record: Optional[Callable[[], None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> Tuple[int, int, int]:
     split_dir = os.path.join(output_dir, split)
     os.makedirs(split_dir, exist_ok=True)
     exported = 0
     copied = 0
     for rec in records:
+        if cancel_check is not None:
+            cancel_check()
         sm: SampleModel = rec["sample"]
         anns = rec["anns"]
         label = anns[0]["label"] if anns else "class"
@@ -589,6 +609,8 @@ def _write_yolo_cls_split(
                 pass
         rec["file_name"] = f"{split}/{folder}/{name}"
         exported += 1
+        if on_record is not None:
+            on_record()
     return exported, exported, copied
 
 
@@ -601,6 +623,8 @@ def _write_coco_split(
     seg: bool,
     copy_images: bool,
     image_source: str,
+    on_record: Optional[Callable[[], None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> Tuple[int, int, int]:
     img_dir = os.path.join(output_dir, "images", split)
     ann_dir = os.path.join(output_dir, "annotations")
@@ -613,6 +637,8 @@ def _write_coco_split(
     total_shapes = 0
     copied = 0
     for img_id, rec in enumerate(records, start=1):
+        if cancel_check is not None:
+            cancel_check()
         sm: SampleModel = rec["sample"]
         w, h = rec["w"], rec["h"]
         stem = os.path.splitext(os.path.basename(sm.path))[0]
@@ -667,6 +693,8 @@ def _write_coco_split(
             ann_seq += 1
             total_shapes += 1
         exported += 1
+        if on_record is not None:
+            on_record()
 
     coco = {
         "info": {
@@ -751,9 +779,28 @@ def export_dataset(
     seed: int = 42,
     generate_configs: bool = False,
     branch_id: str = DEFAULT_BRANCH_ID,
+    on_progress: Optional[Callable[[float, str, str], None]] = None,
+    cancel_event=None,
 ) -> Dict[str, Any]:
     fmt = fmt if fmt in EXPORT_FORMATS else "yolo_det"
     branch_id = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+
+    def _emit(pct: float, message: str, log_line: str = "") -> None:
+        if on_progress is not None:
+            try:
+                on_progress(max(0.0, min(1.0, float(pct))), message, log_line)
+            except TaskCancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelled()
+
+    _check_cancel()
+    _emit(0.01, "准备导出数据集", f"format={fmt} · branch={branch_id}")
+
     pipeline = _load_json(project.pipeline_json, {}) or {}
     branches = pipeline_branches(pipeline)
     multi_branch = len(branches) > 1
@@ -777,13 +824,25 @@ def export_dataset(
         if fmt.startswith("coco") and generate_configs and os.path.isdir(configs_root):
             shutil.rmtree(configs_root, ignore_errors=True)
 
-    built = _build_records(project, fmt, include_auto, image_source, branch_id)
+    _check_cancel()
+    _emit(0.03, "整理样本与标注", "开始读取样本并整理标注记录")
+    built = _build_records(
+        project, fmt, include_auto, image_source, branch_id,
+        on_step=lambda done, total, sm: _emit(
+            0.03 + 0.47 * done / max(1, total),
+            f"整理样本 {done}/{total}",
+            f"样本 {done}/{total}: {sm.path}",
+        ),
+        cancel_check=_check_cancel,
+    )
     records = built["records"]
     classes = built["classes"]
     cls_map = {lb: i for i, lb in enumerate(classes)}
     seg = fmt.endswith("_seg")
     effective_source = built["image_source"]
 
+    _check_cancel()
+    _emit(0.5, f"整理完成：{len(records)} 条记录，开始写入数据集")
     split_records = _split_records(records, val_ratio, test_ratio, seed)
     split_counts = {k: len(v) for k, v in split_records.items()}
     split_files: Dict[str, List[str]] = {}
@@ -791,14 +850,28 @@ def export_dataset(
     total_shapes = 0
     copied_images = 0
     has_test = bool(split_records.get("test"))
+    written_total = 0
+
+    def _on_write_record() -> None:
+        nonlocal written_total
+        written_total += 1
+        total_records = max(1, len(records))
+        pct = 0.52 + 0.43 * min(1.0, written_total / total_records)
+        _emit(
+            pct,
+            f"写入数据集 {written_total}/{len(records)}",
+            f"写入第 {written_total} 条记录",
+        )
 
     if fmt == "yolo_cls":
         for split in ("train", "val", "test"):
             items = split_records.get(split, [])
             if split == "test" and not items:
                 continue
+            _check_cancel()
             exp, shapes, copied = _write_yolo_cls_split(
-                out_dir, split, items, copy_images, effective_source
+                out_dir, split, items, copy_images, effective_source,
+                on_record=_on_write_record, cancel_check=_check_cancel,
             )
             exported_images += exp
             total_shapes += shapes
@@ -826,9 +899,11 @@ def export_dataset(
             items = split_records.get(split, [])
             if split == "test" and not items:
                 continue
+            _check_cancel()
             exp, shapes, copied = _write_yolo_split(
                 out_dir, split, items, cls_map, task,
                 copy_images, effective_source, kpt_count=kpt_count,
+                on_record=_on_write_record, cancel_check=_check_cancel,
             )
             exported_images += exp
             total_shapes += shapes
@@ -842,15 +917,19 @@ def export_dataset(
             items = split_records.get(split, [])
             if split == "test" and not items:
                 continue
+            _check_cancel()
             exp, shapes, copied = _write_coco_split(
                 out_dir, split, items, classes, cls_map, seg,
                 copy_images, effective_source,
+                on_record=_on_write_record, cancel_check=_check_cancel,
             )
             exported_images += exp
             total_shapes += shapes
             copied_images += copied
             split_files[split] = [r["file_name"] for r in items]
 
+    _check_cancel()
+    _emit(0.96, "写入校验报告与 manifest", "生成 validation.json / export_log.txt / manifest.json")
     config_files: List[str] = []
     if fmt.startswith("coco") and generate_configs:
         config_files = _write_coco_configs(out_dir, classes, has_test)
@@ -946,6 +1025,7 @@ def export_dataset(
         db.commit()
     except Exception:  # noqa: BLE001
         pass
+    _emit(0.99, "导出完成", f"输出目录：{out_dir}")
     return {
         "output_dir": out_dir,
         "task_type": fmt,
@@ -965,5 +1045,358 @@ def export_dataset(
             "report_path": validation_path,
             "log_path": log_path,
         },
+        "summary": "\n".join(summary_parts),
+    }
+
+
+# ---------------------------------------------------------------------- #
+# PaddleOCR det / rec 导出（后台任务复用，带进度/取消）
+# ---------------------------------------------------------------------- #
+def _ocr_points(ann: AnnotationModel) -> List[List[float]]:
+    coords = _load_json(ann.coords_json, [])
+    pts: List[List[float]] = []
+    if coords and isinstance(coords[0], (list, tuple)):
+        for p in coords:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append([float(p[0]), float(p[1])])
+    elif len(coords) >= 4:
+        x1, y1, x2, y2 = [float(v) for v in coords[:4]]
+        pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+    return pts
+
+
+def _order_quad_points(pts: List[List[float]]) -> List[List[float]]:
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    ordered = sorted(pts, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
+    start = min(range(len(ordered)), key=lambda i: ordered[i][0] + ordered[i][1])
+    return ordered[start:] + ordered[:start]
+
+
+def _solve_linear(matrix: List[List[float]], rhs: List[float]) -> List[float]:
+    n = len(rhs)
+    aug = [list(matrix[i]) + [rhs[i]] for i in range(n)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[pivot][col]) < 1e-12:
+            raise ValueError("singular matrix")
+        aug[col], aug[pivot] = aug[pivot], aug[col]
+        div = aug[col][col]
+        aug[col] = [v / div for v in aug[col]]
+        for r in range(n):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if factor:
+                aug[r] = [aug[r][c] - factor * aug[col][c] for c in range(n + 1)]
+    return [aug[i][n] for i in range(n)]
+
+
+def _perspective_crop(img: Image.Image, pts: List[List[float]]) -> Optional[Image.Image]:
+    ordered = _order_quad_points(pts[:4])
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = ordered
+    width = max(1, int(round(max(
+        math.hypot(x1 - x0, y1 - y0), math.hypot(x2 - x3, y2 - y3),
+    ))))
+    height = max(1, int(round(max(
+        math.hypot(x3 - x0, y3 - y0), math.hypot(x2 - x1, y2 - y1),
+    ))))
+    dst = [(0.0, 0.0), (float(width), 0.0), (float(width), float(height)), (0.0, float(height))]
+    matrix: List[List[float]] = []
+    rhs: List[float] = []
+    for (X, Y), (x, y) in zip(dst, ordered):
+        matrix.append([X, Y, 1.0, 0.0, 0.0, 0.0, -X * x, -Y * x])
+        rhs.append(x)
+        matrix.append([0.0, 0.0, 0.0, X, Y, 1.0, -X * y, -Y * y])
+        rhs.append(y)
+    try:
+        coeffs = _solve_linear(matrix, rhs)
+        resampling = getattr(Image, "Resampling", Image).BICUBIC
+        return img.transform(
+            (width, height), Image.Transform.PERSPECTIVE, coeffs, resample=resampling
+        )
+    except Exception:  # noqa: BLE001
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        box = (
+            max(0, int(min(xs))), max(0, int(min(ys))),
+            min(img.width, int(max(xs))), min(img.height, int(max(ys))),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        return img.crop(box)
+
+
+def _ann_difficult(ann: AnnotationModel) -> bool:
+    meta = _load_json(ann.meta_json, {}) if ann.meta_json else {}
+    return bool(isinstance(meta, dict) and (meta.get("difficult") or meta.get("ignore")))
+
+
+def _clear_dir(path: str) -> None:
+    if not os.path.isdir(path):
+        return
+    for fn in os.listdir(path):
+        p = os.path.join(path, fn)
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _write_paddle_manifest(
+    output_dir: str,
+    project: ProjectModel,
+    task_type: str,
+    classes: List[str],
+    images: int,
+    boxes: int,
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    manifest = {
+        "name": os.path.basename(os.path.normpath(output_dir)),
+        "task_type": task_type,
+        "format": task_type,
+        "classes": list(classes),
+        "images": int(images),
+        "boxes": int(boxes),
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source_project": project.name,
+    }
+    if extra:
+        manifest.update(extra)
+    with open(os.path.join(output_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+
+def export_paddleocr_dataset(
+    db: Session,
+    project: ProjectModel,
+    *,
+    mode: str = "det",
+    output_dir: str = "",
+    include_auto: bool = False,
+    copy_images: bool = True,
+    branch_id: str = DEFAULT_BRANCH_ID,
+    image_source: str = "original",
+    on_progress: Optional[Callable[[float, str, str], None]] = None,
+    cancel_event=None,
+) -> Dict[str, Any]:
+    mode = mode if mode in ("det", "rec") else "det"
+    task_type = f"paddleocr_{mode}"
+    branch = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+
+    def _emit(pct: float, message: str, log_line: str = "") -> None:
+        if on_progress is not None:
+            try:
+                on_progress(max(0.0, min(1.0, float(pct))), message, log_line)
+            except TaskCancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelled()
+
+    _check_cancel()
+    _emit(0.01, "准备导出 PaddleOCR 数据集", f"mode={mode} · branch={branch}")
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    branches = pipeline_branches(pipeline)
+    multi_branch = len(branches) > 1
+    output_dir = _resolve_output_dir(
+        project, output_dir, task_type,
+        branch_id=branch, multi_branch=multi_branch,
+    )
+    use_preprocessed = str(image_source or "original") == "preprocessed"
+    ops = branch_preprocess_ops(project, branch) if use_preprocessed else []
+    effective_source = "preprocessed" if (use_preprocessed and ops) else "original"
+
+    images_dir = os.path.join(output_dir, "images")
+    labels_dir = os.path.join(output_dir, "labels")
+    os.makedirs(images_dir, exist_ok=True)
+    os.makedirs(labels_dir, exist_ok=True)
+    _clear_dir(images_dir)
+    _clear_dir(labels_dir)
+
+    label_lines: List[str] = []
+    used_names: set = set()
+    exported_images = 0
+    total_texts = 0
+    copied_images = 0
+    skipped_empty = 0
+
+    def _unique_name(stem: str, ext: str = ".png") -> str:
+        name = stem
+        k = 1
+        while name in used_names:
+            name = f"{stem}_{k}"
+            k += 1
+        used_names.add(name)
+        return name + ext
+
+    ordered_samples = sorted(project.samples, key=lambda s: s.path)
+    total_samples = max(1, len(ordered_samples))
+    for sample_idx, sm in enumerate(ordered_samples):
+        _check_cancel()
+        anns = []
+        for ann in sm.annotations:
+            if str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
+                continue
+            if ann.type not in ("ocr_quad", "poly", "rect"):
+                continue
+            if not include_auto and ann.producer != "manual":
+                continue
+            pts = _ocr_points(ann)
+            if len(pts) < 4:
+                continue
+            anns.append((ann, pts))
+        if not anns:
+            skipped_empty += 1
+            _emit(
+                0.05 + 0.9 * (sample_idx + 1) / total_samples,
+                f"整理 OCR 样本 {sample_idx + 1}/{len(ordered_samples)}",
+                f"跳过无有效 OCR 标注样本：{sm.path}",
+            )
+            continue
+
+        processed_img = None
+        affine = None
+        if effective_source == "preprocessed":
+            try:
+                derived = ensure_branch_derived(
+                    project, sm, branch, ops, use_cache=True, save_file=True
+                )
+                processed_img = derived["image"]
+                affine = derived["affine"]
+                anns = [
+                    (
+                        ann,
+                        [
+                            [
+                                float(apply_affine_point(affine, p)[0]),
+                                float(apply_affine_point(affine, p)[1]),
+                            ]
+                            for p in pts
+                        ],
+                    )
+                    for ann, pts in anns
+                ]
+            except Exception:  # noqa: BLE001
+                skipped_empty += 1
+                continue
+
+        if mode == "det":
+            stem = os.path.splitext(os.path.basename(sm.path))[0]
+            ext = ".jpg" if effective_source == "preprocessed" else (
+                os.path.splitext(sm.path)[1].lower() or ".png"
+            )
+            rel_name = _unique_name(stem, ext)
+            rel_path = f"images/{rel_name}"
+            if copy_images:
+                try:
+                    if effective_source == "preprocessed" and processed_img is not None:
+                        processed_img.save(
+                            os.path.join(images_dir, rel_name),
+                            format="JPEG", quality=95,
+                        )
+                        copied_images += 1
+                    elif os.path.isfile(sm.path):
+                        shutil.copyfile(sm.path, os.path.join(images_dir, rel_name))
+                        copied_images += 1
+                except OSError:
+                    pass
+            entries = []
+            for ann, pts in anns:
+                item: Dict[str, Any] = {
+                    "transcription": ann.text or "",
+                    "points": pts,
+                }
+                if _ann_difficult(ann):
+                    item["difficult"] = True
+                entries.append(item)
+            label_lines.append(f"{rel_path}\t{json.dumps(entries, ensure_ascii=False)}")
+            total_texts += len(entries)
+            exported_images += 1
+        else:
+            try:
+                if processed_img is not None:
+                    img = processed_img
+                else:
+                    with Image.open(sm.path) as raw:
+                        img = raw.convert("RGB")
+                for idx, (ann, pts) in enumerate(anns):
+                    _check_cancel()
+                    crop = _perspective_crop(img, pts)
+                    if crop is None or crop.width <= 0 or crop.height <= 0:
+                        continue
+                    stem = os.path.splitext(os.path.basename(sm.path))[0]
+                    rel_name = _unique_name(f"{stem}_{idx}", ".png")
+                    crop.save(os.path.join(images_dir, rel_name))
+                    suffix = "\t1" if _ann_difficult(ann) else ""
+                    label_lines.append(
+                        f"images/{rel_name}\t{ann.text or ''}{suffix}"
+                    )
+                    total_texts += 1
+                    exported_images += 1
+            except TaskCancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                skipped_empty += 1
+        _emit(
+            0.05 + 0.9 * (sample_idx + 1) / total_samples,
+            f"导出 OCR 样本 {sample_idx + 1}/{len(ordered_samples)}",
+            f"处理样本：{sm.path}",
+        )
+
+    _check_cancel()
+    _emit(0.96, "写入 OCR 标注文件与 manifest", "生成 label 文件并写入 manifest")
+    label_file = "label.txt" if mode == "det" else "rec_gt.txt"
+    with open(os.path.join(output_dir, label_file), "w", encoding="utf-8") as f:
+        f.write("\n".join(label_lines) + ("\n" if label_lines else ""))
+
+    classes = sorted({
+        (json.loads(ann.coords_json) and ann.label) or "text"
+        for sm in project.samples for ann in sm.annotations
+        if str(ann.branch_id or DEFAULT_BRANCH_ID) == branch
+        and ann.type in ("ocr_quad", "poly", "rect")
+        and (include_auto or ann.producer == "manual")
+    })
+    _write_paddle_manifest(
+        output_dir, project, task_type, classes, exported_images, total_texts,
+        extra={
+            "label_file": label_file,
+            "mode": mode,
+            "branch_id": branch,
+            "image_source": effective_source,
+        },
+    )
+
+    summary_parts = [
+        f"输出目录：{output_dir}",
+        f"模式：{mode} · 分支：{branch} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
+        f"标注文件：{label_file}",
+    ]
+    if skipped_empty:
+        summary_parts.append(f"跳过(无有效OCR标注)：{skipped_empty} 张")
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    _emit(0.99, "导出完成", f"输出目录：{output_dir}")
+    return {
+        "output_dir": output_dir,
+        "task_type": task_type,
+        "format": task_type,
+        "image_source": effective_source,
+        "branch_id": branch,
+        "classes": classes,
+        "exported_images": exported_images,
+        "total_boxes": total_texts,
+        "copied_images": copied_images,
+        "skipped_empty": skipped_empty,
+        "skipped_no_size": 0,
+        "splits": {},
+        "validation": {},
         "summary": "\n".join(summary_parts),
     }

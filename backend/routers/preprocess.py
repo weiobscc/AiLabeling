@@ -1,18 +1,23 @@
-"""传统预处理 API 路由。"""
+"""传统预处理 API 路由：单节点预览、同步分支链、后台分支预处理任务。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
+from backend.models import ProjectModel
 from backend.schemas import (
     BranchPreprocessRequest,
     BranchPreprocessResponse,
     BranchPreprocessResult,
+    JobResponse,
     PreprocessRequest,
     PreprocessResponse,
     PreprocessResult,
 )
+from backend.services import job_service
 from backend.services.preprocess_service import run_branch_preprocess, run_preprocess
 
 router = APIRouter(prefix="/api/preprocess", tags=["preprocess"])
@@ -39,7 +44,7 @@ def preprocess_run(body: PreprocessRequest, db: Session = Depends(get_db)):
 
 @router.post("/branch", response_model=BranchPreprocessResponse)
 def preprocess_branch(body: BranchPreprocessRequest, db: Session = Depends(get_db)):
-    """按分支完整预处理链生成/复用派生图（按样本+链哈希缓存）。"""
+    """按分支完整预处理链生成/复用派生图（同步，单张预览/兼容接口）。"""
     try:
         report = run_branch_preprocess(
             db,
@@ -55,4 +60,61 @@ def preprocess_branch(body: BranchPreprocessRequest, db: Session = Depends(get_d
         chain_hash=report["chain_hash"],
         ops=report["ops"],
         results=[BranchPreprocessResult(**r) for r in report["results"]],
+    )
+
+
+@router.post("/tasks", response_model=JobResponse, status_code=201)
+def create_preprocess_task(body: BranchPreprocessRequest, db: Session = Depends(get_db)):
+    """创建后台分支预处理链任务（整批生成，支持进度/取消）。"""
+    project = db.query(ProjectModel).filter(ProjectModel.id == body.project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    params = {
+        "project_id": body.project_id,
+        "branch_id": body.branch_id,
+        "sample_ids": body.sample_ids,
+        "use_cache": body.use_cache,
+        "mock_interval": body.mock_interval,
+    }
+    return job_service.create_preprocess_job(
+        db, body.project_id, params,
+        name=f"预处理-{body.branch_id}",
+    )
+
+
+def _get_preprocess_job(job_id: int, db: Session) -> dict:
+    try:
+        job = job_service.get_job(db, job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if job.get("job_type") != job_service.PREPROCESS_JOB_TYPE:
+        raise HTTPException(status_code=404, detail="预处理任务不存在")
+    return job
+
+
+@router.get("/tasks/{job_id}", response_model=JobResponse)
+def get_preprocess_task(job_id: int, db: Session = Depends(get_db)):
+    return _get_preprocess_job(job_id, db)
+
+
+@router.post("/tasks/{job_id}/cancel", response_model=JobResponse)
+def cancel_preprocess_task(job_id: int, db: Session = Depends(get_db)):
+    _get_preprocess_job(job_id, db)
+    try:
+        return job_service.cancel_job(db, job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/projects/{project_id}/preprocess-tasks", response_model=List[JobResponse])
+def list_preprocess_tasks(
+    project_id: int,
+    limit: int = Query(20, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return job_service.list_jobs(
+        db, project_id, job_types={job_service.PREPROCESS_JOB_TYPE}, limit=limit
     )

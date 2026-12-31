@@ -200,6 +200,7 @@ class BranchPreprocessRequest(BaseModel):
     branch_id: str = "default"
     sample_ids: Optional[List[int]] = None
     use_cache: bool = True
+    mock_interval: float = 0.0
 
 
 class BranchPreprocessResult(BaseModel):
@@ -324,6 +325,7 @@ class ExportRequest(BaseModel):
     # COCO 导出时额外生成训练框架配置/说明
     generate_configs: bool = False
     branch_id: str = "default"
+    mock_interval: float = 0.0
 
 
 class ExportPaddleOCRRequest(BaseModel):
@@ -334,6 +336,7 @@ class ExportPaddleOCRRequest(BaseModel):
     copy_images: bool = True
     branch_id: str = "default"
     image_source: str = "original"
+    mock_interval: float = 0.0
 
 
 class ExportStats(BaseModel):
@@ -343,6 +346,12 @@ class ExportStats(BaseModel):
     no_size: int = 0
     empty: int = 0
     texts: int = 0
+    requested_image_source: str = "original"
+    image_source: str = "original"
+    branch_id: str = "default"
+    preprocess_chain: List[str] = []
+    fallback_note: str = ""
+    cached_derived: int = 0
 
 
 class ExportResponse(BaseModel):

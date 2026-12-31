@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from typing import List, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEventLoop, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QImageReader
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -18,6 +18,13 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.api_client import get_api_client
+from frontend.core.flow_plan import (
+    branch_node_ids,
+    downstream_node_ids,
+    preprocess_nodes_of_branches,
+    select_execution_nodes,
+    sort_nodes,
+)
 from frontend.core.store import Store
 from frontend.schema import Sample
 from frontend.session import RuntimeSession
@@ -172,6 +179,12 @@ class FlowWorkspace(QWidget):
         self._pipeline_ctrl = controller
         if hasattr(controller, "node_removed"):
             controller.node_removed.connect(self.on_node_removed)
+        if hasattr(controller, "node_params_changed"):
+            controller.node_params_changed.connect(self.mark_nodes_stale)
+        if hasattr(controller, "structure_changed"):
+            controller.structure_changed.connect(self.mark_branch_stale)
+        if hasattr(controller, "execute_requested"):
+            controller.execute_requested.connect(self._on_execute_requested)
 
     def bind_project(
         self,
@@ -225,6 +238,72 @@ class FlowWorkspace(QWidget):
             self._active_kind = ""
             self.pages.setCurrentWidget(self.source_page)
             self.refresh_all()
+
+    # ------------------------------------------------------------------ #
+    # 节点状态 / 过期提示（串行执行语义）
+    # ------------------------------------------------------------------ #
+    def _set_node_status(self, node_id: str, status: str, detail: str = "") -> None:
+        ctrl = self._pipeline_ctrl
+        if ctrl is not None and hasattr(ctrl, "set_node_status"):
+            ctrl.set_node_status(str(node_id or ""), status, detail)
+
+    def _get_node_status(self, node_id: str) -> str:
+        ctrl = self._pipeline_ctrl
+        if ctrl is not None and hasattr(ctrl, "get_node_status"):
+            return str(ctrl.get_node_status(str(node_id or "")) or "")
+        return ""
+
+    def _mark_stale(self, node_ids, detail: str) -> None:
+        ctrl = self._pipeline_ctrl
+        if ctrl is None or not hasattr(ctrl, "set_node_status"):
+            return
+        for nid in node_ids or []:
+            nid = str(nid or "")
+            if not nid:
+                continue
+            current = self._get_node_status(nid)
+            if current in ("success", "failed"):
+                ctrl.set_node_status(nid, "stale", detail)
+
+    def _all_nodes(self) -> list:
+        ctrl = self._pipeline_ctrl
+        if ctrl is not None and hasattr(ctrl, "pipeline_nodes"):
+            return list(ctrl.pipeline_nodes() or [])
+        return []
+
+    def mark_nodes_stale(self, changed_node_id: str = "") -> None:
+        """节点参数变更：该节点及其同分支下游节点标记为过期。"""
+        nodes = self._all_nodes()
+        changed = str(changed_node_id or "")
+        if not changed:
+            return
+        ids = [changed] + downstream_node_ids(nodes, changed)
+        self._mark_stale(ids, "节点参数已变更，需重新执行")
+
+    def mark_branch_stale(self, branch_id: str = "") -> None:
+        """分支内新增/移除节点：该分支已执行节点标记为过期。"""
+        if not branch_id:
+            return
+        nodes = self._all_nodes()
+        self._mark_stale(
+            branch_node_ids(nodes, branch_id), "流程节点已变更，需重新执行"
+        )
+
+    def _mark_downstream_stale(
+        self, node_id: str, selected_ids: set, all_nodes: list
+    ) -> None:
+        """单节点/执行到当前后，未包含在本次执行内的下游节点标记过期。"""
+        for did in downstream_node_ids(all_nodes, node_id):
+            if did in selected_ids:
+                continue
+            self._mark_stale([did], "上游节点已重新执行，需重新运行")
+
+    def _on_execute_requested(self, mode: str, node_id: str) -> None:
+        nodes = self._all_nodes()
+        if not nodes:
+            self.message("请先向流程中添加工具", 3000)
+            return
+        self.run_flow(nodes, mode=mode, target_node_id=node_id)
 
     # ------------------------------------------------------------------ #
     # UI
@@ -444,39 +523,100 @@ class FlowWorkspace(QWidget):
         self.activate_node(instance_id, tool_id, _name)
 
     # ------------------------------------------------------------------ #
-    # 「▶ 执行」：按流程节点顺序执行预处理 / 推理 / 导出
+    # 「▶ 执行」：串行执行流程节点（同层从左到右），带节点状态/单节点/执行到当前
     # ------------------------------------------------------------------ #
-    def run_flow(self, nodes=None) -> None:
+    def _wait_task_job(self, getter, job_id: int, node_ids, name: str) -> dict:
+        """等待后台任务结束（不阻塞 Qt 事件循环，节点状态实时更新）。"""
+        if isinstance(node_ids, str):
+            node_ids = [node_ids]
+        node_ids = [str(n or "") for n in (node_ids or []) if n]
+        while True:
+            if not job_id:
+                raise RuntimeError(f"未获取到「{name}」后台任务 ID")
+            job = getter(int(job_id))
+            status = str(job.get("status") or "")
+            if status in ("pending", "running"):
+                detail = str(job.get("message") or f"{name} 执行中")
+                if job.get("cancel_requested"):
+                    detail = "正在取消…"
+                for nid in node_ids:
+                    self._set_node_status(nid, "running", detail)
+                loop = QEventLoop()
+                QTimer.singleShot(150, loop.quit)
+                loop.exec()
+                continue
+            return job
+
+    def run_flow(
+        self, nodes=None, mode: str = "all", target_node_id: str = ""
+    ) -> bool:
         if nodes is None:
-            nodes = self._pipeline_ctrl.pipeline_nodes() if self._pipeline_ctrl else []
+            nodes = self._all_nodes()
         if not nodes:
             self.message("请先向流程中添加工具", 3000)
-            return
+            return False
         if isinstance(nodes[0], str):
             # 兼容旧版传入 tool_ids
-            nodes = [{"tool_id": tid, "params": default_params(tid)} for tid in nodes]
+            nodes = [
+                {
+                    "id": f"n{i + 1}",
+                    "tool_id": tid,
+                    "params": default_params(tid),
+                    "level": i,
+                    "order": 0,
+                    "branch_id": self.session.active_branch or "default",
+                }
+                for i, tid in enumerate(nodes)
+            ]
         if not self.session.folder or not self.session.samples:
             self.message("请先在「加载图片」中选择图片文件夹", 3000)
             self.activate_tool("image_loader", "加载图片")
-            return
+            return False
         if not self.session.project_id:
             self.message("未绑定项目", 3000)
-            return
+            return False
 
         # 执行前先同步未落库的人工标注编辑，保证推理/导出读取到最新标注
         self.session.flush_pending()
 
-        ordered = sorted(
-            [n for n in nodes if isinstance(n, dict)],
-            key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
-        )
+        ordered = sort_nodes(nodes)
+        selected = select_execution_nodes(ordered, mode, target_node_id)
+        if not selected:
+            if mode in ("single", "to_node"):
+                self.message("未找到要执行的流程节点", 3000)
+            else:
+                self.message("流程中没有可自动执行的节点", 3000)
+            return False
+        selected_ids = {str(n.get("id") or "") for n in selected}
+        for node in selected:
+            nid = str(node.get("id") or "")
+            if nid:
+                self._set_node_status(nid, "pending", "等待串行执行")
+        if mode == "single":
+            target = selected[0]
+            try:
+                tname = get_tool(str(target.get("tool_id") or "")).get("name", target.get("tool_id"))
+            except KeyError:
+                tname = str(target.get("tool_id") or "")
+            self.message(f"执行节点：{tname}（串行语义）", 2500)
+        elif mode == "to_node":
+            self.message(
+                f"串行执行到节点 #{target_node_id}（按层级从上到下、同层从左到右）",
+                3000,
+            )
+
         api = get_api_client()
         sample_ids = [s.db_id for s in self.session.samples if s.db_id]
         parts: List[str] = []
-        preprocessed_branches: set = set()
+        executed_ids: set = set()
+        failed = False
+        branch_pre = preprocess_nodes_of_branches(ordered)
         try:
-            for node in ordered:
-                tool_id = node.get("tool_id", "")
+            for node in selected:
+                node_id = str(node.get("id") or "")
+                if not node_id or node_id in executed_ids:
+                    continue
+                tool_id = str(node.get("tool_id") or "")
                 params = node.get("params") or {}
                 node_branch = str(
                     node.get("branch_id") or self.session.active_branch or "default"
@@ -484,70 +624,242 @@ class FlowWorkspace(QWidget):
                 try:
                     meta = get_tool(tool_id)
                 except KeyError:
-                    continue
+                    err = f"未知工具：{tool_id}"
+                    self._set_node_status(node_id, "failed", err)
+                    self.message(f"流程执行失败于节点 #{node_id}：{err}", 6000)
+                    failed = True
+                    break
                 kind = kind_of(meta)
                 name = meta.get("name", tool_id)
-                if kind == "preprocess":
-                    if node_branch not in preprocessed_branches:
-                        # 同一分支的预处理节点合并为完整分支链执行（按链哈希缓存派生图）
-                        api.preprocess_branch(
-                            self.session.project_id,
-                            branch_id=node_branch,
-                            sample_ids=sample_ids,
-                            use_cache=True,
-                        )
-                        preprocessed_branches.add(node_branch)
-                    parts.append(f"{name}（分支 {node_branch}）")
-                elif kind == "infer":
-                    api.run_detection(
-                        tool_id=tool_id,
-                        node_id=str(node.get("id") or ""),
-                        task=str(params.get("task") or "detect"),
-                        model=str(params.get("model") or ""),
-                        conf=float(params.get("conf") or 0.45),
-                        iou=float(params.get("iou") or 0.5),
-                        sample_ids=sample_ids,
-                        branch_id=node_branch,
-                        image_source=str(params.get("image_source") or "original"),
-                    )
-                    parts.append(f"{name}（分支 {node_branch}）")
-                elif kind == "export":
-                    if tool_id == "export_paddleocr":
-                        api.export_paddleocr(
-                            project_id=self.session.project_id,
-                            output_dir=str(params.get("output_dir") or ""),
-                            mode=str(params.get("mode") or "det"),
-                            include_auto=bool(params.get("include_auto", False)),
-                            copy_images=bool(params.get("copy_images", True)),
-                            branch_id=node_branch,
-                            image_source=str(params.get("image_source") or "original"),
-                        )
-                    else:
-                        api.export_dataset(
-                            project_id=self.session.project_id,
-                            output_dir=str(params.get("output_dir") or ""),
-                            include_auto=bool(params.get("include_auto", False)),
-                            copy_images=bool(params.get("copy_images", True)),
-                            format=str(params.get("format") or "yolo_det"),
-                            image_source=str(params.get("image_source") or "original"),
-                            val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
-                            test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
-                            seed=int(params.get("seed", 42) or 0),
-                            generate_configs=bool(params.get("generate_configs", False)),
-                            branch_id=node_branch,
-                        )
-                    parts.append(f"{name}（分支 {node_branch}）")
-                elif kind == "train":
-                    parts.append(f"{name}（请在训练页加入训练池）")
-                elif kind == "annotate":
-                    parts.append(f"{name}（人工在画布完成）")
-        except Exception as exc:  # noqa: BLE001
-            self.message(f"流程执行失败：{exc}", 5000)
-            return
+                self._set_node_status(node_id, "running", f"正在执行：{name}（串行）")
 
-        self.session.refresh_from_api()
-        self.refresh_all()
+                try:
+                    if kind == "preprocess":
+                        all_branch_pp = branch_pre.get(node_branch, [])
+                        all_pp_ids = [str(n.get("id") or "") for n in all_branch_pp]
+                        group_nodes = [
+                            n for n in all_branch_pp
+                            if str(n.get("id") or "") in selected_ids
+                        ]
+                        can_chain = (
+                            bool(group_nodes)
+                            and len(group_nodes) == len(all_branch_pp)
+                            and {str(n.get("id") or "") for n in group_nodes}
+                            == set(all_pp_ids)
+                        )
+                        if can_chain:
+                            group_ids = [str(gn.get("id") or "") for gn in group_nodes]
+                            for gn in group_nodes:
+                                gid = str(gn.get("id") or "")
+                                self._set_node_status(
+                                    gid, "running",
+                                    f"按分支预处理链执行（分支 {node_branch}）",
+                                )
+                            pre_job = api.start_preprocess_task(
+                                self.session.project_id,
+                                branch_id=node_branch,
+                                sample_ids=sample_ids,
+                                use_cache=True,
+                            )
+                            final_pre = self._wait_task_job(
+                                api.get_preprocess_task,
+                                int((pre_job or {}).get("id") or 0),
+                                group_ids,
+                                name,
+                            )
+                            pre_status = str(final_pre.get("status") or "")
+                            if pre_status == "cancelled":
+                                raise RuntimeError("预处理任务已取消")
+                            if pre_status != "success":
+                                raise RuntimeError(
+                                    str(final_pre.get("message") or "预处理任务失败")
+                                )
+                            pre_res = final_pre.get("result") or {}
+                            pre_detail = (
+                                f"分支预处理链完成（分支 {node_branch} · "
+                                f"已处理 {pre_res.get('processed', 0)}/"
+                                f"{pre_res.get('total', 0)}）"
+                            )
+                            for gn in group_nodes:
+                                gid = str(gn.get("id") or "")
+                                try:
+                                    gn_name = get_tool(
+                                        str(gn.get("tool_id") or "")
+                                    ).get("name", gn.get("tool_id"))
+                                except KeyError:
+                                    gn_name = str(gn.get("tool_id") or "")
+                                executed_ids.add(gid)
+                                self._set_node_status(gid, "success", pre_detail)
+                                self._mark_downstream_stale(
+                                    gid, selected_ids, ordered
+                                )
+                                parts.append(f"{gn_name}（分支 {node_branch}）")
+                        else:
+                            api.preprocess_run(
+                                self.session.project_id,
+                                tool_id,
+                                params,
+                                sample_ids,
+                                branch_id=node_branch,
+                            )
+                            executed_ids.add(node_id)
+                            self._set_node_status(
+                                node_id, "success",
+                                f"单节点预处理完成（分支 {node_branch}）",
+                            )
+                            self._mark_downstream_stale(
+                                node_id, selected_ids, ordered
+                            )
+                            parts.append(f"{name}（分支 {node_branch}）")
+                    elif kind == "infer":
+                        job = api.start_inference_task(
+                            project_id=self.session.project_id,
+                            tool_id=tool_id,
+                            node_id=node_id,
+                            task=str(params.get("task") or "detect"),
+                            model=str(params.get("model") or ""),
+                            conf=float(params.get("conf") or 0.45),
+                            iou=float(params.get("iou") or 0.5),
+                            sample_ids=sample_ids,
+                            branch_id=node_branch,
+                            image_source=str(
+                                params.get("image_source") or "original"
+                            ),
+                        )
+                        job_id = int((job or {}).get("id") or 0)
+                        final_job = self._wait_task_job(
+                            api.get_inference_task, job_id, node_id, name
+                        )
+                        status = str(final_job.get("status") or "")
+                        if status == "success":
+                            res = final_job.get("result") or {}
+                            detail = (
+                                f"已处理 {res.get('processed', 0)}/"
+                                f"{res.get('total', 0)} · "
+                                f"结果 {res.get('total_results', 0)} 条"
+                            )
+                            if res.get("failed"):
+                                detail += f" · 失败 {res['failed']}"
+                            executed_ids.add(node_id)
+                            self._set_node_status(node_id, "success", detail)
+                            self._mark_downstream_stale(
+                                node_id, selected_ids, ordered
+                            )
+                            parts.append(f"{name}（分支 {node_branch}，{detail}）")
+                        elif status == "cancelled":
+                            raise RuntimeError("推理任务已取消")
+                        else:
+                            raise RuntimeError(
+                                str(final_job.get("message") or "推理任务失败")
+                            )
+                    elif kind == "export":
+                        if tool_id == "export_paddleocr":
+                            exp_job = api.start_export_paddleocr_task(
+                                project_id=self.session.project_id,
+                                output_dir=str(params.get("output_dir") or ""),
+                                mode=str(params.get("mode") or "det"),
+                                include_auto=bool(params.get("include_auto", False)),
+                                copy_images=bool(params.get("copy_images", True)),
+                                branch_id=node_branch,
+                                image_source=str(
+                                    params.get("image_source") or "original"
+                                ),
+                            )
+                        else:
+                            exp_job = api.start_export_dataset_task(
+                                project_id=self.session.project_id,
+                                output_dir=str(params.get("output_dir") or ""),
+                                include_auto=bool(params.get("include_auto", False)),
+                                copy_images=bool(params.get("copy_images", True)),
+                                format=str(params.get("format") or "yolo_det"),
+                                image_source=str(
+                                    params.get("image_source") or "original"
+                                ),
+                                val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
+                                test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
+                                seed=int(params.get("seed", 42) or 0),
+                                generate_configs=bool(
+                                    params.get("generate_configs", False)
+                                ),
+                                branch_id=node_branch,
+                            )
+                        exp_job_id = int((exp_job or {}).get("id") or 0)
+                        final_exp = self._wait_task_job(
+                            api.get_export_task, exp_job_id, node_id, name
+                        )
+                        exp_status = str(final_exp.get("status") or "")
+                        if exp_status == "cancelled":
+                            raise RuntimeError("导出任务已取消")
+                        if exp_status != "success":
+                            raise RuntimeError(
+                                str(final_exp.get("message") or "导出任务失败")
+                            )
+                        exp_res = final_exp.get("result") or {}
+                        exp_detail = (
+                            f"导出完成（分支 {node_branch} · "
+                            f"{exp_res.get('exported_images', 0)} 张图 · "
+                            f"{exp_res.get('total_boxes', 0)} 标注）"
+                        )
+                        executed_ids.add(node_id)
+                        self._set_node_status(node_id, "success", exp_detail)
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（分支 {node_branch}）")
+                    elif kind == "train":
+                        executed_ids.add(node_id)
+                        self._set_node_status(
+                            node_id, "success", "请在训练页加入训练池"
+                        )
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（请在训练页加入训练池）")
+                    elif kind == "annotate":
+                        executed_ids.add(node_id)
+                        self._set_node_status(
+                            node_id, "success", "人工在画布完成"
+                        )
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（人工在画布完成）")
+                    elif kind == "source":
+                        executed_ids.add(node_id)
+                        self._set_node_status(
+                            node_id, "success",
+                            f"数据源就绪：{len(self.session.samples)} 张",
+                        )
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（数据源就绪）")
+                    else:
+                        executed_ids.add(node_id)
+                        self._set_node_status(node_id, "success", "无需自动执行")
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（无需自动执行）")
+                except Exception as exc:  # noqa: BLE001
+                    err = str(exc) or exc.__class__.__name__
+                    self._set_node_status(node_id, "failed", err)
+                    for rem in selected:
+                        rid = str(rem.get("id") or "")
+                        if (
+                            rid
+                            and rid not in executed_ids
+                            and rid != node_id
+                            and self._get_node_status(rid) in ("pending", "running")
+                        ):
+                            self._set_node_status(
+                                rid, "stale", f"上游节点「{name}」失败，未执行"
+                            )
+                    self.message(
+                        f"流程执行失败于节点「{name}」（#{node_id}）：{err}", 6000
+                    )
+                    failed = True
+                    break
+        finally:
+            try:
+                self.session.refresh_from_api()
+            except Exception:  # noqa: BLE001
+                pass
+            self.refresh_all()
+        if failed:
+            return False
         if parts:
-            self.message("执行完成：" + "；".join(parts), 5000)
+            self.message("执行完成（串行）：" + "；".join(parts), 5000)
         else:
             self.message("流程中没有可自动执行的节点", 3000)
+        return True

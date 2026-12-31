@@ -406,18 +406,47 @@ class ApiClient:
             "use_cache": use_cache,
         })
 
+    def start_preprocess_task(
+        self,
+        project_id: int,
+        branch_id: str = "default",
+        sample_ids: Optional[List[int]] = None,
+        use_cache: bool = True,
+        mock_interval: float = 0.0,
+    ) -> dict:
+        return self._post("/api/preprocess/tasks", {
+            "project_id": project_id,
+            "branch_id": branch_id,
+            "sample_ids": sample_ids,
+            "use_cache": use_cache,
+            "mock_interval": mock_interval,
+        })
+
+    def get_preprocess_task(self, job_id: int) -> dict:
+        return self._get(f"/api/preprocess/tasks/{job_id}")
+
+    def cancel_preprocess_task(self, job_id: int) -> dict:
+        return self._post(f"/api/preprocess/tasks/{job_id}/cancel")
+
+    def list_preprocess_tasks(self, project_id: int, limit: int = 20) -> list:
+        return self._get(
+            f"/api/preprocess/projects/{project_id}/preprocess-tasks",
+            limit=limit,
+        )
+
     # ================================================================== #
     # 导出
     # ================================================================== #
     def preview_export(
         self, project_id: int, include_auto: bool = False, format: str = "yolo_det",
-        branch_id: str = "default",
+        branch_id: str = "default", image_source: str = "original",
     ) -> dict:
         return self._get(
             f"/api/export/preview/{project_id}",
             include_auto=include_auto,
             format=format,
             branch_id=branch_id,
+            image_source=image_source,
         )
 
     def export_dataset(
@@ -498,6 +527,68 @@ class ApiClient:
 
     def list_datasets(self, project_id: int) -> list:
         return self._get(f"/api/export/datasets/{project_id}")
+
+    # ------------------------------------------------------------------ #
+    # 后台导出任务（非阻塞 + 阶段进度 + 取消）
+    # ------------------------------------------------------------------ #
+    def start_export_dataset_task(
+        self,
+        project_id: int,
+        output_dir: str = "",
+        include_auto: bool = False,
+        copy_images: bool = True,
+        format: str = "yolo_det",
+        image_source: str = "original",
+        val_ratio: float = 0.2,
+        test_ratio: float = 0.0,
+        seed: int = 42,
+        generate_configs: bool = False,
+        branch_id: str = "default",
+    ) -> dict:
+        return self._post("/api/export/dataset/tasks", {
+            "project_id": project_id,
+            "output_dir": output_dir,
+            "include_auto": include_auto,
+            "copy_images": copy_images,
+            "format": format,
+            "image_source": image_source,
+            "val_ratio": val_ratio,
+            "test_ratio": test_ratio,
+            "seed": seed,
+            "generate_configs": generate_configs,
+            "branch_id": branch_id,
+        })
+
+    def start_export_paddleocr_task(
+        self,
+        project_id: int,
+        output_dir: str = "",
+        mode: str = "det",
+        include_auto: bool = False,
+        copy_images: bool = True,
+        branch_id: str = "default",
+        image_source: str = "original",
+    ) -> dict:
+        return self._post("/api/export/paddleocr/tasks", {
+            "project_id": project_id,
+            "output_dir": output_dir,
+            "mode": mode,
+            "include_auto": include_auto,
+            "copy_images": copy_images,
+            "branch_id": branch_id,
+            "image_source": image_source,
+        })
+
+    def get_export_task(self, job_id: int) -> dict:
+        return self._get(f"/api/export/tasks/{job_id}")
+
+    def cancel_export_task(self, job_id: int) -> dict:
+        return self._post(f"/api/export/tasks/{job_id}/cancel")
+
+    def list_export_tasks(self, project_id: int, limit: int = 20) -> list:
+        return self._get(
+            f"/api/export/projects/{project_id}/export-tasks", limit=limit
+        )
 
     def import_dataset(
         self,
