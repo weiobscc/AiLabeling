@@ -95,6 +95,12 @@ class DetectPage(AnnotationWorkbench):
             bar = QHBoxLayout()
             bar.setSpacing(8)
             bar.addWidget(self.title)
+            self.branch_label = QLabel("分支：默认分支")
+            self.branch_label.setStyleSheet(
+                "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
+                " border: 1px solid #BFDBFE; border-radius: 8px; padding: 2px 8px;"
+            )
+            bar.addWidget(self.branch_label)
             bar.addStretch()
             _lbl = "font-size: 12px; color: #475569;"
 
@@ -147,6 +153,13 @@ class DetectPage(AnnotationWorkbench):
             self.show_manual.setChecked(True)
             self.show_manual.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
             actions.addWidget(self.show_manual)
+
+            self.chk_pre = QCheckBox("使用分支预处理图")
+            self.chk_pre.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
+            self.chk_pre.setToolTip(
+                "勾选后按当前分支预处理链生成图片进行推理，并把结果坐标映射回原图坐标系"
+            )
+            actions.addWidget(self.chk_pre)
             actions.addStretch()
             lay.addLayout(actions)
         finally:
@@ -161,6 +174,7 @@ class DetectPage(AnnotationWorkbench):
         self.model_combo.currentIndexChanged.connect(self._on_param_changed)
         self.conf_spin.valueChanged.connect(self._on_param_changed)
         self.iou_spin.valueChanged.connect(self._on_param_changed)
+        self.chk_pre.toggled.connect(self._on_param_changed)
 
         # 接线
         self.btn_one.clicked.connect(self.run_current)
@@ -243,6 +257,21 @@ class DetectPage(AnnotationWorkbench):
     def _iou(self) -> float:
         return float(self.iou_spin.value())
 
+    def _image_source(self) -> str:
+        return "preprocessed" if self.chk_pre.isChecked() else "original"
+
+    def _branch_id(self) -> str:
+        return str(getattr(self.session, "active_branch", "default") or "default")
+
+    def _branch_name(self) -> str:
+        fn = getattr(self.session, "branch_name", None)
+        if callable(fn):
+            try:
+                return str(fn())
+            except Exception:  # noqa: BLE001
+                pass
+        return "默认分支" if self._branch_id() == "default" else self._branch_id()
+
     def _update_title(self) -> None:
         name = self._meta.get("name", "模型推理")
         self.title.setText(f"{name} · {self._task_label()}（Mock 引擎 · 数据流演示）")
@@ -266,6 +295,7 @@ class DetectPage(AnnotationWorkbench):
             "model": self._model_name(),
             "conf": self._conf(),
             "iou": self._iou(),
+            "image_source": self._image_source(),
         }
         self.ws.update_active_node_params(values)
 
@@ -292,6 +322,9 @@ class DetectPage(AnnotationWorkbench):
                 self.conf_spin.setValue(float(params.get("conf") or 0.45))
             if "iou" in params:
                 self.iou_spin.setValue(float(params.get("iou") or 0.5))
+            self.chk_pre.setChecked(
+                str(params.get("image_source") or "original") == "preprocessed"
+            )
             self._update_title()
         finally:
             self._loading_node = False
@@ -320,6 +353,8 @@ class DetectPage(AnnotationWorkbench):
                 conf=self._conf(),
                 iou=self._iou(),
                 sample_ids=[sample.db_id],
+                branch_id=self._branch_id(),
+                image_source=self._image_source(),
             )
             self.session.refresh_from_api()
             total = sum(r["count"] for r in results) if results else 0
@@ -348,6 +383,8 @@ class DetectPage(AnnotationWorkbench):
                 conf=self._conf(),
                 iou=self._iou(),
                 sample_ids=sample_ids,
+                branch_id=self._branch_id(),
+                image_source=self._image_source(),
             )
             self.session.refresh_from_api()
             total = sum(r["count"] for r in results) if results else 0
@@ -372,6 +409,8 @@ class DetectPage(AnnotationWorkbench):
 
     def refresh(self) -> None:
         super().refresh()  # 底部样本条
+        if hasattr(self, "branch_label"):
+            self.branch_label.setText(f"分支：{self._branch_name()}")
         sample = self._current()
         if sample is None:
             self.canvas.set_image_path("")

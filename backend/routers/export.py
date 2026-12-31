@@ -22,6 +22,12 @@ from backend.schemas import (
     ExportStats,
 )
 from backend.services.dataset_export import export_dataset as run_export_dataset
+from backend.services.pipeline_service import DEFAULT_BRANCH_ID, pipeline_branches
+from backend.services.preprocess_service import (
+    apply_affine_point,
+    branch_preprocess_ops,
+    ensure_branch_derived,
+)
 from backend.services.project_service import resolve_project_root
 
 router = APIRouter(prefix="/api/export", tags=["export"])
@@ -130,6 +136,7 @@ def preview_export(
     project_id: int,
     include_auto: bool = False,
     format: str = "yolo_det",
+    branch_id: str = "default",
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
@@ -137,6 +144,7 @@ def preview_export(
         raise HTTPException(status_code=404, detail="项目不存在")
 
     fmt = str(format)
+    branch = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
     is_paddle = fmt.startswith("paddleocr")
     if is_paddle:
         allowed_types = ("ocr_quad", "poly", "rect")
@@ -160,6 +168,8 @@ def preview_export(
     for sm in project.samples:
         shape_count = 0
         for ann in sm.annotations:
+            if str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
+                continue
             if ann.type not in allowed_types:
                 continue
             if not include_auto and ann.producer != "manual":
@@ -214,6 +224,7 @@ def _export_dataset(body: ExportRequest, db: Session):
         test_ratio=body.test_ratio,
         seed=body.seed,
         generate_configs=body.generate_configs,
+        branch_id=body.branch_id,
     )
 
 
@@ -308,6 +319,14 @@ def _ann_difficult(ann: AnnotationModel) -> bool:
     return bool(isinstance(meta, dict) and (meta.get("difficult") or meta.get("ignore")))
 
 
+def _safe_branch_folder(branch_id: str) -> str:
+    safe = "".join(
+        ch if ch.isalnum() or ch in ("-", "_", ".") else "_"
+        for ch in str(branch_id or DEFAULT_BRANCH_ID)
+    )
+    return safe or DEFAULT_BRANCH_ID
+
+
 @router.post("/paddleocr", response_model=ExportResponse)
 def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)):
     project = db.query(ProjectModel).filter(ProjectModel.id == body.project_id).first()
@@ -315,7 +334,23 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail="项目不存在")
     mode = body.mode if body.mode in ("det", "rec") else "det"
     task_type = f"paddleocr_{mode}"
-    output_dir = _resolve_output_dir(project, body.output_dir, f"paddleocr_{mode}")
+    branch = str(body.branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+    pipeline = json.loads(project.pipeline_json) if project.pipeline_json else {}
+    branches = pipeline_branches(pipeline if isinstance(pipeline, dict) else {})
+    multi_branch = len(branches) > 1
+
+    if body.output_dir:
+        base = os.path.abspath(body.output_dir)
+    else:
+        base = os.path.join(resolve_project_root(project), "datasets")
+    fmt_dir = os.path.join(base, f"paddleocr_{mode}")
+    output_dir = (
+        os.path.join(fmt_dir, _safe_branch_folder(branch))
+        if multi_branch else fmt_dir
+    )
+    use_preprocessed = str(body.image_source or "original") == "preprocessed"
+    ops = branch_preprocess_ops(project, branch) if use_preprocessed else []
+    effective_source = "preprocessed" if (use_preprocessed and ops) else "original"
 
     images_dir = os.path.join(output_dir, "images")
     labels_dir = os.path.join(output_dir, "labels")
@@ -343,6 +378,8 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
     for sm in sorted(project.samples, key=lambda s: s.path):
         anns = []
         for ann in sm.annotations:
+            if str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
+                continue
             if ann.type not in ("ocr_quad", "poly", "rect"):
                 continue
             if not body.include_auto and ann.producer != "manual":
@@ -355,14 +392,50 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
             skipped_empty += 1
             continue
 
+        processed_img = None
+        affine = None
+        if effective_source == "preprocessed":
+            try:
+                derived = ensure_branch_derived(
+                    project, sm, branch, ops, use_cache=True, save_file=True
+                )
+                processed_img = derived["image"]
+                affine = derived["affine"]
+                anns = [
+                    (
+                        ann,
+                        [
+                            [
+                                float(apply_affine_point(affine, p)[0]),
+                                float(apply_affine_point(affine, p)[1]),
+                            ]
+                            for p in pts
+                        ],
+                    )
+                    for ann, pts in anns
+                ]
+            except Exception:  # noqa: BLE001
+                skipped_empty += 1
+                continue
+
         if mode == "det":
-            stem, ext = os.path.splitext(os.path.basename(sm.path))
-            rel_name = _unique_name(stem, ext.lower() or ".png")
+            stem = os.path.splitext(os.path.basename(sm.path))[0]
+            ext = ".jpg" if effective_source == "preprocessed" else (
+                os.path.splitext(sm.path)[1].lower() or ".png"
+            )
+            rel_name = _unique_name(stem, ext)
             rel_path = f"images/{rel_name}"
-            if body.copy_images and os.path.isfile(sm.path):
+            if body.copy_images:
                 try:
-                    shutil.copyfile(sm.path, os.path.join(images_dir, rel_name))
-                    copied_images += 1
+                    if effective_source == "preprocessed" and processed_img is not None:
+                        processed_img.save(
+                            os.path.join(images_dir, rel_name),
+                            format="JPEG", quality=95,
+                        )
+                        copied_images += 1
+                    elif os.path.isfile(sm.path):
+                        shutil.copyfile(sm.path, os.path.join(images_dir, rel_name))
+                        copied_images += 1
                 except OSError:
                     pass
             entries = []
@@ -380,21 +453,24 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
         else:
             # rec：按四点透视变换裁剪文本行，每条文本生成一张矫正后的裁剪图
             try:
-                with Image.open(sm.path) as img:
-                    img = img.convert("RGB")
-                    for idx, (ann, pts) in enumerate(anns):
-                        crop = _perspective_crop(img, pts)
-                        if crop is None or crop.width <= 0 or crop.height <= 0:
-                            continue
-                        stem = os.path.splitext(os.path.basename(sm.path))[0]
-                        rel_name = _unique_name(f"{stem}_{idx}", ".png")
-                        crop.save(os.path.join(images_dir, rel_name))
-                        suffix = "\t1" if _ann_difficult(ann) else ""
-                        label_lines.append(
-                            f"images/{rel_name}\t{ann.text or ''}{suffix}"
-                        )
-                        total_texts += 1
-                        exported_images += 1
+                if processed_img is not None:
+                    img = processed_img
+                else:
+                    with Image.open(sm.path) as raw:
+                        img = raw.convert("RGB")
+                for idx, (ann, pts) in enumerate(anns):
+                    crop = _perspective_crop(img, pts)
+                    if crop is None or crop.width <= 0 or crop.height <= 0:
+                        continue
+                    stem = os.path.splitext(os.path.basename(sm.path))[0]
+                    rel_name = _unique_name(f"{stem}_{idx}", ".png")
+                    crop.save(os.path.join(images_dir, rel_name))
+                    suffix = "\t1" if _ann_difficult(ann) else ""
+                    label_lines.append(
+                        f"images/{rel_name}\t{ann.text or ''}{suffix}"
+                    )
+                    total_texts += 1
+                    exported_images += 1
             except Exception:  # noqa: BLE001
                 skipped_empty += 1
 
@@ -405,21 +481,31 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
     classes = sorted({
         (json.loads(ann.coords_json) and ann.label) or "text"
         for sm in project.samples for ann in sm.annotations
-        if ann.type in ("ocr_quad", "poly", "rect")
+        if str(ann.branch_id or DEFAULT_BRANCH_ID) == branch
+        and ann.type in ("ocr_quad", "poly", "rect")
         and (body.include_auto or ann.producer == "manual")
     })
     _write_manifest(
         output_dir, project, task_type, classes, exported_images, total_texts,
-        extra={"label_file": label_file, "mode": mode},
+        extra={
+            "label_file": label_file,
+            "mode": mode,
+            "branch_id": branch,
+            "image_source": effective_source,
+        },
     )
 
     summary_parts = [
         f"输出目录：{output_dir}",
-        f"模式：{mode} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
+        f"模式：{mode} · 分支：{branch} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
         f"标注文件：{label_file}",
     ]
     if skipped_empty:
         summary_parts.append(f"跳过(无有效OCR标注)：{skipped_empty} 张")
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
     return ExportResponse(
         output_dir=output_dir,
         task_type=task_type,
@@ -430,6 +516,7 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
         skipped_empty=skipped_empty,
         skipped_no_size=0,
         summary="\n".join(summary_parts),
+        branch_id=branch,
     )
 
 
@@ -443,10 +530,21 @@ def list_datasets(project_id: int, db: Session = Depends(get_db)):
     result: List[DatasetInfo] = []
     if not os.path.isdir(ds_root):
         return result
-    for name in sorted(os.listdir(ds_root)):
-        path = os.path.join(ds_root, name)
-        if not os.path.isdir(path):
+
+    candidate_dirs: List[str] = []
+    for cur_dir, subdirs, files in os.walk(ds_root):
+        rel = os.path.relpath(cur_dir, ds_root)
+        depth = 0 if rel == "." else len(rel.split(os.sep))
+        if depth >= 3:
+            subdirs[:] = []
+        if rel == ".":
             continue
+        has_manifest = "manifest.json" in files
+        has_legacy = ("data.yaml" in files) or ("label.txt" in files)
+        if has_manifest or has_legacy:
+            candidate_dirs.append(cur_dir)
+            subdirs[:] = []
+    for path in candidate_dirs:
         manifest_path = os.path.join(path, "manifest.json")
         manifest: Dict = {}
         if os.path.isfile(manifest_path):
@@ -455,13 +553,9 @@ def list_datasets(project_id: int, db: Session = Depends(get_db)):
                     manifest = json.load(f)
             except (OSError, ValueError):
                 manifest = {}
-        else:
-            # 兼容旧导出目录（仅 data.yaml）
-            if not (os.path.isfile(os.path.join(path, "data.yaml"))
-                    or os.path.isfile(os.path.join(path, "label.txt"))):
-                continue
+        rel = os.path.relpath(path, ds_root).replace("\\", "/")
         result.append(DatasetInfo(
-            name=manifest.get("name") or name,
+            name=manifest.get("name") or rel,
             path=os.path.abspath(path),
             task_type=manifest.get("task_type", ""),
             classes=manifest.get("classes", []),

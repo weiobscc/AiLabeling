@@ -94,6 +94,13 @@ class ExportPage(QWidget):
         subtitle.setStyleSheet("font-size: 12px; color: #64748B;")
         title_box.addWidget(subtitle)
         head.addLayout(title_box, 1)
+        self.branch_label = QLabel("分支：默认分支")
+        self.branch_label.setStyleSheet(
+            "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
+            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 3px 9px;"
+        )
+        self.branch_label.setToolTip("只导出当前分支的标注入与预处理链图片")
+        head.addWidget(self.branch_label)
         root.addLayout(head)
 
         # 选项卡片
@@ -299,8 +306,26 @@ class ExportPage(QWidget):
         text = self.dir_edit.text().strip()
         return text or self._default_dir()
 
+    def _branch_id(self) -> str:
+        return str(getattr(self.session, "active_branch", "default") or "default")
+
+    def _branch_name(self) -> str:
+        fn = getattr(self.session, "branch_name", None)
+        if callable(fn):
+            try:
+                return str(fn())
+            except Exception:  # noqa: BLE001
+                pass
+        return "默认分支" if self._branch_id() == "default" else self._branch_id()
+
+    def _multi_branch(self) -> bool:
+        return len(getattr(self.session, "branches", []) or []) > 1
+
     def _target_dir(self) -> str:
-        return os.path.join(self._current_dir(), self._format_folder())
+        fmt_dir = os.path.join(self._current_dir(), self._format_folder())
+        if self._multi_branch():
+            return os.path.join(fmt_dir, self._branch_id())
+        return fmt_dir
 
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
         self._node_id = node_id
@@ -397,6 +422,8 @@ class ExportPage(QWidget):
     # ------------------------------------------------------------------ #
     def refresh(self) -> None:
         self._update_dir_display()
+        if hasattr(self, "branch_label"):
+            self.branch_label.setText(f"分支：{self._branch_name()}")
         s = self.session
         if not s.samples or not s.project_id:
             self.preview_label.setText(
@@ -407,18 +434,20 @@ class ExportPage(QWidget):
         self.btn_generate.setEnabled(True)
         inc = self.chk_auto.isChecked()
         api = get_api_client()
+        branch = self._branch_id()
         if self._tool_id == "export_paddleocr":
             try:
                 st = api.preview_export(
                     s.project_id,
                     include_auto=inc,
                     format=f"paddleocr_{self._mode()}",
+                    branch_id=branch,
                 )
             except Exception:
                 st = {"images": 0, "boxes": 0, "texts": 0, "empty": 0}
             src = "人工 + AI" if inc else "仅人工真值"
             self.preview_label.setText(
-                f"来源：{src}　样本 {len(s.samples)} 张\n"
+                f"分支：{self._branch_name()}　来源：{src}　样本 {len(s.samples)} 张\n"
                 f"将导出 OCR 模式 {self._mode()}：{st.get('images', 0)} 张图 · "
                 f"{st.get('boxes', 0)} 个文本框（含文本 {st.get('texts', 0)} 条）\n"
                 f"输出：{self._target_dir()}"
@@ -428,7 +457,8 @@ class ExportPage(QWidget):
             return
         try:
             st = api.preview_export(
-                s.project_id, include_auto=inc, format=self._format()
+                s.project_id, include_auto=inc, format=self._format(),
+                branch_id=branch,
             )
         except Exception:
             st = {"images": 0, "boxes": 0, "classes": 0, "empty": 0, "no_size": 0}
@@ -436,7 +466,7 @@ class ExportPage(QWidget):
         img_src = "流程预处理后" if self._image_source() == "preprocessed" else "原图"
         no_manual = sum(1 for sm in s.samples if s.has_manual(sm))
         self.preview_label.setText(
-            f"格式：{self._format()} · 图片源：{img_src}　来源：{src}\n"
+            f"分支：{self._branch_name()} · 格式：{self._format()} · 图片源：{img_src}　来源：{src}\n"
             f"样本 {len(s.samples)} 张 · 人工已标注 {no_manual} 张\n"
             f"将导出：{st['images']} 张图 · {st['boxes']} 条标注 · "
             f"{st['classes']} 个类别\n"
@@ -457,6 +487,7 @@ class ExportPage(QWidget):
         self.ws.update_active_node_params(self._collect_params())
         self.session.flush_pending()
         api = get_api_client()
+        branch = self._branch_id()
         try:
             if self._tool_id == "export_paddleocr":
                 report = api.export_paddleocr(
@@ -465,6 +496,8 @@ class ExportPage(QWidget):
                     mode=self._mode(),
                     include_auto=self.chk_auto.isChecked(),
                     copy_images=self.chk_copy.isChecked(),
+                    branch_id=branch,
+                    image_source=self._image_source(),
                 )
             else:
                 report = api.export_dataset(
@@ -478,6 +511,7 @@ class ExportPage(QWidget):
                     test_ratio=float(self.test_spin.value()),
                     seed=int(self.seed_spin.value()),
                     generate_configs=self.chk_configs.isChecked(),
+                    branch_id=branch,
                 )
         except Exception as exc:  # noqa: BLE001
             self.log.appendPlainText(f"[错误] 写入失败：{exc}")

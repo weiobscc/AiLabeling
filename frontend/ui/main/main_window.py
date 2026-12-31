@@ -270,6 +270,47 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.add_tool_btn, 1)
         root.addLayout(actions)
 
+        # 多分支：分支切换 + 新建 / 删除（各分支独立预处理链、标注集与导出）
+        branch_row = QHBoxLayout()
+        branch_row.setSpacing(6)
+        branch_lbl = QLabel("分支")
+        branch_lbl.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {TEXT_MUTED};"
+        )
+        branch_row.addWidget(branch_lbl)
+        self.branch_combo = QComboBox()
+        self.branch_combo.setToolTip(
+            "切换当前分支：标注、预处理链、推理与导出均按分支隔离"
+        )
+        self.branch_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.branch_combo.setStyleSheet(
+            "QComboBox { font-size: 12px; font-weight: 600; padding: 4px 22px 4px 8px;"
+            " min-height: 18px; }"
+        )
+        self.branch_combo.currentIndexChanged.connect(self._on_branch_changed)
+        branch_row.addWidget(self.branch_combo, 1)
+        self.btn_branch_add = QPushButton()
+        self.btn_branch_add.setIcon(
+            fa_icon("plus", normal="#475569", active="#2563EB", size=14)
+        )
+        self.btn_branch_add.setFixedSize(28, 28)
+        self.btn_branch_add.setProperty("variant", "icon")
+        self.btn_branch_add.setToolTip("新建分支（可复用当前分支的人工标注）")
+        self.btn_branch_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_branch_add.clicked.connect(self._on_branch_add)
+        branch_row.addWidget(self.btn_branch_add)
+        self.btn_branch_del = QPushButton()
+        self.btn_branch_del.setIcon(
+            fa_icon("trash", normal="#94A3B8", active="#DC2626", size=13)
+        )
+        self.btn_branch_del.setFixedSize(28, 28)
+        self.btn_branch_del.setProperty("variant", "icon")
+        self.btn_branch_del.setToolTip("删除当前分支（默认分支不可删除）")
+        self.btn_branch_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_branch_del.clicked.connect(self._on_branch_delete)
+        branch_row.addWidget(self.btn_branch_del)
+        root.addLayout(branch_row)
+
         self.tool_flow_view = ToolFlowView()
         self.tool_flow_view.tool_clicked.connect(self.show_tool_in_panel)
         self.tool_flow_view.tool_added.connect(self.show_tool_in_panel)
@@ -305,6 +346,134 @@ class MainWindow(QMainWindow):
         if self._loading_project or not self._current_project:
             return
         self._sync.submit("pipeline", self.tool_flow_view.pipeline())
+
+    # ------------------------------------------------------------------ #
+    # 多分支 UI
+    # ------------------------------------------------------------------ #
+    def _reload_branch_combo(self, selected: Optional[str] = None) -> None:
+        self.branch_combo.blockSignals(True)
+        self.branch_combo.clear()
+        branches = self.tool_flow_view.branches()
+        for branch in branches:
+            self.branch_combo.addItem(branch.get("name", branch["id"]), branch["id"])
+        target = selected or self.tool_flow_view.active_branch() or "default"
+        idx = self.branch_combo.findData(target)
+        if idx < 0 and self.branch_combo.count() > 0:
+            idx = 0
+        if idx >= 0:
+            self.branch_combo.setCurrentIndex(idx)
+        self.branch_combo.blockSignals(False)
+        self._update_branch_buttons()
+
+    def _update_branch_buttons(self) -> None:
+        bid = self.branch_combo.currentData()
+        has_project = bool(self._current_project)
+        self.btn_branch_add.setEnabled(has_project)
+        self.btn_branch_del.setEnabled(has_project and bid not in (None, "default"))
+
+    def _on_branch_changed(self, _index: int) -> None:
+        if self._loading_project or not self._current_project:
+            return
+        branch_id = self.branch_combo.currentData()
+        if not branch_id:
+            return
+        if branch_id == self.tool_flow_view.active_branch():
+            self._update_branch_buttons()
+            return
+        self._sync.flush()
+        self._workspace.flush_pending()
+        self.tool_flow_view.set_active_branch(branch_id)
+        self._workspace.set_active_branch(branch_id)
+        self._update_branch_buttons()
+
+    def _on_branch_add(self) -> None:
+        if not self._current_project:
+            self.statusBar().showMessage("请先选择或创建项目", 3000)
+            return
+        name, ok = QInputDialog.getText(self, "新建分支", "分支名称：")
+        if not ok:
+            return
+        name = (name or "").strip()
+        if not name:
+            return
+        if any(b.get("name") == name for b in self.tool_flow_view.branches()):
+            QMessageBox.warning(self, "提示", f"分支「{name}」已存在。")
+            return
+        source_branch = self.tool_flow_view.active_branch()
+        self._sync.flush()
+        self._workspace.flush_pending()
+        branch = self.tool_flow_view.add_branch(name)
+        if not branch:
+            return
+        self._sync.flush()  # 立即保存分支配置到后端，供复制标注等分支 API 使用
+        copy_ans = QMessageBox.question(
+            self,
+            "复用已有标注",
+            f"是否从当前分支「{self.tool_flow_view.branch_name(source_branch)}」"
+            "复制人工标注到新分支？\n"
+            "（复制后两分支标注互不污染；坐标仍为原图真值，导出时按新分支预处理链映射）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        copied = 0
+        if copy_ans == QMessageBox.StandardButton.Yes:
+            try:
+                resp = self._pm.api.copy_branch_annotations(
+                    self._current_project["id"],
+                    branch["id"],
+                    source_branch_id=source_branch,
+                )
+                copied = int(resp.get("copied", 0) or 0)
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "复制标注失败", str(exc))
+        new_branch_id = branch["id"]
+        self.tool_flow_view.set_active_branch(new_branch_id)
+        self._reload_branch_combo(selected=new_branch_id)
+        self._workspace.set_branches(self.tool_flow_view.branches())
+        self._workspace.set_active_branch(new_branch_id)
+        tail = f"，已复制 {copied} 条人工标注" if copied else ""
+        self.statusBar().showMessage(f"已新建分支「{name}」{tail}", 4000)
+
+    def _on_branch_delete(self) -> None:
+        if not self._current_project:
+            self.statusBar().showMessage("请先选择或创建项目", 3000)
+            return
+        branch_id = self.branch_combo.currentData()
+        if not branch_id or branch_id == "default":
+            self.statusBar().showMessage("默认分支不可删除", 3000)
+            return
+        name = self.tool_flow_view.branch_name(branch_id)
+        ret = QMessageBox.question(
+            self,
+            "删除分支",
+            f"确定删除分支「{name}」吗？\n"
+            "该分支的标注与流程节点将被删除（节点若存在会移回默认分支），无法恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        self._sync.flush()
+        self._workspace.flush_pending()
+        try:
+            resp = self._pm.api.delete_branch(self._current_project["id"], branch_id)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "删除失败", str(exc))
+            return
+        pipeline = resp.get("pipeline") or {"branches": [], "nodes": []}
+        self._loading_project = True
+        try:
+            self.tool_flow_view.set_pipeline(pipeline)
+            self._reload_branch_combo(selected="default")
+            self._workspace.set_branches(self.tool_flow_view.branches())
+            self._workspace.set_active_branch("default")
+        finally:
+            self._loading_project = False
+        removed = int(resp.get("removed_annotations", 0) or 0)
+        self.statusBar().showMessage(
+            f"已删除分支「{name}」" + (f"，清除标注 {removed} 条" if removed else ""),
+            4000,
+        )
 
     def closeEvent(self, event) -> None:
         self._workspace.flush_pending()
@@ -467,6 +636,8 @@ class MainWindow(QMainWindow):
         self._tool_dock.hide()
         self._dock_toggle.setEnabled(False)
         self.add_tool_btn.setEnabled(False)
+        self.btn_branch_add.setEnabled(False)
+        self.btn_branch_del.setEnabled(False)
         self.save_status_label.setText("")
         self.setWindowTitle("AI 标注训练软件")
         self.statusBar().showMessage(
@@ -483,7 +654,8 @@ class MainWindow(QMainWindow):
         if self._current_project is not None:
             self._current_project = None
             self._workspace.reset()
-            self.tool_flow_view.set_pipeline({"schema_version": 1, "nodes": []})
+            self.tool_flow_view.set_pipeline({"schema_version": 2, "nodes": []})
+            self._reload_branch_combo(selected="default")
             self.add_tool_btn.setEnabled(False)
         self._show_home()
 
@@ -535,11 +707,14 @@ class MainWindow(QMainWindow):
                     ],
                 }
             self.tool_flow_view.set_pipeline(pipeline)
+            self._reload_branch_combo(selected=self.tool_flow_view.active_branch())
 
             self._workspace.bind_project(
                 project["id"],
                 source_folder=project.get("source_folder", ""),
                 root_dir=project.get("root_dir", ""),
+                branches=self.tool_flow_view.branches(),
+                active_branch=self.tool_flow_view.active_branch(),
             )
             self._show_workspace()
             self._update_title()
@@ -653,7 +828,8 @@ class MainWindow(QMainWindow):
             self._sync.flush()
             self._current_project = None
             self._workspace.reset()
-            self.tool_flow_view.set_pipeline({"schema_version": 1, "nodes": []})
+            self.tool_flow_view.set_pipeline({"schema_version": 2, "nodes": []})
+            self._reload_branch_combo(selected="default")
             self.add_tool_btn.setEnabled(False)
             self.save_status_label.setText("")
             self._update_title()

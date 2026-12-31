@@ -71,6 +71,9 @@ class AnnotatePage(AnnotationWorkbench):
         self._tool_id = "manual_label"
         self._labels_synced = 0
         self._selected_label: Optional[str] = None
+        self._preview_cache: dict = {}
+        self._preview_affine = None
+        self._preview_active = False
         # 先建面板页（含 label_combo），供 _build_content 填充类别建议使用
         self.populate_param_panel(self.param_body)
         self._build_content()
@@ -102,6 +105,13 @@ class AnnotatePage(AnnotationWorkbench):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(self.title)
+        self.branch_label = QLabel("分支：默认分支")
+        self.branch_label.setStyleSheet(
+            "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
+            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 2px 8px;"
+        )
+        self.branch_label.setToolTip("标注按分支隔离：当前只显示并保存该分支的标注集")
+        bar.addWidget(self.branch_label)
         bar.addStretch()
 
         self.btn_prev = QPushButton("上一张")
@@ -128,6 +138,14 @@ class AnnotatePage(AnnotationWorkbench):
         self.show_auto.setChecked(True)
         self.show_auto.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
         bar.addWidget(self.show_auto)
+
+        self.preview_pre = QCheckBox("预处理图预览")
+        self.preview_pre.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
+        self.preview_pre.setToolTip(
+            "按当前分支预处理链生成派生图并叠加映射后的标注（只读预览，"
+            "标注坐标真值仍为原图坐标）"
+        )
+        bar.addWidget(self.preview_pre)
         lay.addLayout(bar)
 
         # 画布
@@ -148,6 +166,7 @@ class AnnotatePage(AnnotationWorkbench):
         self.btn_adopt.clicked.connect(self._on_adopt_current)
         self.btn_adopt_all.clicked.connect(self._on_adopt_all)
         self.show_auto.toggled.connect(self.refresh)
+        self.preview_pre.toggled.connect(self._on_preview_toggled)
         self.canvas.sig_sam_prompt_changed.connect(self._update_sam_prompt_label)
 
         self._fill_label_suggestions()
@@ -330,6 +349,17 @@ class AnnotatePage(AnnotationWorkbench):
         sample = self._current()
         if sample is None:
             return
+        if self._preview_active and self._preview_affine is not None:
+            self.canvas.set_overlays(build_overlays(
+                sample,
+                show_manual=True,
+                show_auto=self.show_auto.isChecked(),
+                only_label=self._overlay_label_filter(),
+                editable_auto=False,
+                affine=self._preview_affine,
+                editable=False,
+            ))
+            return
         self.canvas.set_overlays(build_overlays(
             sample,
             show_manual=True,
@@ -337,6 +367,63 @@ class AnnotatePage(AnnotationWorkbench):
             only_label=self._overlay_label_filter(),
             editable_auto=True,
         ))
+
+    # ------------------------------------------------------------------ #
+    # 分支与预处理图预览
+    # ------------------------------------------------------------------ #
+    def _branch_id(self) -> str:
+        return str(getattr(self.session, "active_branch", "default") or "default")
+
+    def _branch_name(self) -> str:
+        fn = getattr(self.session, "branch_name", None)
+        if callable(fn):
+            try:
+                return str(fn())
+            except Exception:  # noqa: BLE001
+                pass
+        return "默认分支" if self._branch_id() == "default" else self._branch_id()
+
+    def _preview_info_for(self, sample, force: bool = False) -> Optional[dict]:
+        if sample is None or not getattr(sample, "db_id", 0):
+            return None
+        project_id = getattr(self.session, "project_id", None)
+        if not project_id:
+            return None
+        key = (int(sample.db_id), self._branch_id())
+        if not force and key in self._preview_cache:
+            return self._preview_cache[key]
+        try:
+            report = get_api_client().preprocess_branch(
+                project_id, branch_id=self._branch_id(),
+                sample_ids=[sample.db_id], use_cache=True,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if not report or not report.get("ops"):
+            return None
+        results = report.get("results") or []
+        if not results:
+            return None
+        info = results[0]
+        if not info.get("derived_path"):
+            return None
+        self._preview_cache[key] = info
+        return info
+
+    def _on_preview_toggled(self, checked: bool) -> None:
+        self._preview_active = bool(checked)
+        self._preview_affine = None
+        if checked:
+            sample = self._current()
+            if sample is not None and self._preview_info_for(sample, force=True) is None:
+                self.ws.message("当前分支未配置预处理节点或预览生成失败，已保持原图显示", 3000)
+                self._preview_active = False
+                self.preview_pre.blockSignals(True)
+                self.preview_pre.setChecked(False)
+                self.preview_pre.blockSignals(False)
+        if self.canvas is not None:
+            self.canvas.set_readonly(False)
+        self.refresh()
 
     # ------------------------------------------------------------------ #
     # 数据访问
@@ -647,20 +734,43 @@ class AnnotatePage(AnnotationWorkbench):
 
     def refresh(self) -> None:
         super().refresh()  # 底部样本条
+        self.branch_label.setText(f"分支：{self._branch_name()}")
         sample = self._current()
         if sample is None:
+            self.canvas.set_readonly(False)
             self.canvas.set_image_path("")
             self.sample_info.setText("尚无样本\n请先加载图片文件夹并选择一个样本")
             self._populate_label_list()
             return
-        ok = self.canvas.set_image_path(sample.path)
+        self._preview_affine = None
+        display_path = sample.path
+        preview_note = ""
+        if self.preview_pre.isChecked():
+            info = self._preview_info_for(sample)
+            if info is not None:
+                self._preview_active = True
+                display_path = str(info.get("derived_path") or sample.path)
+                affine = info.get("affine") or []
+                self._preview_affine = (
+                    [float(v) for v in affine] if len(affine) == 6 else None
+                )
+                preview_note = (
+                    "\n当前显示：预处理图预览（只读，标注坐标仍为原图坐标）"
+                )
+            else:
+                self._preview_active = False
+        else:
+            self._preview_active = False
+        ok = self.canvas.set_image_path(display_path)
         if not ok:
-            self.sample_info.setText(f"无法加载图像：{sample.path}")
+            self.sample_info.setText(f"无法加载图像：{display_path}")
             return
+        self.canvas.set_readonly(self._preview_active and self._preview_affine is not None)
         self._sync_label_combo()
         self._populate_label_list()
         self._update_overlays()
         self._update_sam_prompt_label()
         self.sample_info.setText(
-            f"{sample.name}（{sample.width}×{sample.height}）\n{sample_summary(sample)}"
+            f"{sample.name}（{sample.width}×{sample.height}）\n"
+            f"{sample_summary(sample)}{preview_note}"
         )

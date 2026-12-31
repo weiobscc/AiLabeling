@@ -70,12 +70,13 @@ class AnnotationSyncQueue(QObject):
         self._on_failure = on_failure
         self._upserts: Dict[int, Dict[str, dict]] = {}
         self._deletes: Dict[int, Set[str]] = {}
+        self._branches: Dict[int, str] = {}
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.flush)
         self._flushing = False
 
-    def queue_upsert(self, sample_id: int, item: dict) -> None:
+    def queue_upsert(self, sample_id: int, item: dict, branch_id: str = "") -> None:
         if not sample_id:
             return
         ann_id = str(item.get("ann_id") or "")
@@ -83,14 +84,21 @@ class AnnotationSyncQueue(QObject):
             return
         self._upserts.setdefault(sample_id, {})[ann_id] = dict(item)
         self._deletes.setdefault(sample_id, set()).discard(ann_id)
+        branch = branch_id or str(item.get("branch_id") or "")
+        if branch:
+            self._branches[sample_id] = branch
         self._touch()
 
-    def queue_delete(self, sample_id: int, ann_id: str) -> None:
+    def queue_delete(
+        self, sample_id: int, ann_id: str, branch_id: str = ""
+    ) -> None:
         if not sample_id or not ann_id:
             return
         ann_id = str(ann_id)
         self._deletes.setdefault(sample_id, set()).add(ann_id)
         self._upserts.get(sample_id, {}).pop(ann_id, None)
+        if branch_id:
+            self._branches[sample_id] = branch_id
         self._touch()
 
     def _touch(self) -> None:
@@ -105,6 +113,7 @@ class AnnotationSyncQueue(QObject):
         self._timer.stop()
         self._upserts.clear()
         self._deletes.clear()
+        self._branches.clear()
 
     def flush(self) -> None:
         if self._flushing:
@@ -114,8 +123,10 @@ class AnnotationSyncQueue(QObject):
         self._flushing = True
         upserts = self._upserts
         deletes = self._deletes
+        branches = self._branches
         self._upserts = {}
         self._deletes = {}
+        self._branches = {}
         self._timer.stop()
         errors: List[str] = []
         try:
@@ -125,8 +136,11 @@ class AnnotationSyncQueue(QObject):
                 if not up_list and not del_list:
                     continue
                 try:
+                    kwargs = {}
+                    if branches.get(sample_id):
+                        kwargs["branch_id"] = branches[sample_id]
                     self._api.batch_annotations(
-                        sample_id, upsert=up_list, delete=del_list
+                        sample_id, upsert=up_list, delete=del_list, **kwargs
                     )
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"样本 #{sample_id}: {exc}")

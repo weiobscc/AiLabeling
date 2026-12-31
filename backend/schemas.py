@@ -54,6 +54,23 @@ class LabelDeleteResponse(BaseModel):
     removed_annotations: int = 0
 
 
+class BranchCreate(BaseModel):
+    id: str = ""
+    name: str = Field(..., min_length=1, max_length=255)
+    labels: List[str] = []
+
+
+class BranchUpdate(BaseModel):
+    name: Optional[str] = None
+    labels: Optional[List[str]] = None
+
+
+class BranchCopyAnnotationsRequest(BaseModel):
+    source_branch_id: str = "default"
+    include_auto: bool = False
+    overwrite: bool = False
+
+
 # ---------------------------------------------------------------------- #
 # 样本
 # ---------------------------------------------------------------------- #
@@ -84,6 +101,8 @@ class AnnotationData(BaseModel):
     confidence: Optional[float] = None
     locked: bool = False
     meta: Dict[str, Any] = {}
+    branch_id: str = "default"
+    annotation_set_id: str = "default"
 
 
 class SampleResponse(BaseModel):
@@ -116,6 +135,7 @@ class SampleListItem(BaseModel):
 
 class SampleDetailRequest(BaseModel):
     ids: List[int] = []
+    branch_id: Optional[str] = None
 
 
 class SampleBatchCreate(BaseModel):
@@ -136,6 +156,8 @@ class AnnotationCreate(BaseModel):
     confidence: Optional[float] = None
     locked: bool = False
     meta: Dict[str, Any] = {}
+    branch_id: str = "default"
+    annotation_set_id: str = ""
 
 
 class AnnotationBatchCreate(BaseModel):
@@ -152,11 +174,14 @@ class AnnotationUpsert(BaseModel):
     confidence: Optional[float] = None
     locked: bool = False
     meta: Dict[str, Any] = {}
+    branch_id: str = "default"
+    annotation_set_id: str = ""
 
 
 class AnnotationBatchSync(BaseModel):
     upsert: List[AnnotationUpsert] = []
     delete: List[str] = []
+    branch_id: str = "default"
 
 
 # ---------------------------------------------------------------------- #
@@ -167,6 +192,34 @@ class PreprocessRequest(BaseModel):
     tool_id: str
     params: Dict[str, Any] = {}
     sample_ids: Optional[List[int]] = None
+    branch_id: str = "default"
+
+
+class BranchPreprocessRequest(BaseModel):
+    project_id: int
+    branch_id: str = "default"
+    sample_ids: Optional[List[int]] = None
+    use_cache: bool = True
+
+
+class BranchPreprocessResult(BaseModel):
+    sample_id: int
+    source_path: str
+    derived_path: str
+    width: int = 0
+    height: int = 0
+    branch_id: str = "default"
+    chain_hash: str = ""
+    cached: bool = False
+    affine: List[float] = []
+    steps: List[Dict[str, Any]] = []
+
+
+class BranchPreprocessResponse(BaseModel):
+    branch_id: str = "default"
+    chain_hash: str = ""
+    ops: List[str] = []
+    results: List[BranchPreprocessResult] = []
 
 
 class PreprocessResult(BaseModel):
@@ -195,6 +248,8 @@ class DetectionRequest(BaseModel):
     conf: float = 0.45
     iou: float = 0.5
     sample_ids: Optional[List[int]] = None
+    branch_id: str = "default"
+    image_source: str = "original"
 
 
 class DetectionResult(BaseModel):
@@ -265,6 +320,7 @@ class ExportRequest(BaseModel):
     seed: int = 42
     # COCO 导出时额外生成训练框架配置/说明
     generate_configs: bool = False
+    branch_id: str = "default"
 
 
 class ExportPaddleOCRRequest(BaseModel):
@@ -273,6 +329,8 @@ class ExportPaddleOCRRequest(BaseModel):
     mode: str = "det"
     include_auto: bool = False
     copy_images: bool = True
+    branch_id: str = "default"
+    image_source: str = "original"
 
 
 class ExportStats(BaseModel):
@@ -298,6 +356,7 @@ class ExportResponse(BaseModel):
     splits: Dict[str, int] = {}
     validation: Dict[str, Any] = {}
     summary: str = ""
+    branch_id: str = "default"
 
 
 # ---------------------------------------------------------------------- #
@@ -310,6 +369,7 @@ class DatasetImportRequest(BaseModel):
     label_map: Dict[str, str] = {}
     replace_existing: bool = False
     producer: str = "manual"
+    branch_id: str = "default"
 
 
 class DatasetImportResponse(BaseModel):

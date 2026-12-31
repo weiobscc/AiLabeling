@@ -16,8 +16,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
-from backend.models import AnnotationModel, SampleModel, new_ann_id
+from backend.models import AnnotationModel, ProjectModel, SampleModel, new_ann_id
 from backend.schemas import DetectionRequest, DetectionResponse, DetectionResult
+from backend.services.preprocess_service import (
+    apply_affine_point,
+    branch_preprocess_ops,
+    ensure_branch_derived,
+    invert_affine,
+)
 from backend.tools_registry import INFERENCE_TASKS, inference_default_model
 
 router = APIRouter(prefix="/api/detection", tags=["detection"])
@@ -222,6 +228,48 @@ _MOCK_GENERATORS: Dict[str, Callable[[int, int, str, float], List[DetectionResul
 }
 
 
+def _clamp_pt(pt, w: int, h: int) -> List[float]:
+    return [
+        max(0.0, min(float(w), float(pt[0]))),
+        max(0.0, min(float(h), float(pt[1]))),
+    ]
+
+
+def _map_result_to_original(
+    d: DetectionResult, inv, orig_w: int, orig_h: int
+) -> DetectionResult:
+    """把预处理图坐标系下的推理结果映射回原图坐标系（标注真值始终为原图坐标）。"""
+    if d.ann_type == "cls" or not inv:
+        return d
+    if d.ann_type == "rect":
+        x1, y1, x2, y2 = d.bbox[:4]
+        corners = [
+            _clamp_pt(apply_affine_point(inv, p), orig_w, orig_h)
+            for p in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        ]
+        xs = [p[0] for p in corners]
+        ys = [p[1] for p in corners]
+        bbox = [min(xs), min(ys), max(xs), max(ys)]
+        return DetectionResult(
+            label=d.label, bbox=bbox, confidence=d.confidence,
+            coords=bbox, ann_type=d.ann_type, text=d.text,
+        )
+    coords = d.coords if d.coords is not None else d.bbox
+    if not coords or not isinstance(coords[0], (list, tuple)):
+        return d
+    mapped = [
+        _clamp_pt(apply_affine_point(inv, p), orig_w, orig_h)
+        for p in coords if isinstance(p, (list, tuple)) and len(p) >= 2
+    ]
+    if not mapped:
+        return d
+    bbox = _bbox_of(mapped)
+    return DetectionResult(
+        label=d.label, bbox=bbox, confidence=d.confidence,
+        coords=mapped, ann_type=d.ann_type, text=d.text,
+    )
+
+
 @router.post("/run", response_model=List[DetectionResponse])
 def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
     sample_ids = body.sample_ids
@@ -241,6 +289,9 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
     auto_prefix = f"auto:{tool_id}:{node_key}"
     producer = f"{auto_prefix}:{task}:mock"
     generator = _MOCK_GENERATORS[task]
+    branch_id = str(body.branch_id or "default").strip() or "default"
+    use_preprocessed = str(body.image_source or "original") == "preprocessed"
+    project_cache: Dict[int, ProjectModel] = {}
 
     results: List[DetectionResponse] = []
     for sid in sample_ids:
@@ -256,13 +307,39 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
                 pass
         if s.width <= 0 or s.height <= 0:
             continue
+        orig_w, orig_h = int(s.width), int(s.height)
+        gen_w, gen_h = orig_w, orig_h
+        inv = None
+        if use_preprocessed:
+            project = project_cache.get(s.project_id)
+            if project is None:
+                project = db.query(ProjectModel).filter(
+                    ProjectModel.id == s.project_id
+                ).first()
+                project_cache[s.project_id] = project
+            if project is not None:
+                ops = branch_preprocess_ops(project, branch_id)
+                if ops:
+                    try:
+                        derived = ensure_branch_derived(
+                            project, s, branch_id, ops, use_cache=True, save_file=True
+                        )
+                        gen_w, gen_h = int(derived["width"]), int(derived["height"])
+                        inv = invert_affine(derived["affine"])
+                    except Exception:  # noqa: BLE001 - 预处理失败回退原图
+                        gen_w, gen_h, inv = orig_w, orig_h, None
 
         db.query(AnnotationModel).filter(
             AnnotationModel.sample_id == s.id,
+            AnnotationModel.branch_id == branch_id,
             AnnotationModel.producer.startswith(f"{auto_prefix}:"),
         ).delete(synchronize_session=False)
 
-        dets = generator(s.width, s.height, f"{s.path}:{model}:{task}", body.conf)
+        raw_dets = generator(gen_w, gen_h, f"{s.path}:{model}:{task}", body.conf)
+        dets = [
+            _map_result_to_original(d, inv, orig_w, orig_h) if inv is not None else d
+            for d in raw_dets
+        ]
 
         for d in dets:
             coords = d.coords if d.coords is not None else d.bbox
@@ -275,7 +352,9 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
                 producer=producer,
                 confidence=d.confidence,
                 locked=True,
-                meta_json=json.dumps({}),
+                meta_json=json.dumps({"image_source": body.image_source}),
+                branch_id=branch_id,
+                annotation_set_id=branch_id,
                 sample_id=s.id,
             )
             db.add(ann)
@@ -294,15 +373,19 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
 def clear_detection(
     sample_id: int,
     producer: str = "auto:model_infer:default:",
+    branch_id: str = "default",
     db: Session = Depends(get_db),
 ):
     s = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
     if not s:
         raise HTTPException(status_code=404, detail="样本不存在")
-    cleared = db.query(AnnotationModel).filter(
+    branch = str(branch_id or "default").strip() or "default"
+    q = db.query(AnnotationModel).filter(
         AnnotationModel.sample_id == s.id,
+        AnnotationModel.branch_id == branch,
         (AnnotationModel.producer == producer)
         | AnnotationModel.producer.startswith(producer),
-    ).delete(synchronize_session=False)
+    )
+    cleared = q.delete(synchronize_session=False)
     db.commit()
     return {"cleared": cleared}

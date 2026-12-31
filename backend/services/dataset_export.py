@@ -19,11 +19,17 @@ from PIL import Image
 from sqlalchemy.orm import Session
 
 from backend.models import AnnotationModel, ProjectModel, SampleModel
+from backend.services.pipeline_service import (
+    DEFAULT_BRANCH_ID,
+    branch_config,
+    pipeline_branches,
+)
 from backend.services.preprocess_service import (
     PREPROCESS_TOOLS,
     Affine,
     apply_affine_point,
-    apply_preprocess_chain,
+    branch_preprocess_ops,
+    ensure_branch_derived,
 )
 from backend.services.project_service import resolve_project_root
 from backend.tools_registry import TOOL_REGISTRY, default_params
@@ -57,14 +63,35 @@ def _clear_contents(path: str) -> None:
             pass
 
 
-def _resolve_output_dir(project: ProjectModel, output_dir: str, folder_name: str) -> str:
-    """输出根目录后统一追加一级格式文件夹（如 yolo_det / coco_seg）。"""
+def _safe_branch_folder(branch_id: str) -> str:
+    safe = "".join(
+        ch if ch.isalnum() or ch in ("-", "_", ".") else "_"
+        for ch in str(branch_id or DEFAULT_BRANCH_ID)
+    )
+    return safe or DEFAULT_BRANCH_ID
+
+
+def _resolve_output_dir(
+    project: ProjectModel,
+    output_dir: str,
+    folder_name: str,
+    branch_id: str = DEFAULT_BRANCH_ID,
+    multi_branch: bool = False,
+) -> str:
+    """输出根目录后统一追加一级格式文件夹（如 yolo_det / coco_seg）。
+
+    多分支项目在格式目录下追加分支目录：`<输出目录>/<格式>/<branch_id>/`；
+    单分支项目保持 `<输出目录>/<格式>/` 兼容现有结构。
+    """
     if output_dir:
         base = os.path.abspath(output_dir)
     else:
         root = resolve_project_root(project)
         base = os.path.join(root, "datasets")
-    return os.path.join(base, folder_name)
+    fmt_dir = os.path.join(base, folder_name)
+    if multi_branch:
+        return os.path.join(fmt_dir, _safe_branch_folder(branch_id))
+    return fmt_dir
 
 
 def _sample_size(sm: SampleModel) -> Tuple[int, int]:
@@ -88,24 +115,11 @@ def _load_json(text: str, default):
         return default
 
 
-def preprocess_ops_for_project(project: ProjectModel) -> List[Tuple[str, Dict[str, Any]]]:
-    """按流程顺序提取项目中的预处理节点（tool_id, params）。"""
-    pipeline = _load_json(project.pipeline_json, {}) or {}
-    nodes = pipeline.get("nodes", []) if isinstance(pipeline, dict) else []
-    ordered = sorted(
-        [n for n in nodes if isinstance(n, dict)],
-        key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
-    )
-    ops: List[Tuple[str, Dict[str, Any]]] = []
-    for node in ordered:
-        tool_id = str(node.get("tool_id") or "")
-        if tool_id not in PREPROCESS_TOOLS or tool_id not in TOOL_REGISTRY:
-            continue
-        params = default_params(tool_id)
-        if isinstance(node.get("params"), dict):
-            params.update(node["params"])
-        ops.append((tool_id, params))
-    return ops
+def preprocess_ops_for_project(
+    project: ProjectModel, branch_id: str = DEFAULT_BRANCH_ID
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """按流程顺序提取指定分支中的预处理节点（tool_id, params）。"""
+    return branch_preprocess_ops(project, branch_id)
 
 
 def _coords_to_points(coords) -> Optional[List[Tuple[float, float]]]:
@@ -161,6 +175,7 @@ def _build_records(
     fmt: str,
     include_auto: bool,
     image_source: str,
+    branch_id: str = DEFAULT_BRANCH_ID,
 ) -> Dict[str, Any]:
     seg = fmt.endswith("_seg")
     cls_task = fmt == "yolo_cls"
@@ -168,13 +183,20 @@ def _build_records(
     obb_task = fmt == "yolo_obb"
     allowed_types = _ALLOWED_TYPES.get(fmt, ("rect",))
     use_preprocessed = image_source == "preprocessed"
-    ops = preprocess_ops_for_project(project) if use_preprocessed else []
+    branch_id = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+    ops = preprocess_ops_for_project(project, branch_id) if use_preprocessed else []
     effective_source = "preprocessed" if (use_preprocessed and ops) else "original"
     fallback_note = (
-        "流程中未配置预处理节点，已回退为原图导出"
+        f"分支「{branch_id}」未配置预处理节点，已回退为原图导出"
         if use_preprocessed and not ops else ""
     )
-    project_labels = {lb.name for lb in project.labels if lb.name}
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    branch_cfg = branch_config(pipeline, branch_id)
+    branch_labels = {str(lb) for lb in (branch_cfg.get("labels") or []) if lb}
+    project_labels = (
+        branch_labels if branch_labels
+        else {lb.name for lb in project.labels if lb.name}
+    )
 
     records: List[Dict[str, Any]] = []
     labels: set = set()
@@ -196,6 +218,9 @@ def _build_records(
     for sm in sorted(project.samples, key=lambda s: s.path):
         raw: List[AnnotationModel] = []
         for ann in sm.annotations:
+            ann_branch = str(ann.branch_id or DEFAULT_BRANCH_ID)
+            if ann_branch != branch_id:
+                continue
             if not include_auto and ann.producer != "manual":
                 continue
             if ann.type not in allowed_types:
@@ -203,7 +228,7 @@ def _build_records(
             raw.append(ann)
         if not raw:
             skipped_empty += 1
-            add_issue("empty_annotation", sm, f"样本没有适用于 {fmt} 的有效标注")
+            add_issue("empty_annotation", sm, f"样本在分支「{branch_id}」没有适用于 {fmt} 的有效标注")
             continue
 
         orig_w, orig_h = _sample_size(sm)
@@ -214,9 +239,12 @@ def _build_records(
                 skipped_no_size += 1
                 continue
             try:
-                with Image.open(sm.path) as im:
-                    processed_img, affine, _ = apply_preprocess_chain(im.convert("RGB"), ops)
-                w, h = processed_img.size
+                derived = ensure_branch_derived(
+                    project, sm, branch_id, ops, use_cache=True, save_file=True
+                )
+                processed_img = derived["image"]
+                affine = derived["affine"]
+                w, h = int(derived["width"]), int(derived["height"])
             except Exception:  # noqa: BLE001
                 skipped_no_size += 1
                 continue
@@ -722,9 +750,16 @@ def export_dataset(
     test_ratio: float = 0.0,
     seed: int = 42,
     generate_configs: bool = False,
+    branch_id: str = DEFAULT_BRANCH_ID,
 ) -> Dict[str, Any]:
     fmt = fmt if fmt in EXPORT_FORMATS else "yolo_det"
-    out_dir = _resolve_output_dir(project, output_dir, fmt)
+    branch_id = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    branches = pipeline_branches(pipeline)
+    multi_branch = len(branches) > 1
+    out_dir = _resolve_output_dir(
+        project, output_dir, fmt, branch_id=branch_id, multi_branch=multi_branch
+    )
 
     if fmt == "yolo_cls":
         for split in ("train", "val", "test"):
@@ -742,7 +777,7 @@ def export_dataset(
         if fmt.startswith("coco") and generate_configs and os.path.isdir(configs_root):
             shutil.rmtree(configs_root, ignore_errors=True)
 
-    built = _build_records(project, fmt, include_auto, image_source)
+    built = _build_records(project, fmt, include_auto, image_source, branch_id)
     records = built["records"]
     classes = built["classes"]
     cls_map = {lb: i for i, lb in enumerate(classes)}
@@ -850,6 +885,8 @@ def export_dataset(
         "name": os.path.basename(os.path.normpath(out_dir)),
         "task_type": fmt,
         "format": fmt,
+        "branch_id": branch_id,
+        "multi_branch": multi_branch,
         "classes": list(classes),
         "images": int(exported_images),
         "boxes": int(total_shapes),
@@ -885,7 +922,7 @@ def export_dataset(
     skipped_no_size = built["skipped_no_size"]
     summary_parts = [
         f"输出目录：{out_dir}",
-        f"格式：{fmt} · 图片源：{effective_source}",
+        f"格式：{fmt} · 分支：{branch_id} · 图片源：{effective_source}",
         f"导出图片：{imported} 张 · 标注 {total_shapes} 条",
         f"划分：train {split_counts.get('train', 0)} / "
         f"val {split_counts.get('val', 0)} / test {split_counts.get('test', 0)}",
@@ -905,11 +942,16 @@ def export_dataset(
         )
     if config_files:
         summary_parts.append("训练框架配置：" + "、".join(config_files))
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
     return {
         "output_dir": out_dir,
         "task_type": fmt,
         "format": fmt,
         "image_source": effective_source,
+        "branch_id": branch_id,
         "classes": classes,
         "exported_images": imported,
         "total_boxes": total_shapes,

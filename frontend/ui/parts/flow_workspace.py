@@ -173,15 +173,42 @@ class FlowWorkspace(QWidget):
         if hasattr(controller, "node_removed"):
             controller.node_removed.connect(self.on_node_removed)
 
-    def bind_project(self, project_id: int, source_folder: str = "", root_dir: str = "") -> None:
-        self.session.bind_project(project_id, source_folder=source_folder, root_dir=root_dir)
+    def bind_project(
+        self,
+        project_id: int,
+        source_folder: str = "",
+        root_dir: str = "",
+        branches=None,
+        active_branch: str = "default",
+    ) -> None:
+        self.session.bind_project(
+            project_id,
+            source_folder=source_folder,
+            root_dir=root_dir,
+            branches=branches,
+            active_branch=active_branch,
+        )
         self.store.set("project.id", project_id)
         self.store.set("project.root_dir", root_dir or "")
+        self.store.set("project.branch", self.session.active_branch)
         self._active_node_id = ""
         self._active_tool_id = ""
         self._active_kind = ""
         self.pages.setCurrentWidget(self.source_page)
         self.refresh_all()
+
+    def set_branches(self, branches) -> None:
+        self.session.set_branches(branches, reload_on_change=True)
+
+    def set_active_branch(self, branch_id: str) -> bool:
+        changed = self.session.switch_branch(branch_id)
+        self.store.set("project.branch", self.session.active_branch)
+        if changed:
+            self.message(
+                f"已切换到分支「{self.session.branch_name()}」（仅显示该分支标注）", 3000
+            )
+        self.refresh_all()
+        return changed
 
     def reset(self) -> None:
         self.session.reset()
@@ -446,10 +473,14 @@ class FlowWorkspace(QWidget):
         api = get_api_client()
         sample_ids = [s.db_id for s in self.session.samples if s.db_id]
         parts: List[str] = []
+        preprocessed_branches: set = set()
         try:
             for node in ordered:
                 tool_id = node.get("tool_id", "")
                 params = node.get("params") or {}
+                node_branch = str(
+                    node.get("branch_id") or self.session.active_branch or "default"
+                )
                 try:
                     meta = get_tool(tool_id)
                 except KeyError:
@@ -457,10 +488,16 @@ class FlowWorkspace(QWidget):
                 kind = kind_of(meta)
                 name = meta.get("name", tool_id)
                 if kind == "preprocess":
-                    api.preprocess_run(
-                        self.session.project_id, tool_id, params, sample_ids
-                    )
-                    parts.append(name)
+                    if node_branch not in preprocessed_branches:
+                        # 同一分支的预处理节点合并为完整分支链执行（按链哈希缓存派生图）
+                        api.preprocess_branch(
+                            self.session.project_id,
+                            branch_id=node_branch,
+                            sample_ids=sample_ids,
+                            use_cache=True,
+                        )
+                        preprocessed_branches.add(node_branch)
+                    parts.append(f"{name}（分支 {node_branch}）")
                 elif kind == "infer":
                     api.run_detection(
                         tool_id=tool_id,
@@ -470,8 +507,10 @@ class FlowWorkspace(QWidget):
                         conf=float(params.get("conf") or 0.45),
                         iou=float(params.get("iou") or 0.5),
                         sample_ids=sample_ids,
+                        branch_id=node_branch,
+                        image_source=str(params.get("image_source") or "original"),
                     )
-                    parts.append(name)
+                    parts.append(f"{name}（分支 {node_branch}）")
                 elif kind == "export":
                     if tool_id == "export_paddleocr":
                         api.export_paddleocr(
@@ -480,6 +519,8 @@ class FlowWorkspace(QWidget):
                             mode=str(params.get("mode") or "det"),
                             include_auto=bool(params.get("include_auto", False)),
                             copy_images=bool(params.get("copy_images", True)),
+                            branch_id=node_branch,
+                            image_source=str(params.get("image_source") or "original"),
                         )
                     else:
                         api.export_dataset(
@@ -493,8 +534,9 @@ class FlowWorkspace(QWidget):
                             test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
                             seed=int(params.get("seed", 42) or 0),
                             generate_configs=bool(params.get("generate_configs", False)),
+                            branch_id=node_branch,
                         )
-                    parts.append(name)
+                    parts.append(f"{name}（分支 {node_branch}）")
                 elif kind == "train":
                     parts.append(f"{name}（请在训练页加入训练池）")
                 elif kind == "annotate":

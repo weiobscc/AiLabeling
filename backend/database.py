@@ -44,6 +44,8 @@ def _migrate_columns() -> None:
         },
         "annotations": {
             "text": "VARCHAR(4096) DEFAULT ''",
+            "branch_id": "VARCHAR(100) DEFAULT 'default'",
+            "annotation_set_id": "VARCHAR(100) DEFAULT 'default'",
         },
     }
     with engine.begin() as conn:
@@ -70,6 +72,17 @@ def _migrate_indexes() -> None:
         if "annotations" in tables:
             conn.execute(text(
                 "CREATE INDEX IF NOT EXISTS ix_annotations_sample_id ON annotations (sample_id)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_annotations_branch_id ON annotations (branch_id)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_annotations_annotation_set_id"
+                " ON annotations (annotation_set_id)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_annotations_sample_branch"
+                " ON annotations (sample_id, branch_id)"
             ))
             indexes = {ix["name"]: ix for ix in insp.get_indexes("annotations")}
             existing = indexes.get("ix_annotations_ann_id")

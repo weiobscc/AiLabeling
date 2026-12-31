@@ -25,6 +25,38 @@ def label_color(label: str) -> QColor:
     return _LABEL_PALETTE[idx]
 
 
+def _affine_point(affine, pt) -> QPointF:
+    a, b, c, d, e, f = affine
+    x, y = float(pt[0]), float(pt[1])
+    return QPointF(a * x + b * y + c, d * x + e * y + f)
+
+
+def _map_coords_for_display(ann_type: str, coords: list, affine) -> list:
+    if not affine:
+        return coords
+    if ann_type == "cls" or not coords:
+        return coords
+    if ann_type == "rect" or not isinstance(coords[0], (list, tuple)):
+        if len(coords) < 4:
+            return coords
+        x1, y1, x2, y2 = [float(v) for v in coords[:4]]
+        corners = [
+            _affine_point(affine, p)
+            for p in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        ]
+        xs = [p.x() for p in corners]
+        ys = [p.y() for p in corners]
+        return [min(xs), min(ys), max(xs), max(ys)]
+    mapped = []
+    for p in coords:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            q = _affine_point(affine, p)
+            mapped.append([q.x(), q.y()])
+        else:
+            mapped.append(p)
+    return mapped
+
+
 def build_overlays(
     sample: Optional[Sample],
     show_manual: bool = True,
@@ -32,6 +64,8 @@ def build_overlays(
     only_label: Optional[str] = None,
     only_text: Optional[str] = None,
     editable_auto: bool = False,
+    affine=None,
+    editable: bool = True,
 ) -> List[Overlay]:
     if sample is None:
         return []
@@ -60,7 +94,7 @@ def build_overlays(
 
         points: List[QPointF] = []
         rect: Optional[QRectF] = None
-        coords = ann.coords or []
+        coords = _map_coords_for_display(ann.type, ann.coords or [], affine)
         if ann.type == "cls":
             rect = QRectF(12, 12 + cls_seq * 34, 180, 26)
             cls_seq += 1
@@ -98,7 +132,7 @@ def build_overlays(
                 rect=rect,
                 color=color,
                 label=label,
-                locked=(ann.locked if not is_auto else not editable_auto),
+                locked=(not editable) or (ann.locked if not is_auto else not editable_auto),
                 annotation=ann,
                 points=points,
                 text=overlay_text,

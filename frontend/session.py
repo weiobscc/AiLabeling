@@ -28,6 +28,7 @@ class RuntimeSession(QObject):
     sig_save_status = pyqtSignal(str)
     sig_sync_error = pyqtSignal(str)
     sig_reloaded = pyqtSignal()
+    sig_branch_changed = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -46,6 +47,10 @@ class RuntimeSession(QObject):
         self._db_id_to_index: Dict[int, int] = {}
         self.current_index: int = -1
         self.labels: List[str] = ["object"]
+        self.branches: List[dict] = [
+            {"id": "default", "name": "默认分支", "labels": []}
+        ]
+        self.active_branch: str = "default"
 
         self._detail_order: "OrderedDict[int, None]" = OrderedDict()
         self._label_counts: Dict[str, int] = {}
@@ -53,9 +58,67 @@ class RuntimeSession(QObject):
         self._undo_stacks: Dict[int, UndoStack] = {}
 
     # ------------------------------------------------------------------ #
+    # 分支
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def normalize_branches(branches) -> List[dict]:
+        out = [{"id": "default", "name": "默认分支", "labels": []}]
+        seen = {"default"}
+        if isinstance(branches, list):
+            for raw in branches:
+                if not isinstance(raw, dict):
+                    continue
+                bid = str(raw.get("id") or "").strip()
+                if not bid or bid in seen:
+                    continue
+                seen.add(bid)
+                labels = [
+                    str(lb).strip() for lb in (raw.get("labels") or [])
+                    if str(lb).strip()
+                ]
+                out.append({
+                    "id": bid,
+                    "name": str(raw.get("name") or bid),
+                    "labels": labels,
+                })
+        return out
+
+    def set_branches(self, branches, reload_on_change: bool = False) -> None:
+        old_active = self.active_branch
+        self.branches = self.normalize_branches(branches)
+        ids = {b["id"] for b in self.branches}
+        if self.active_branch not in ids:
+            self.active_branch = "default"
+            if reload_on_change and self.project_id:
+                self._detail_order.clear()
+                self._undo_stacks.clear()
+                self._label_indices.clear()
+                self._label_counts = {}
+                self.labels = ["object"]
+                self._load_labels_from_api()
+                self._load_samples_from_api()
+                self._load_label_stats()
+        elif reload_on_change and old_active != self.active_branch:
+            self.switch_branch(self.active_branch)
+
+    def branch_name(self, branch_id: Optional[str] = None) -> str:
+        target = branch_id or self.active_branch
+        for b in self.branches:
+            if b["id"] == target:
+                return str(b.get("name") or target)
+        return "默认分支" if target == "default" else target
+
+    # ------------------------------------------------------------------ #
     # 初始化 / 项目绑定
     # ------------------------------------------------------------------ #
-    def bind_project(self, project_id: int, source_folder: str = "", root_dir: str = "") -> None:
+    def bind_project(
+        self,
+        project_id: int,
+        source_folder: str = "",
+        root_dir: str = "",
+        branches=None,
+        active_branch: str = "default",
+    ) -> None:
         if self.project_id and self.project_id != project_id:
             self.flush_pending()
         self.project_id = project_id
@@ -69,18 +132,55 @@ class RuntimeSession(QObject):
         self._label_indices.clear()
         self._label_counts = {}
         self.labels = ["object"]
+        if branches is not None:
+            self.set_branches(branches)
+        else:
+            self.branches = self.normalize_branches(None)
+        self.active_branch = (
+            active_branch
+            if active_branch in {b["id"] for b in self.branches}
+            else "default"
+        )
         self._load_labels_from_api()
         self._load_samples_from_api()
         self._load_label_stats()
 
+    def switch_branch(self, branch_id: str) -> bool:
+        """切换当前分支：只加载/保存该分支的标注集与标签体系。"""
+        target = str(branch_id or "default").strip() or "default"
+        if target not in {b["id"] for b in self.branches}:
+            self.branches.append({"id": target, "name": target, "labels": []})
+        if target == self.active_branch and self.project_id:
+            return False
+        self.flush_pending()
+        self.active_branch = target
+        self._detail_order.clear()
+        self._undo_stacks.clear()
+        self._label_indices.clear()
+        self._label_counts = {}
+        self.labels = ["object"]
+        self._load_labels_from_api()
+        self._load_samples_from_api()
+        self._load_label_stats()
+        self.sig_branch_changed.emit(target)
+        return True
+
+    def _api_labels(self) -> list:
+        if not self.project_id:
+            return []
+        try:
+            return self.api.get_project_labels(
+                self.project_id, branch_id=self.active_branch
+            ) or []
+        except TypeError:
+            return self.api.get_project_labels(self.project_id) or []
+        except Exception:  # noqa: BLE001
+            return []
+
     def _load_labels_from_api(self) -> None:
         if not self.project_id:
             return
-        labels: list = []
-        try:
-            labels = self.api.get_project_labels(self.project_id) or []
-        except Exception:  # noqa: BLE001
-            labels = []
+        labels = self._api_labels()
         self.labels = [str(lb) for lb in labels if lb] or ["object"]
 
     def _load_label_stats(self) -> None:
@@ -88,7 +188,12 @@ class RuntimeSession(QObject):
             self._label_counts = {}
             return
         try:
-            stats = self.api.get_label_stats(self.project_id) or {}
+            try:
+                stats = self.api.get_label_stats(
+                    self.project_id, branch_id=self.active_branch
+                ) or {}
+            except TypeError:
+                stats = self.api.get_label_stats(self.project_id) or {}
         except Exception:  # noqa: BLE001
             stats = {}
         self._label_counts = {
@@ -105,6 +210,8 @@ class RuntimeSession(QObject):
         self._db_id_to_index = {}
         self.current_index = -1
         self.labels = ["object"]
+        self.branches = self.normalize_branches(None)
+        self.active_branch = "default"
         self._detail_order.clear()
         self._label_counts = {}
         self._label_indices.clear()
@@ -117,7 +224,15 @@ class RuntimeSession(QObject):
         if not self.project_id:
             return []
         old_sizes = {s.db_id: (s.width, s.height) for s in self.samples if s.db_id}
-        data = self.api.list_samples(self.project_id)
+        try:
+            try:
+                data = self.api.list_samples(
+                    self.project_id, branch_id=self.active_branch
+                )
+            except TypeError:
+                data = self.api.list_samples(self.project_id)
+        except Exception:  # noqa: BLE001
+            data = []
         new_samples: List[Sample] = []
         for item in data:
             sm = self._dict_to_sample(item)
@@ -147,6 +262,7 @@ class RuntimeSession(QObject):
 
     @staticmethod
     def _dict_to_annotation(a: dict) -> Annotation:
+        branch = str(a.get("branch_id") or "default")
         return Annotation(
             ann_id=a.get("ann_id", ""),
             type=a.get("type", "rect"),
@@ -157,6 +273,8 @@ class RuntimeSession(QObject):
             confidence=a.get("confidence"),
             locked=bool(a.get("locked", False)),
             meta=dict(a.get("meta", {}) or {}),
+            branch_id=branch,
+            annotation_set_id=str(a.get("annotation_set_id") or branch),
         )
 
     @classmethod
@@ -231,7 +349,12 @@ class RuntimeSession(QObject):
         if not ids:
             return
         try:
-            rows = self.api.get_samples_details(ids) or []
+            try:
+                rows = self.api.get_samples_details(
+                    ids, branch_id=self.active_branch
+                ) or []
+            except TypeError:
+                rows = self.api.get_samples_details(ids) or []
         except Exception:  # noqa: BLE001 - 网络异常时保留未加载状态
             return
         by_id = {int(r.get("id", 0) or 0): r for r in rows}
@@ -388,6 +511,20 @@ class RuntimeSession(QObject):
                 self.api.add_project_label(self.project_id, name)
             except Exception:  # noqa: BLE001
                 pass
+            branch = next(
+                (b for b in self.branches if b["id"] == self.active_branch), None
+            )
+            if branch is not None and branch.get("labels"):
+                labels = list(branch["labels"])
+                if name not in labels:
+                    labels.append(name)
+                    try:
+                        self.api.update_branch(
+                            self.project_id, self.active_branch, labels=labels
+                        )
+                        branch["labels"] = labels
+                    except Exception:  # noqa: BLE001
+                        pass
         return True
 
     def _ensure_label_persisted(self, name: str) -> None:
@@ -417,7 +554,12 @@ class RuntimeSession(QObject):
             return list(cached)
         if self.project_id:
             try:
-                rows = self.api.list_samples(self.project_id, label=label) or []
+                try:
+                    rows = self.api.list_samples(
+                        self.project_id, label=label, branch_id=self.active_branch
+                    ) or []
+                except TypeError:
+                    rows = self.api.list_samples(self.project_id, label=label) or []
                 indices: List[int] = []
                 seen = set()
                 for row in rows:
@@ -447,14 +589,33 @@ class RuntimeSession(QObject):
         resp: dict = {}
         if self.project_id:
             try:
-                resp = self.api.delete_project_label(
-                    self.project_id, name, purge=purge
-                ) or {}
+                try:
+                    resp = self.api.delete_project_label(
+                        self.project_id, name, purge=purge,
+                        branch_id=self.active_branch,
+                    ) or {}
+                except TypeError:
+                    resp = self.api.delete_project_label(
+                        self.project_id, name, purge=purge
+                    ) or {}
             except Exception:  # noqa: BLE001
                 resp = {}
         if name in self.labels:
             self.labels.remove(name)
         self._label_counts.pop(name, None)
+        branch = next(
+            (b for b in self.branches if b["id"] == self.active_branch), None
+        )
+        if branch is not None and branch.get("labels") and name in branch["labels"]:
+            labels = [lb for lb in branch["labels"] if lb != name]
+            branch["labels"] = labels
+            if self.project_id:
+                try:
+                    self.api.update_branch(
+                        self.project_id, self.active_branch, labels=labels
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         removed = int(resp.get("removed_annotations", 0) or 0)
         if purge and resp:
             current_path = None
@@ -539,12 +700,19 @@ class RuntimeSession(QObject):
     ) -> None:
         before_map = {d["ann_id"]: d for d in before_snap}
         after_map = {d["ann_id"]: d for d in after_snap}
+        before_branch = {d["ann_id"]: d.get("branch_id") for d in before_snap}
         for ann_id in before_map:
             if ann_id not in after_map:
-                self.sync_queue.queue_delete(sample_id, ann_id)
+                self.sync_queue.queue_delete(
+                    sample_id, ann_id,
+                    branch_id=before_branch.get(ann_id) or self.active_branch,
+                )
         for ann_id, data in after_map.items():
             if before_map.get(ann_id) != data:
-                self.sync_queue.queue_upsert(sample_id, data)
+                self.sync_queue.queue_upsert(
+                    sample_id, data,
+                    branch_id=str(data.get("branch_id") or self.active_branch),
+                )
 
     def _mutate_sample(
         self,
@@ -669,6 +837,8 @@ class RuntimeSession(QObject):
         ann = Annotation.new(
             label=label, coords=list(coords), producer=PRODUCER_MANUAL,
             ann_type=ann_type, text=text or "",
+            branch_id=self.active_branch,
+            annotation_set_id=self.active_branch,
         )
         new_anns = list(sample.annotations) + [ann]
         self._mutate_sample(sample, new_anns, f"添加「{label}」")
@@ -692,6 +862,8 @@ class RuntimeSession(QObject):
             confidence=confidence,
             locked=locked,
             meta={"ts": ""},
+            branch_id=self.active_branch,
+            annotation_set_id=self.active_branch,
         )
         sample.add_annotation(ann)
         sample.annotation_count = len(sample.annotations)
@@ -782,6 +954,8 @@ class RuntimeSession(QObject):
             ann_type=ann_type,
             text=ann.text,
             meta=dict(ann.meta or {}),
+            branch_id=self.active_branch,
+            annotation_set_id=self.active_branch,
         )
         new_anns = list(sample.annotations) + [new_ann]
         if not self._mutate_sample(sample, new_anns, f"复制「{ann.label}」"):
@@ -903,9 +1077,15 @@ class RuntimeSession(QObject):
         self.flush_pending()
         ok = True
         try:
-            resp = self.api.clear_project_annotations(
-                self.project_id, producer=prefix
-            ) or {}
+            try:
+                resp = self.api.clear_project_annotations(
+                    self.project_id, producer=prefix,
+                    branch_id=self.active_branch,
+                ) or {}
+            except TypeError:
+                resp = self.api.clear_project_annotations(
+                    self.project_id, producer=prefix
+                ) or {}
         except Exception:  # noqa: BLE001
             ok = False
             resp = {}

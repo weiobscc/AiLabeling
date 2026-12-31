@@ -194,6 +194,7 @@ class ImageCanvas(QWidget):
         self._edit_preview_points: List[QPointF] = []
 
         self._label_provider = lambda: ""  # 供页面注入，决定新框的默认标签
+        self._readonly = False
         self._label_editor: Optional[QLineEdit] = None
         self._label_edit_overlay: Optional[Overlay] = None
         self.setMouseTracking(True)
@@ -204,6 +205,35 @@ class ImageCanvas(QWidget):
     def set_label_provider(self, provider) -> None:
         """注入新建矩形时的标签获取回调。"""
         self._label_provider = provider
+
+    def set_readonly(self, readonly: bool) -> None:
+        """只读预览模式（如分支预处理图预览）：禁止绘制与编辑叠加层。"""
+        readonly = bool(readonly)
+        if readonly == self._readonly:
+            return
+        if readonly:
+            self._close_label_editor(commit=False)
+            self._reset_edit()
+            self._draw_start = None
+            self._draw_rect = None
+            self._quad_points = []
+            self._kp_points = []
+            self._poly_points = []
+            self._poly_hover = None
+            self._brush_points = []
+            self._brushing = False
+            self._sam_points = []
+            self._sam_box = None
+            self._sam_drag_start = None
+            self._sam_drag_rect = None
+            self._selected = None
+            self.sig_sam_prompt_changed.emit()
+        self._readonly = readonly
+        self._update_cursor()
+        self.update()
+
+    def is_readonly(self) -> bool:
+        return self._readonly
 
     def clear_sam_prompts(self) -> None:
         """清除 SAM 提示点/框。"""
@@ -263,6 +293,8 @@ class ImageCanvas(QWidget):
     def _update_cursor(self) -> None:
         if self._panning:
             shape = Qt.CursorShape.ClosedHandCursor
+        elif self._readonly:
+            shape = Qt.CursorShape.ArrowCursor
         elif self._tool == self.TOOL_SELECT:
             shape = Qt.CursorShape.ArrowCursor
         elif self._tool == self.TOOL_ERASER:
@@ -728,7 +760,8 @@ class ImageCanvas(QWidget):
 
     def _editable(self, ov: Optional[Overlay]) -> bool:
         return bool(
-            ov is not None
+            not self._readonly
+            and ov is not None
             and not ov.locked
             and ov.annotation is not None
             and getattr(ov.annotation, "type", "") != "cls"
@@ -909,6 +942,9 @@ class ImageCanvas(QWidget):
     # ------------------------------------------------------------------ #
     def mousePressEvent(self, event) -> None:
         self.setFocus()
+        if self._readonly:
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.MiddleButton:
             self._close_label_editor(commit=True)
             self._panning = True
@@ -1226,6 +1262,9 @@ class ImageCanvas(QWidget):
         event.accept()
 
     def keyPressEvent(self, event) -> None:
+        if self._readonly:
+            event.accept()
+            return
         mods = event.modifiers()
         key = event.key()
         if mods & Qt.KeyboardModifier.ControlModifier:

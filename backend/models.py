@@ -96,6 +96,8 @@ class AnnotationModel(Base):
     confidence: Mapped[Optional[float]] = Column(Float, nullable=True)
     locked: Mapped[bool] = Column(Integer, default=False)
     meta_json: Mapped[str] = Column(Text, default="{}")
+    branch_id: Mapped[str] = Column(String(100), default="default", index=True)
+    annotation_set_id: Mapped[str] = Column(String(100), default="default", index=True)
     sample_id: Mapped[int] = Column(Integer, ForeignKey("samples.id"), nullable=False, index=True)
 
     sample: Mapped[SampleModel] = relationship("SampleModel", back_populates="annotations")
