@@ -1,4 +1,5 @@
 # 未检测到 NVIDIA 显卡时安装 CPU 版 PyTorch（共享运行时，工具环境复用）
+# 版本与 GPU 侧保持一致，保证工具环境 API 兼容
 --index-url https://download.pytorch.org/whl/cpu
-torch>=2.1
-torchvision>=0.16
+torch>=2.7.0
+torchvision>=0.22.0

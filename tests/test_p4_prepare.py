@@ -47,6 +47,24 @@ def test_shared_torch_runtime() -> None:
     from pathlib import Path
     import envmanger.envmanger as ev
 
+    root_dir = Path(__file__).resolve().parent.parent
+    real_gpu_req = (root_dir / "envmanger" / "cuda" / "requirements.txt").read_text(
+        encoding="utf-8"
+    )
+    real_cpu_req = (root_dir / "envmanger" / "cuda" / "requirements-cpu.txt").read_text(
+        encoding="utf-8"
+    )
+    check("CUDA 目标版本为 cu128 且 PyTorch>=2.7（支持 RTX 50 系列）",
+          "https://download.pytorch.org/whl/cu128" in real_gpu_req
+          and "torch>=2.7.0" in real_gpu_req
+          and "torchvision>=0.22.0" in real_gpu_req
+          and "cu121" not in real_gpu_req,
+          real_gpu_req)
+    check("CPU torch 版本与 GPU 侧保持同一代",
+          "torch>=2.7.0" in real_cpu_req
+          and "torchvision>=0.22.0" in real_cpu_req,
+          real_cpu_req)
+
     tmp = tempfile.mkdtemp(prefix="ailabeling_shared_")
     old_root = ev.ENV_ROOT
     old_pip = ev._pip_install
@@ -54,9 +72,9 @@ def test_shared_torch_runtime() -> None:
     old_path = list(sys.path)
     calls: list = []
     meta_map = {
-        "torch": {"Name": "torch", "Version": "2.1.0", "Requires-Dist": ["sympy>=1.0"]},
-        "torchvision": {"Name": "torchvision", "Version": "0.16.0",
-                        "Requires-Dist": ["torch>=2.1", "pillow>=9"]},
+        "torch": {"Name": "torch", "Version": "2.7.0", "Requires-Dist": ["sympy>=1.0"]},
+        "torchvision": {"Name": "torchvision", "Version": "0.22.0",
+                        "Requires-Dist": ["torch>=2.7", "pillow>=9"]},
         "demo-tool": {"Name": "demo-tool", "Version": "1.0.0",
                       "Requires-Dist": ["torch>=2.0", "helper-lib>=1.0"]},
         "helper-lib": {"Name": "helper-lib", "Version": "1.0.0",
@@ -120,12 +138,12 @@ def test_shared_torch_runtime() -> None:
         cuda_dir = Path(tmp) / "cuda"
         cuda_dir.mkdir(parents=True)
         (cuda_dir / "requirements.txt").write_text(
-            "--extra-index-url https://download.pytorch.org/whl/cu121\n"
-            "torch>=2.1\ntorchvision>=0.16\n", encoding="utf-8"
+            "--index-url https://download.pytorch.org/whl/cu128\n"
+            "torch>=2.7.0\ntorchvision>=0.22.0\n", encoding="utf-8"
         )
         (cuda_dir / "requirements-cpu.txt").write_text(
             "--index-url https://download.pytorch.org/whl/cpu\n"
-            "torch>=2.1\ntorchvision>=0.16\n", encoding="utf-8"
+            "torch>=2.7.0\ntorchvision>=0.22.0\n", encoding="utf-8"
         )
         (Path(tmp) / "others" / "yolo").mkdir(parents=True)
         (Path(tmp) / "others" / "yolo" / "requirements.txt").write_text(

@@ -9,7 +9,7 @@ AiLabeling 是一个**前后端分离**的通用图片标注、预处理与训�
 - **后端**：FastAPI REST API + SQLAlchemy + SQLite（`backend/data/ailabeling.db`，启动时自动创建/迁移，不纳入 Git）
 - **前端**：PyQt6 桌面客户端
 - **通信**：HTTP（httpx，`trust_env=False`），默认地址 `http://127.0.0.1:8100`
-- **依赖环境**：`envmanger/` 按环境隔离 `site-packages/`，Python 3.14 直接运行，无需 `.venv`；工具环境通过 `# envmanger: shared-runtime` 复用 `cuda` 共享环境（自动检测 NVIDIA 显卡：有卡装 GPU 版 torch、无卡装 CPU 版），不重复安装 torch/torchvision
+- **依赖环境**：`envmanger/` 按环境隔离 `site-packages/`，Python 3.14 直接运行，无需 `.venv`；工具环境通过 `# envmanger: shared-runtime` 复用 `cuda` 共享环境（自动检测 NVIDIA 显卡：有卡装 GPU 版 PyTorch 2.7+ / CUDA 12.8，支持 RTX 50 系列/Blackwell，无卡装 CPU 版），不重复安装 torch/torchvision
 
 ---
 
@@ -46,7 +46,7 @@ AiLabeling/
 │   │   ├── dataset_import.py             # ★ 标准标注格式导入、标签映射、去重
 │   │   ├── model_store.py                # ★ 统一模型仓库 backend/model_zoo/ 目录管理
 │   │   ├── model_hub.py                  # ★ 模型下载中心（魔搭/HuggingFace/镜像/直链，进度/取消）
-│   │   ├── sam_service.py                # SAM 交互式辅助分割（当前 Mock，模型目录 sam/）
+│   │   ├── sam_service.py                # SAM 2.1 交互式辅助分割（真实模型适配，缺失/失败回退 Mock，模型目录 sam/）
 │   │   ├── inference_service.py          # ★ 推理服务（请求规范化、图像源/坐标映射、标注入库；委托引擎层）
 │   │   ├── inference_engines.py          # ★ 推理引擎层：Mock / YOLO(ultralytics) / PaddleOCR（惰性导入、可用性探测、EngineUnavailable）
 │   │   └── job_service.py                # 单 worker 任务队列（训练 + 推理/导出/预处理/合并任务，进度/日志/协作式取消）
@@ -99,7 +99,7 @@ AiLabeling/
 │   ├── envmanger.py                      # 解析/检查/安装/激活环境（含共享 torch 运行时机制）
 │   ├── common/                           # 后端公共依赖
 │   ├── ui/                               # PyQt6 界面依赖
-│   ├── cuda/                             # 共享 Torch 运行时（检测 N 卡装 GPU 版，否则 CPU 版；工具环境复用）
+│   ├── cuda/                             # 共享 Torch 运行时（检测 N 卡装 CUDA 12.8 GPU 版，支持 RTX 50 系列，否则 CPU 版；工具环境复用）
 │   └── others/                           # yolo（shared-runtime）/ paddleocr / models（模型下载环境）
 │
 ├── tests/
@@ -109,7 +109,7 @@ AiLabeling/
 │   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑/AI 微调测试（49 条）
 │   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
-│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助测试（22 条）
+│   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助/标签选择链路与底部对齐测试（26 条）
 │   ├── test_p1_branches.py               # P1-7 多分支隔离/预处理链缓存/标注复用/分支与合并导出/前端切换测试（59 条）
 │   ├── test_p1_tasks.py                  # 训练池任务闭环：Mock 长任务/进度日志/运行中取消/训练页日志面板与统一训练工具测试（22 条）
 │   ├── test_p1_infer_tasks.py            # 8.2 推理页非阻塞：后台推理任务/进度失败统计/取消/推理页交互测试（25 条）
@@ -161,7 +161,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | `annotations.producer` | `manual` 或 `auto:<tool_id>...` |
 | `annotations.locked` | AI 标注默认锁定，避免人工误删 |
 | `annotations.branch_id / annotation_set_id` | 标注所属分支/标注集（默认 `default`）；各分支标注互相隔离，坐标真值统一为原图坐标 |
-| `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/log_json/result_json/output_dir`；训练任务 `train_yolo/train_paddleocr`（由统一工具 `model_train` 按 framework 映射），推理 `infer`，导出 `export_dataset/export_paddleocr`（由统一工具 `export_dataset` 按 format 路由），预处理 `preprocess`；状态约定 `pending/running/success/failed/cancelled` |
+| `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/log_json/result_json/output_dir`；训练任务 `train_yolo/train_paddleocr`（由统一工具 `model_train` 按 framework 映射），推理 `infer`，导出 `export_dataset/export_paddleocr`（由统一工具 `export_dataset` 按 format 路由），预处理 `preprocess`，数据集合并 `merge_dataset`；状态约定 `pending/running/success/failed/cancelled` |
 
 ### 3.3 索引与迁移
 
@@ -261,7 +261,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`、`branch_id`、`image_source`；返回有效图片源/分支预处理链/回退提示/缓存派生图数量；PaddleOCR 含 `texts` 统计） |
+| GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`、`branch_id`、`image_source`、`merge_branches`；返回有效图片源/分支预处理链/回退提示/缓存派生图数量；PaddleOCR 含 `texts` 统计） |
 | POST | `/api/export/dataset` | 同步导出 YOLO/COCO 数据集（`/api/export/yolo` 兼容别名，保留兼容） |
 | POST | `/api/export/dataset/tasks` | 创建后台导出数据集任务（阶段进度/日志/取消，结果 `result` 为完整导出报告） |
 | POST | `/api/export/paddleocr/tasks` | 创建后台 PaddleOCR 导出任务；`GET /api/export/tasks/{job_id}`、`POST .../cancel`、`GET /api/export/projects/{id}/export-tasks` |
@@ -275,7 +275,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 
 工具层已合并为统一 `export_dataset` 节点：`format` 额外支持 `paddleocr_det|paddleocr_rec`；前端与流程执行按 `format` 路由到 PaddleOCR 导出任务，旧流程中的 `export_yolo/export_paddleocr` 节点在规范化时自动迁移到 `export_dataset`（`mode` 转换为 `format=paddleocr_{mode}`）。
 
-### 5.7 数据集合并
+### 5.6 数据集合并
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
@@ -287,7 +287,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 
 合并服务 `backend/services/dataset_merge.py` 支持 `yolo_det/yolo_seg/yolo_obb/yolo_pose/yolo_cls/coco_det/coco_seg/paddleocr_det/paddleocr_rec`：自动识别 manifest/目录格式，仅允许同类型合并；`class_strategy=union/strict`、`conflict_policy=rename/skip/overwrite`、`split_policy=keep/resplit`（`val_ratio/test_ratio/seed`）；合并结果写入标准目录与 `manifest.json`（记录来源与策略）。流程中执行 `merge_dataset` 节点会在完成后把输出目录自动绑定到后继 `model_train` 节点。
 
-### 5.6 训练池
+### 5.7 训练池
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
@@ -388,6 +388,7 @@ coco_det|coco_seg/
 - **右侧停靠面板**：`标签管理` 公共 Tab（非标注工具及 OCR 文本标注可隐藏）+ 各工具专属 Tab；整体可收起/展开，宽度按布局挤压画布；
 - **OCR 文本标注**：只有单一「文本」输入项（文本即标注内容），不维护类别标签；页面隐藏标签管理 Tab，标注列表与画布角标直接显示文本；四点框点选完成后先计算四点最小面积外接旋转矩形，以旋转矩形四角作为标注坐标显示并保存；随后自动在标注框标签位置打开内联输入框，Enter/失焦提交并同步，Esc 取消；选择或四点框模式下点击已有 OCR 标签可再次编辑；右侧文本列表可点击选中/再次点击取消，选中项文本作为新画四点框的内联默认文本（未选中时为空），且「选择」工具下画布只显示选中文本的标注（未选中显示全部）；OCR 标注不计入项目标签列表、标签统计与标签过滤；
 - **标签与状态筛选视图**：样本条左侧筛选面板提供「状态筛选」（全部状态/待标注/已标注/已跳过 + 各状态数量）与「类别筛选」，两者组合取交集；人工标注页右侧类别列表同样支持点击选中/再次点击取消；「选择」工具下只显示选中类别的标注，未选中或切换绘制工具时显示全部；筛选无匹配时显示专用空态提示；
+- **标签选择链路与布局对齐**：人工标注页右侧「标注」类别列表包含项目全部标签（未使用标签计数为 0）并支持点击类别行切换新框默认标签；「标签管理」列表点击标签行同样同步当前默认标签并高亮选中，类别下拉变化会反向同步选中态；右侧类别列表底部与底部样本条按钮区域对齐（`SampleStrip` 根据首行尺寸动态设置 viewport 顶部边距）；
 - **AI 预标注微调**：人工标注页与 OCR 标注页中 AI 标注（`auto:*`）解锁为可直接编辑：选择模式拖动/缩放/拖顶点/Alt 删顶点/双击边插点、OCR 标签内联改文本、橡皮擦或双击/Delete 删除、Ctrl+D 复制；首次修改（或删除）即转为人工标注（保留 `ann_id`，`producer=manual`、`locked=false`，进入撤销栈与批量同步，撤销可恢复 auto）；另提供「采纳本张 AI / 采纳全部 AI」按钮把未改动的 AI 标注批量转为人工；模型推理页仍只读展示 AI 结果；
 - **SAM 交互式辅助**：人工标注页工具条新增「智能分割（SAM）」工具（`wand-sparkles` 图标，快捷键 `S`），画布左键点选正样本 / Ctrl 或 Shift 点为负样本 / 拖框提示，右键或 Esc 清除提示（显示绿正点、红负点与提示框）；右侧新增「AI 辅助」Tab，含模型下拉（SAM 2.1 Tiny / Small / Base+ / Large）、提示状态、「生成多边形」「清除提示」「用 SAM 精修选中」及「下载模型…」（打开模型下载中心）；生成结果写入人工多边形（走撤销/同步），精修可把选中矩形/多边形等替换为贴合轮廓的 manual 多边形；模型权重统一放 `backend/model_zoo/sam/`，未安装时使用 Mock；
 - **画布行为**：面板折叠/展开、窗口缩放时图片保持居中；自动适应状态重新适配，手动缩放状态保持倍率居中；同路径刷新不重解码并保留缩放；
@@ -397,7 +398,7 @@ coco_det|coco_seg/
 
 - 切图仅刷新当前可见页面，不刷新隐藏页面；
 - 同页切图只更新缩略图高亮/文字，不重建列表；
-- 样本缩略图共享 LRU 缓存，使用 `QImageReader` 按目标尺寸解码；样本条先显示「加载中…」占位并异步加载缩略图，缺失/失败显示「加载失败」占位与 tooltip，点击可重试；工具面板支持搜索、最近使用（最多 6 个、持久化、搜索时隐藏），系统基座/引擎工具默认隐藏、显式显示时置灰禁用；
+- 样本缩略图共享 LRU 缓存，使用 `QImageReader` 按目标尺寸解码；缩略图卡片底边与「所有类别 / 添加图片」按钮底边动态对齐；样本条先显示「加载中…」占位并异步加载缩略图，缺失/失败显示「加载失败」占位与 tooltip，点击可重试；工具面板支持搜索、最近使用（最多 6 个、持久化、搜索时隐藏），系统基座/引擎工具默认隐藏、显式显示时置灰禁用；
 - `RuntimeSession` 仅保存轻量样本索引，当前样本/当前页通过 `/api/samples/details` 批量补全标注并做 LRU 缓存（上限 64）；
 - 标签过滤走轻量列表 `label` 参数，标签用量统计走 `/label-stats`，避免遍历全部样本标注；
 - 标注增删改本地即时生效，经 `AnnotationSyncQueue` 合并防抖后提交 batch 接口；同步失败自动重新拉取样本并回滚本地状态与撤销栈；
@@ -441,7 +442,7 @@ python start.py --install-env            # 统一启动脚本：一键安装全�
 
 每个环境独立 `site-packages/`，由 `envmanger` 注入 `sys.path`；缺失依赖默认自动安装（`ENVMANGER_AUTO_INSTALL=0` 可关闭）。启动首页右侧环境面板同样基于 `environment_report()` 展示状态并可勾选一键安装（后台线程执行，不阻塞界面）；cuda 环境状态会显示当前检测到的 GPU/CPU 版本。
 
-**共享 torch 运行时**：`others/yolo` 等工具环境的 `requirements.txt` 首行声明 `# envmanger: shared-runtime`。安装时先以 `--no-deps` 安装工具包再自动补齐非共享传递依赖（跳过 `torch/torchvision/torchaudio`），这些共享包统一装到 `cuda` 环境。`cuda` 环境安装前会检测本机 NVIDIA 显卡：检测到则使用 `requirements.txt`（CUDA GPU 版），否则使用 `requirements-cpu.txt`（CPU 版）；`torch`/`pytorch` 等别名映射到 `cuda`。`ensure_environment(["others/yolo"])` / `activate_environment` 会自动把 `cuda` 环境放到工具环境前面的 `sys.path` 位置。
+**共享 torch 运行时**：`others/yolo` 等工具环境的 `requirements.txt` 首行声明 `# envmanger: shared-runtime`。安装时先以 `--no-deps` 安装工具包再自动补齐非共享传递依赖（跳过 `torch/torchvision/torchaudio`），这些共享包统一装到 `cuda` 环境。`cuda` 环境安装前会检测本机 NVIDIA 显卡：检测到则使用 `requirements.txt`（`--index-url https://download.pytorch.org/whl/cu128`，PyTorch>=2.7 / torchvision>=0.22，支持 RTX 50 系列 Blackwell/sm_120），否则使用 `requirements-cpu.txt`（CPU 版，同代版本）；`torch`/`pytorch` 等别名映射到 `cuda`。`ensure_environment(["others/yolo"])` / `activate_environment` 会自动把 `cuda` 环境放到工具环境前面的 `sys.path` 位置。
 
 ### 9.2 统一启动（推荐）
 
@@ -483,6 +484,7 @@ python tests\test_p1_export_tasks.py
 python tests\test_p1_sample_tool_ux.py
 python tests\test_p2_engines.py
 python tests\test_p4_prepare.py
+python tests\test_p1_merge.py
 ```
 
 ---
@@ -499,4 +501,5 @@ python tests\test_p4_prepare.py
 步骤6: 打开「导出数据集」节点，选择格式（YOLO/COCO/PaddleOCR det、rec）、图片来源（原图/预处理后）、
         val/test 比例与 seed → 导出数据集到 输出目录/<格式>/
 步骤7: 打开「模型训练」节点选择框架（YOLO/PaddleOCR）、数据集与参数，加入训练池或让流程执行节点自动提交任务，后端 JobWorker 顺序执行
+步骤8: 训练机需要合并多份同类型数据集时，添加「数据集合并」节点选择多个数据集目录并设置类别/重名/划分策略，执行后输出目录自动绑定到后继训练节点
 ```

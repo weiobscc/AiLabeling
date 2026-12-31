@@ -48,7 +48,7 @@ ENV_GROUPS: Dict[str, Dict[str, str]] = {
     "cuda": {
         "path": "cuda",
         "label": "共享 Torch (CUDA/CPU)",
-        "description": "共享 PyTorch 运行时：检测到 NVIDIA 显卡安装 GPU 版，否则 CPU 版；各工具环境复用",
+        "description": "共享 PyTorch 运行时：检测到 NVIDIA 显卡安装 GPU 版（CUDA 12.8，支持 RTX 50 系列/Blackwell），否则 CPU 版；各工具环境复用",
     },
 }
 

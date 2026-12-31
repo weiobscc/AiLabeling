@@ -1,5 +1,5 @@
 # 检测到 NVIDIA 显卡时安装 GPU 版 PyTorch（共享运行时，工具环境复用）
-# 按本机 CUDA 版本替换索引地址
---extra-index-url https://download.pytorch.org/whl/cu121
-torch>=2.1
-torchvision>=0.16
+# CUDA 12.8 / PyTorch >= 2.7：支持 RTX 50 系列（Blackwell / sm_120）及更早架构
+--index-url https://download.pytorch.org/whl/cu128
+torch>=2.7.0
+torchvision>=0.22.0
