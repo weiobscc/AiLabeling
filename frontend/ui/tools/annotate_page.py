@@ -69,7 +69,7 @@ class AnnotatePage(AnnotationWorkbench):
         self._tool_name = "人工标注"
         self._node_id = ""
         self._tool_id = "manual_label"
-        self._labels_synced = 0
+        self._labels_signature: tuple = ()
         self._selected_label: Optional[str] = None
         self._preview_cache: dict = {}
         self._preview_affine = None
@@ -169,7 +169,7 @@ class AnnotatePage(AnnotationWorkbench):
         self.preview_pre.toggled.connect(self._on_preview_toggled)
         self.canvas.sig_sam_prompt_changed.connect(self._update_sam_prompt_label)
 
-        self._fill_label_suggestions()
+        self._sync_label_combo()
 
     # ------------------------------------------------------------------ #
     # 右侧「图片信息」面板：标签管理（共享 Tab，见 workbench）+ 标注页
@@ -209,6 +209,9 @@ class AnnotatePage(AnnotationWorkbench):
         self.label_combo.setEditable(True)
         self.label_combo.setMinimumWidth(120)
         self.label_combo.setToolTip("所选类别作为新绘制框的默认标签")
+        self.label_combo.currentTextChanged.connect(
+            lambda text: self._sync_manage_label_selection(str(text).strip())
+        )
         lb_row.addWidget(self.label_combo, 1)
         lay.addLayout(lb_row)
 
@@ -325,7 +328,7 @@ class AnnotatePage(AnnotationWorkbench):
         """点击类别行 → 设为当前激活类别。"""
         text = item.data(Qt.ItemDataRole.UserRole)
         if text:
-            self.label_combo.setCurrentText(text)
+            self.set_active_label(str(text))
 
     def _on_label_selection_changed(self) -> None:
         item = self.label_list.currentItem()
@@ -447,12 +450,27 @@ class AnnotatePage(AnnotationWorkbench):
         text = self.label_combo.currentText().strip()
         return text or "object"
 
+    def active_label(self) -> str:
+        return self._current_label()
+
+    def set_active_label(self, name: str) -> None:
+        name = str(name or "").strip()
+        if not name:
+            return
+        if self.label_combo.findText(name) < 0:
+            self.label_combo.addItem(name)
+        self.label_combo.setCurrentText(name)
+        self._sync_manage_label_selection(name)
+        self.ws.update_active_node_params({"label": name})
+        self.ws.message(f"当前标注标签：{name}", 1500)
+
     def _sync_label_combo(self) -> None:
         """类别集合变化时才刷新下拉（避免打断输入、避免每次切图扫描全量样本）。"""
-        if len(self.session.labels) == self._labels_synced:
+        signature = tuple(self.session.labels)
+        if signature == self._labels_signature:
             return
-        self._labels_synced = len(self.session.labels)
         self._fill_label_suggestions()
+        self._labels_signature = tuple(self.session.labels)
 
     def _populate_label_list(self) -> None:
         """按当前样本重建右侧类别列表（色块 + 类名 + 数量），保留选中态。"""
@@ -466,11 +484,13 @@ class AnnotatePage(AnnotationWorkbench):
             counts: dict = {}
             for ann in sample.annotations:
                 counts[ann.label] = counts.get(ann.label, 0) + 1
+            labels = list(self.session.labels)
+            for lb in counts:
+                if lb not in labels:
+                    labels.append(lb)
             selected_row = -1
-            for lb in self.session.labels:
-                if lb not in counts:
-                    continue
-                cnt = counts[lb]
+            for lb in labels:
+                cnt = counts.get(lb, 0)
                 item = QListWidgetItem(f"{lb}　·　{cnt}")
                 color = label_color(lb)
                 item.setForeground(color)
@@ -743,7 +763,8 @@ class AnnotatePage(AnnotationWorkbench):
         self.title.setToolTip("人工标注：拖拽画蓝框；AI 预标注为红框叠加参考")
 
     def refresh(self) -> None:
-        super().refresh()  # 底部样本条
+        self._sync_label_combo()
+        super().refresh()  # 底部样本条与标签管理
         self.branch_label.setText(f"分支：{self._branch_name()}")
         sample = self._current()
         if sample is None:
@@ -776,7 +797,6 @@ class AnnotatePage(AnnotationWorkbench):
             self.sample_info.setText(f"无法加载图像：{display_path}")
             return
         self.canvas.set_readonly(self._preview_active and self._preview_affine is not None)
-        self._sync_label_combo()
         self._populate_label_list()
         self._update_overlays()
         self._update_sam_prompt_label()

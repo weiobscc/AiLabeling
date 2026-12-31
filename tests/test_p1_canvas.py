@@ -330,6 +330,59 @@ def main() -> int:
     check("橡皮擦可删除 AI 标注", len(sample5.annotations) == 0,
           str(sample5.annotations))
 
+    # 标签选择链路：右侧「标注」与「标签管理」均能切换新框默认标签
+    page_labels, sess_labels, sample_labels = make_page(img, [])
+    app.processEvents()
+    label_rows = [
+        page_labels.label_list.item(i).text()
+        for i in range(page_labels.label_list.count())
+    ]
+    check("右侧标注列表包含未使用标签",
+          page_labels.label_list.count() == 2 and any("cat" in t for t in label_rows),
+          str(label_rows))
+    cat_item = next(
+        page_labels.label_list.item(i)
+        for i in range(page_labels.label_list.count())
+        if page_labels.label_list.item(i).data(Qt.ItemDataRole.UserRole) == "cat"
+    )
+    QTest.mouseClick(
+        page_labels.label_list.viewport(), Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        page_labels.label_list.visualItemRect(cat_item).center(),
+    )
+    app.processEvents()
+    check("点击右侧类别行切换默认标签",
+          page_labels.label_combo.currentText() == "cat",
+          page_labels.label_combo.currentText())
+    page_labels.set_active_tool("rect")
+    app.processEvents()
+    c_labels = page_labels.canvas
+    p1 = c_labels._i2w(QPointF(120, 120))
+    p2 = c_labels._i2w(QPointF(240, 200))
+    QTest.mousePress(c_labels, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, p1.toPoint())
+    QTest.mouseMove(c_labels, p2.toPoint())
+    QTest.mouseRelease(c_labels, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier, p2.toPoint())
+    app.processEvents()
+    check("绘制新框使用所选标签",
+          bool(sample_labels.annotations)
+          and sample_labels.annotations[-1].label == "cat"
+          and any(o.label == "cat" for o in c_labels._overlays),
+          str([(a.label, o.label) for a, o in zip(sample_labels.annotations, c_labels._overlays)]))
+    obj_item = next(
+        page_labels.manage_list.item(i)
+        for i in range(page_labels.manage_list.count())
+        if page_labels.manage_list.item(i).data(Qt.ItemDataRole.UserRole) == "object"
+    )
+    row_widget = page_labels.manage_list.itemWidget(obj_item)
+    QTest.mouseClick(row_widget, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, row_widget.rect().center())
+    app.processEvents()
+    check("标签管理点击标签切换默认标签",
+          page_labels.label_combo.currentText() == "object" and obj_item.isSelected(),
+          page_labels.label_combo.currentText())
+
     # SAM 交互式辅助：提示点/框 → 生成多边形 / 精修选中标注
     class FakeApi:
         def __init__(self):
