@@ -51,6 +51,7 @@ CATEGORY_ICONS: Dict[str, str] = {
     "颜色变换": "palette",
     "滤波": "wind",
     "数据源": "folder-open",
+    "数据集": "database",
     "导出": "package",
     "训练": "rocket",
 }
@@ -72,11 +73,10 @@ TOOL_ICONS: Dict[str, str] = {
     "preprocess_gray": "contrast",
     "preprocess_denoise": "wand-sparkles",
     "preprocess_brightness": "sun-medium",
-    "export_yolo": "package",
-    "export_paddleocr": "file-output",
+    "export_dataset": "package",
+    "merge_dataset": "layers-2",
     "model_infer": "scan-search",
-    "train_yolo": "rocket",
-    "train_paddleocr": "rocket",
+    "model_train": "rocket",
     "tool_base": "blocks",
     "yolo_engine": "cpu",
 }

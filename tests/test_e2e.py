@@ -123,7 +123,10 @@ def test_tools(s: State) -> None:
               "yolo_detect", "yolo_segment", "yolo_obb", "yolo_pose",
               "yolo_classify", "paddleocr_detect",
           )))
-    check("registry 包含 export_yolo", "export_yolo" in registry)
+    check("registry 包含统一导出/训练工具",
+          "export_dataset" in registry and "model_train" in registry
+          and all(t not in registry for t in (
+              "export_yolo", "export_paddleocr", "train_yolo", "train_paddleocr")) )
 
     r = s.get("/api/tools/manual_label")
     assert_status(r, 200)
@@ -170,12 +173,12 @@ def test_project_crud(s: State) -> None:
 
     r = s.put(f"/api/projects/{pid}", json={
         "name": "__e2e_renamed__",
-        "tools": ["manual_label", "model_infer", "export_yolo"],
+        "tools": ["manual_label", "model_infer", "export_dataset"],
     })
     assert_status(r, 200)
     updated = r.json()
     check("项目改名成功", updated["name"] == "__e2e_renamed__")
-    check("tool_ids 已保存", updated["tool_ids"] == ["manual_label", "model_infer", "export_yolo"])
+    check("tool_ids 已保存", updated["tool_ids"] == ["manual_label", "model_infer", "export_dataset"])
 
 
 def test_samples(s: State) -> None:

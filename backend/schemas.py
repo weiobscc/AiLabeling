@@ -254,6 +254,8 @@ class DetectionRequest(BaseModel):
     image_source: str = "original"
     name: str = ""
     mock_interval: float = 0.0
+    # 推理引擎：mock（默认兼容） / auto（真实引擎优先，缺失回退 Mock） / yolo / paddleocr
+    engine: str = "mock"
 
 
 class DetectionResult(BaseModel):
@@ -263,12 +265,15 @@ class DetectionResult(BaseModel):
     coords: Optional[List[Any]] = None
     ann_type: str = "rect"
     text: str = ""
+    meta: Dict[str, Any] = {}
 
 
 class DetectionResponse(BaseModel):
     sample_id: int
     results: List[DetectionResult] = []
     count: int = 0
+    engine: str = "mock"
+    fallback_reason: str = ""
 
 
 # ---------------------------------------------------------------------- #
@@ -281,6 +286,8 @@ class SamSegmentRequest(BaseModel):
     points: List[List[float]] = []
     # 可选框提示 [x1, y1, x2, y2]
     box: Optional[List[float]] = None
+    # auto：真实 SAM 权重/环境可用时使用真实引擎，否则回退 Mock；mock：强制 Mock
+    engine: str = "auto"
 
 
 class SamSegmentResponse(BaseModel):
@@ -289,6 +296,7 @@ class SamSegmentResponse(BaseModel):
     confidence: float = 0.0
     model: str = ""
     engine: str = "mock"
+    fallback_reason: str = ""
 
 
 # ---------------------------------------------------------------------- #
@@ -325,6 +333,7 @@ class ExportRequest(BaseModel):
     # COCO 导出时额外生成训练框架配置/说明
     generate_configs: bool = False
     branch_id: str = "default"
+    merge_branches: bool = False
     mock_interval: float = 0.0
 
 
@@ -335,6 +344,7 @@ class ExportPaddleOCRRequest(BaseModel):
     include_auto: bool = False
     copy_images: bool = True
     branch_id: str = "default"
+    merge_branches: bool = False
     image_source: str = "original"
     mock_interval: float = 0.0
 
@@ -349,6 +359,7 @@ class ExportStats(BaseModel):
     requested_image_source: str = "original"
     image_source: str = "original"
     branch_id: str = "default"
+    merge_branches: bool = False
     preprocess_chain: List[str] = []
     fallback_note: str = ""
     cached_derived: int = 0
@@ -369,11 +380,26 @@ class ExportResponse(BaseModel):
     validation: Dict[str, Any] = {}
     summary: str = ""
     branch_id: str = "default"
+    merge_branches: bool = False
 
 
 # ---------------------------------------------------------------------- #
 # 数据集与任务（训练池）
 # ---------------------------------------------------------------------- #
+class MergeRequest(BaseModel):
+    project_id: int
+    dataset_paths: List[str] = []
+    output_dir: str = ""
+    copy_images: bool = True
+    class_strategy: str = "union"
+    conflict_policy: str = "rename"
+    split_policy: str = "keep"
+    val_ratio: float = 0.2
+    test_ratio: float = 0.0
+    seed: int = 42
+    mock_interval: float = 0.0
+
+
 class DatasetImportRequest(BaseModel):
     project_id: int
     source_path: str

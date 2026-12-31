@@ -34,6 +34,7 @@ from frontend.ui.common.tool_base_window import ToolBasePanel
 from frontend.ui.tools.annotate_page import AnnotatePage
 from frontend.ui.tools.detect_page import DetectPage
 from frontend.ui.tools.export_page import ExportPage
+from frontend.ui.tools.merge_page import MergePage
 from frontend.ui.tools.ocr_annotate_page import OcrAnnotatePage
 from frontend.ui.tools.preprocess_page import PreprocessPage
 from frontend.ui.tools.train_page import TrainPage
@@ -316,6 +317,7 @@ class FlowWorkspace(QWidget):
         self.preprocess_page = PreprocessPage(self)
         self.detect_page = DetectPage(self)
         self.export_page = ExportPage(self)
+        self.merge_page = MergePage(self)
         self.train_page = TrainPage(self)
         self.info_page = ToolBasePanel()
         info_host = QWidget()
@@ -327,7 +329,7 @@ class FlowWorkspace(QWidget):
         for w in (
             self.source_page, self.annotate_page, self.ocr_page,
             self.preprocess_page, self.detect_page, self.export_page,
-            self.train_page, info_host,
+            self.merge_page, self.train_page, info_host,
         ):
             self.pages.addWidget(w)
 
@@ -486,6 +488,12 @@ class FlowWorkspace(QWidget):
             self.export_page.set_node(self._active_node_id, tool_id, meta, params)
             self.export_page.refresh()
             self.pages.setCurrentWidget(self.export_page)
+            self.message(f"已打开「{meta['name']}」", 2000)
+            return
+        if kind == "merge" or page_id == "merge":
+            self.merge_page.set_node(self._active_node_id, tool_id, meta, params)
+            self.merge_page.refresh()
+            self.pages.setCurrentWidget(self.merge_page)
             self.message(f"已打开「{meta['name']}」", 2000)
             return
         if kind == "train" or page_id == "train":
@@ -725,6 +733,7 @@ class FlowWorkspace(QWidget):
                             image_source=str(
                                 params.get("image_source") or "original"
                             ),
+                            engine=str(params.get("engine") or "auto"),
                         )
                         job_id = int((job or {}).get("id") or 0)
                         final_job = self._wait_task_job(
@@ -753,17 +762,21 @@ class FlowWorkspace(QWidget):
                                 str(final_job.get("message") or "推理任务失败")
                             )
                     elif kind == "export":
-                        if tool_id == "export_paddleocr":
+                        fmt = str(params.get("format") or "yolo_det").strip() or "yolo_det"
+                        merge_branches = bool(params.get("merge_branches", False))
+                        if fmt.startswith("paddleocr"):
+                            mode = "rec" if fmt.endswith("_rec") else "det"
                             exp_job = api.start_export_paddleocr_task(
                                 project_id=self.session.project_id,
                                 output_dir=str(params.get("output_dir") or ""),
-                                mode=str(params.get("mode") or "det"),
+                                mode=mode,
                                 include_auto=bool(params.get("include_auto", False)),
                                 copy_images=bool(params.get("copy_images", True)),
                                 branch_id=node_branch,
                                 image_source=str(
                                     params.get("image_source") or "original"
                                 ),
+                                merge_branches=merge_branches,
                             )
                         else:
                             exp_job = api.start_export_dataset_task(
@@ -771,7 +784,7 @@ class FlowWorkspace(QWidget):
                                 output_dir=str(params.get("output_dir") or ""),
                                 include_auto=bool(params.get("include_auto", False)),
                                 copy_images=bool(params.get("copy_images", True)),
-                                format=str(params.get("format") or "yolo_det"),
+                                format=fmt,
                                 image_source=str(
                                     params.get("image_source") or "original"
                                 ),
@@ -782,6 +795,7 @@ class FlowWorkspace(QWidget):
                                     params.get("generate_configs", False)
                                 ),
                                 branch_id=node_branch,
+                                merge_branches=merge_branches,
                             )
                         exp_job_id = int((exp_job or {}).get("id") or 0)
                         final_exp = self._wait_task_job(
@@ -804,13 +818,129 @@ class FlowWorkspace(QWidget):
                         self._set_node_status(node_id, "success", exp_detail)
                         self._mark_downstream_stale(node_id, selected_ids, ordered)
                         parts.append(f"{name}（分支 {node_branch}）")
-                    elif kind == "train":
-                        executed_ids.add(node_id)
-                        self._set_node_status(
-                            node_id, "success", "请在训练页加入训练池"
+                    elif kind == "merge":
+                        merge_paths = [
+                            str(p).strip()
+                            for p in (params.get("dataset_paths") or [])
+                            if str(p).strip()
+                        ]
+                        if not merge_paths:
+                            raise RuntimeError(
+                                "未配置输入数据集：请打开数据集合并节点添加目录"
+                            )
+                        merge_job = api.start_merge_task(
+                            self.session.project_id,
+                            dataset_paths=merge_paths,
+                            output_dir=str(params.get("output_dir") or ""),
+                            copy_images=bool(params.get("copy_images", True)),
+                            class_strategy=str(
+                                params.get("class_strategy") or "union"
+                            ),
+                            conflict_policy=str(
+                                params.get("conflict_policy") or "rename"
+                            ),
+                            split_policy=str(params.get("split_policy") or "keep"),
+                            val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
+                            test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
+                            seed=int(params.get("seed", 42) or 0),
                         )
+                        merge_job_id = int((merge_job or {}).get("id") or 0)
+                        final_merge = self._wait_task_job(
+                            api.get_merge_task, merge_job_id, node_id, name
+                        )
+                        merge_status = str(final_merge.get("status") or "")
+                        if merge_status == "cancelled":
+                            raise RuntimeError("数据集合并任务已取消")
+                        if merge_status != "success":
+                            raise RuntimeError(
+                                str(final_merge.get("message") or "数据集合并任务失败")
+                            )
+                        merge_res = final_merge.get("result") or {}
+                        merged_dir = str(merge_res.get("output_dir") or "")
+                        merge_detail = (
+                            f"合并完成（{merge_res.get('exported_images', 0)} 张图 · "
+                            f"{merge_res.get('total_boxes', 0)} 标注 → {merged_dir}）"
+                        )
+                        executed_ids.add(node_id)
+                        self._set_node_status(node_id, "success", merge_detail)
+                        # 自动把合并结果目录绑定到后继训练节点
+                        succ_ids: List[str] = []
+                        if self._pipeline_ctrl is not None and hasattr(
+                            self._pipeline_ctrl, "successors_of"
+                        ):
+                            try:
+                                succ_ids = [
+                                    str(x)
+                                    for x in (self._pipeline_ctrl.successors_of(node_id) or [])
+                                ]
+                            except Exception:  # noqa: BLE001
+                                succ_ids = []
+                        for next_id in succ_ids:
+                            next_node = next(
+                                (
+                                    n for n in ordered
+                                    if str(n.get("id") or "") == next_id
+                                ),
+                                None,
+                            )
+                            if next_node is None:
+                                continue
+                            try:
+                                next_kind = kind_of(
+                                    get_tool(str(next_node.get("tool_id") or ""))
+                                )
+                            except KeyError:
+                                continue
+                            if next_kind != "train":
+                                continue
+                            if not isinstance(next_node.get("params"), dict):
+                                next_node["params"] = {}
+                            next_node["params"]["dataset_path"] = merged_dir
+                            if hasattr(self._pipeline_ctrl, "update_node_params"):
+                                try:
+                                    self._pipeline_ctrl.update_node_params(
+                                        next_id, {"dataset_path": merged_dir}
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
                         self._mark_downstream_stale(node_id, selected_ids, ordered)
-                        parts.append(f"{name}（请在训练页加入训练池）")
+                        parts.append(f"{name}（{merge_detail}）")
+                    elif kind == "train":
+                        framework = str(
+                            params.get("framework") or "yolo"
+                        ).strip().lower()
+                        job_type = str(params.get("job_type") or "").strip()
+                        if job_type not in ("train_yolo", "train_paddleocr"):
+                            job_type = (
+                                "train_paddleocr"
+                                if framework == "paddleocr"
+                                else "train_yolo"
+                            )
+                        dataset_path = str(params.get("dataset_path") or "").strip()
+                        if not dataset_path:
+                            raise RuntimeError(
+                                "未配置训练数据集：请先打开训练节点选择数据集，"
+                                "再执行或直接加入训练池"
+                            )
+                        job_params = dict(params)
+                        job_params.pop("dataset_path", None)
+                        job_params.pop("job_type", None)
+                        job = api.create_job(
+                            self.session.project_id,
+                            job_type,
+                            dataset_path,
+                            params=job_params,
+                            name="",
+                        )
+                        job_id = int((job or {}).get("id") or 0)
+                        job_name = str(
+                            (job or {}).get("name") or f"{job_type}#{job_id}"
+                        )
+                        detail = f"已加入训练池：{job_name} (#{job_id})"
+                        executed_ids.add(node_id)
+                        self._set_node_status(node_id, "success", detail)
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（{detail}）")
                     elif kind == "annotate":
                         executed_ids.add(node_id)
                         self._set_node_status(

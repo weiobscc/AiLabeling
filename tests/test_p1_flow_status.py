@@ -59,7 +59,7 @@ BASE_NODES = [
     _node("n1", "image_loader", 0, 0),
     _node("n2", "preprocess_resize", 1, 0, params={"width": 320, "height": 240}),
     _node("n3", "model_infer", 2, 0, params={"task": "detect", "model": "yolov8n"}),
-    _node("n4", "export_yolo", 3, 0, params={"format": "yolo_det", "output_dir": ""}),
+    _node("n4", "export_dataset", 3, 0, params={"format": "yolo_det", "output_dir": ""}),
 ]
 
 
@@ -74,6 +74,10 @@ class FakeCtrl(QObject):
         self.nodes = list(nodes)
         self.statuses: dict = {}
         self.params_overrides: dict = {}
+        self.successors: dict = {}
+
+    def successors_of(self, nid):
+        return list(self.successors.get(str(nid), []))
 
     def pipeline_nodes(self):
         return [dict(n, params=dict(n.get("params") or {})) for n in self.nodes]
@@ -102,6 +106,7 @@ class FakeApi:
     def __init__(self):
         self.calls: list = []
         self.fail_export = False
+        self.last_export_merge = None
         self.infer_status = "success"
         self.infer_message = ""
         self.infer_job = {
@@ -163,11 +168,44 @@ class FakeApi:
 
     def start_export_dataset_task(self, **kwargs):
         self.calls.append(("start_export_dataset_task", kwargs.get("branch_id")))
+        self.last_export_merge = kwargs.get("merge_branches")
         return {"id": 77, "status": "pending"}
 
     def start_export_paddleocr_task(self, **kwargs):
         self.calls.append(("start_export_paddleocr_task", kwargs.get("branch_id")))
+        self.last_export_merge = kwargs.get("merge_branches")
         return {"id": 78, "status": "pending"}
+
+    def create_job(self, project_id, job_type, dataset_path, params=None, name=""):
+        self.calls.append((
+            "create_job", job_type, dataset_path, dict(params or {}),
+        ))
+        return {
+            "id": 91, "name": name or f"{job_type}_1",
+            "job_type": job_type, "status": "pending",
+        }
+
+    def start_merge_task(self, project_id, **kwargs):
+        self.calls.append((
+            "start_merge_task", tuple(kwargs.get("dataset_paths") or []),
+            kwargs.get("output_dir"),
+        ))
+        return {"id": 88, "status": "pending"}
+
+    def get_merge_task(self, job_id):
+        self.calls.append(("get_merge_task", int(job_id)))
+        return {
+            "id": int(job_id),
+            "status": "success",
+            "progress": 1.0,
+            "message": "数据集合并完成",
+            "result": {
+                "output_dir": "C:/merged_ds",
+                "exported_images": 2,
+                "total_boxes": 3,
+            },
+            "logs": [],
+        }
 
     def get_export_task(self, job_id):
         self.calls.append(("get_export_task", int(job_id)))
@@ -214,7 +252,7 @@ def test_flow_plan() -> None:
 
     cross = BASE_NODES + [
         _node("x1", "preprocess_gray", 1, 0, branch="aug"),
-        _node("x2", "export_yolo", 3, 0, branch="aug"),
+        _node("x2", "export_dataset", 3, 0, branch="aug"),
         _node("n2b", "manual_label", 2, 1),
     ]
     check("下游节点不跨分支",
@@ -309,6 +347,239 @@ def test_tool_flow_view(app: QApplication) -> None:
     app.processEvents()
 
 
+def test_flow_relations(app: QApplication) -> None:
+    import frontend.tools_registry as tools_reg
+    from frontend.ui.common.tool_flow_view import (
+        ArrowItem,
+        FIRST_LEVEL_Y,
+        LEVEL_GAP,
+        PARALLEL_GAP,
+        ToolFlowView,
+    )
+
+    tools_reg._load_defaults()
+    nodes = [
+        _node("n1", "image_loader", 0, 0),
+        _node("n2", "manual_label", 1, 0),
+        _node("n3", "ocr_label", 1, 1),
+        _node("n4", "model_infer", 2, 0, params={"task": "detect"}),
+        _node("n5", "export_dataset", 3, 0),
+    ]
+    view = ToolFlowView()
+    view.set_pipeline({"schema_version": 2, "nodes": nodes})
+    expected = {
+        ("n1", "n2"), ("n1", "n3"), ("n2", "n4"), ("n3", "n4"), ("n4", "n5"),
+    }
+    check("旧流程无 links 时按层级兼容生成相邻关系",
+          set(view.links()) == expected, str(view.links()))
+
+    def arrow_count(v) -> int:
+        return len([
+            i for i in v._scene.items() if isinstance(i, ArrowItem)
+        ])
+
+    check("画布箭头数量与显式关系一致（含分组连线）",
+          arrow_count(view) == len(expected) + 1, str(arrow_count(view)))
+
+    # 拖拽并行节点：默认不再自动连接后续节点
+    ocr_node = view._nodes["n3"]
+    ocr_node.setPos(PARALLEL_GAP, FIRST_LEVEL_Y + LEVEL_GAP)
+    view._on_node_drag_finished(ocr_node)
+    check("拖拽节点后不再自动关联后续节点",
+          view.successors_of("n3") == []
+          and view.predecessors_of("n3") == ["n1"]
+          and ("n3", "n4") not in set(view.links())
+          and ("n2", "n4") in set(view.links()),
+          str(view.links()))
+    check("拖拽后画布箭头同步移除后续关系",
+          arrow_count(view) == 5, str(arrow_count(view)))
+
+    # 右键菜单：上一个节点 / 后一个节点（可清除、可勾选重选）
+    menu = view._build_tool_menu(ocr_node)
+    action_texts = [a.text() for a in menu.actions()]
+    prev_action = next(
+        (a for a in menu.actions() if a.text().startswith("上一个节点：")), None
+    )
+    next_action = next(
+        (a for a in menu.actions() if a.text().startswith("后一个节点：")), None
+    )
+    check("节点右键菜单包含上一个节点与后一个节点",
+          prev_action is not None and next_action is not None
+          and "加载图片" in prev_action.text()
+          and next_action.text().endswith("无"),
+          str(action_texts))
+    prev_actions = prev_action.menu().actions() if prev_action else []
+    next_actions = next_action.menu().actions() if next_action else []
+    check("关系子菜单支持清除与勾选重选",
+          any("清除已选" in a.text() for a in prev_actions)
+          and any(a.isCheckable() and a.text() == "加载图片" and a.isChecked()
+                  for a in prev_actions)
+          and any(a.isCheckable() and a.text() == "模型推理" and not a.isChecked()
+                  for a in next_actions),
+          f"{[a.text() for a in prev_actions]} / {[a.text() for a in next_actions]}")
+
+    # 删除 / 重选关系并同步面板与保存结构
+    events: list = []
+    view.pipeline_changed.connect(lambda: events.append("changed"))
+    changed_prev = view.set_predecessors("n3", [])
+    check("删除上一个节点关系后更新面板",
+          changed_prev is True
+          and view.predecessors_of("n3") == []
+          and ("n1", "n3") not in set(view.links())
+          and bool(events)
+          and arrow_count(view) == 4,
+          f"{view.links()} / {events} / {arrow_count(view)}")
+    events.clear()
+    changed_next = view.set_successors("n3", ["n4"])
+    check("重选后一个节点关系后更新面板",
+          changed_next is True
+          and view.successors_of("n3") == ["n4"]
+          and ("n3", "n4") in set(view.links())
+          and bool(events)
+          and arrow_count(view) == 5,
+          f"{view.links()} / {events} / {arrow_count(view)}")
+    view.set_predecessors("n3", ["n2"])
+    check("重选上一个节点关系生效",
+          view.predecessors_of("n3") == ["n2"]
+          and ("n2", "n3") in set(view.links()),
+          str(view.links()))
+
+    p_out = view.pipeline()
+    links_out = {(l["from"], l["to"]) for l in p_out.get("links", [])}
+    check("pipeline 序列化包含节点关系 links",
+          links_out == set(view.links()) and len(links_out) == 5,
+          str(p_out.get("links")))
+    view2 = ToolFlowView()
+    view2.set_pipeline(p_out)
+    check("重新加载 pipeline 保留节点关系",
+          set(view2.links()) == links_out
+          and view2.predecessors_of("n3") == ["n2"]
+          and view2.successors_of("n3") == ["n4"],
+          str(view2.links()))
+
+    # 并列添加默认继承前驱，不连接后续节点
+    view3 = ToolFlowView()
+    view3.set_pipeline({
+        "schema_version": 2,
+        "nodes": [
+            _node("a", "image_loader", 0, 0),
+            _node("b", "manual_label", 1, 0),
+            _node("c", "model_infer", 2, 0),
+        ],
+    })
+    new_node = view3._add_parallel_tool(view3._nodes["b"], "ocr_label")
+    check("并列添加节点不自动连接后续节点",
+          new_node is not None
+          and view3.predecessors_of(new_node.node_id) == ["a"]
+          and view3.successors_of(new_node.node_id) == []
+          and ("b", "c") in set(view3.links()),
+          str(view3.links()))
+
+    # 空白右键刷新界面：重新对齐节点、重绘连线并清除拖拽混乱
+    view_menu = view3._build_view_menu()
+    view_menu_texts = [a.text() for a in view_menu.actions()]
+    check("空白处右键菜单包含刷新界面",
+          any("刷新界面" in t for t in view_menu_texts),
+          str(view_menu_texts))
+    if new_node is not None:
+        half_gap = PARALLEL_GAP / 2.0
+        view3._nodes["b"].setPos(777, 666)
+        new_node.setPos(-333, 999)
+        view3._nodes["b"].setSelected(True)
+        view3.refresh_view()
+        check("刷新界面按连接关系整理串并行节点布局并清除选中",
+              abs(view3._nodes["b"].pos().x() + half_gap) < 1e-6
+              and abs(view3._nodes["b"].pos().y() - (FIRST_LEVEL_Y + LEVEL_GAP)) < 1e-6
+              and abs(new_node.pos().x() - half_gap) < 1e-6
+              and abs(new_node.pos().y() - (FIRST_LEVEL_Y + LEVEL_GAP)) < 1e-6
+              and abs(view3._nodes["c"].pos().x() - 0.0) < 1e-6
+              and abs(view3._nodes["c"].pos().y() - (FIRST_LEVEL_Y + 2 * LEVEL_GAP)) < 1e-6
+              and not view3._nodes["b"].isSelected(),
+              f"{view3._nodes['b'].pos()} / {new_node.pos()} / {view3._nodes['c'].pos()}")
+
+    # 菱形串并关系：A→B/C→D→E，即使原层级混乱也按连接重新分层
+    view5 = ToolFlowView()
+    view5.set_pipeline({
+        "schema_version": 2,
+        "nodes": [
+            _node("a", "image_loader", 0, 0),
+            _node("b", "manual_label", 0, 1),
+            _node("c", "ocr_label", 0, 2),
+            _node("d", "model_infer", 0, 3, params={"task": "detect"}),
+            _node("e", "export_dataset", 0, 4),
+        ],
+        "links": [
+            {"from": "a", "to": "b"},
+            {"from": "a", "to": "c"},
+            {"from": "b", "to": "d"},
+            {"from": "c", "to": "d"},
+            {"from": "d", "to": "e"},
+        ],
+    })
+    view5.refresh_view()
+    half_gap = PARALLEL_GAP / 2.0
+    layers_after = [
+        [n.node_id for n in level] for level in view5._level_nodes
+    ]
+    check("刷新界面按连接关系重建串并列层级",
+          layers_after == [["a"], ["b", "c"], ["d"], ["e"]],
+          str(layers_after))
+    check("刷新界面纵向串行分层、横向并列居中排布",
+          abs(view5._nodes["a"].pos().x() - 0.0) < 1e-6
+          and abs(view5._nodes["a"].pos().y() - FIRST_LEVEL_Y) < 1e-6
+          and abs(view5._nodes["b"].pos().x() + half_gap) < 1e-6
+          and abs(view5._nodes["c"].pos().x() - half_gap) < 1e-6
+          and abs(view5._nodes["b"].pos().y() - (FIRST_LEVEL_Y + LEVEL_GAP)) < 1e-6
+          and abs(view5._nodes["c"].pos().y() - (FIRST_LEVEL_Y + LEVEL_GAP)) < 1e-6
+          and abs(view5._nodes["d"].pos().y() - (FIRST_LEVEL_Y + 2 * LEVEL_GAP)) < 1e-6
+          and abs(view5._nodes["e"].pos().y() - (FIRST_LEVEL_Y + 3 * LEVEL_GAP)) < 1e-6,
+          f"{view5._nodes['a'].pos()} / {view5._nodes['b'].pos()} / "
+          f"{view5._nodes['c'].pos()} / {view5._nodes['d'].pos()} / "
+          f"{view5._nodes['e'].pos()}")
+    levels_pipe = {
+        n["id"]: (n["level"], n["order"]) for n in view5.pipeline()["nodes"]
+    }
+    check("刷新后的串并层级同步写入 pipeline",
+          levels_pipe == {
+              "a": (0, 0), "b": (1, 0), "c": (1, 1),
+              "d": (2, 0), "e": (3, 0),
+          },
+          str(levels_pipe))
+
+    # 分支间关系连线互不干扰，切分支/切回可保留
+    view4 = ToolFlowView()
+    view4.set_pipeline({
+        "schema_version": 2,
+        "branches": [
+            {"id": "default", "name": "默认分支", "labels": []},
+            {"id": "aug", "name": "增强分支", "labels": []},
+        ],
+        "nodes": [
+            _node("d1", "image_loader", 0, 0),
+            _node("d2", "manual_label", 1, 0),
+            _node("a1", "image_loader", 0, 0, branch="aug"),
+            _node("a2", "manual_label", 1, 0, branch="aug"),
+        ],
+        "links": [
+            {"from": "d1", "to": "d2"},
+            {"from": "a1", "to": "a2"},
+        ],
+    })
+    default_links = set(view4.links())
+    view4.set_active_branch("aug", emit=False)
+    aug_links = set(view4.links())
+    view4.set_active_branch("default", emit=False)
+    p_branch = view4.pipeline()
+    all_links = {(l["from"], l["to"]) for l in p_branch.get("links", [])}
+    check("分支切换保留各自节点关系并合并保存",
+          default_links == {("d1", "d2")}
+          and aug_links == {("a1", "a2")}
+          and set(view4.links()) == {("d1", "d2")}
+          and all_links == {("d1", "d2"), ("a1", "a2")},
+          f"{default_links} / {aug_links} / {all_links}")
+    app.processEvents()
+
+
 def test_flow_workspace(app: QApplication) -> None:
     import frontend.tools_registry as tools_reg
     import frontend.ui.parts.flow_workspace as fw
@@ -396,7 +667,7 @@ def test_flow_workspace(app: QApplication) -> None:
               and "导出磁盘已满" in ctrl.statuses["n4"][1]
               and ctrl.get_node_status("n5") == "stale"
               and "未执行" in ctrl.statuses["n5"][1]
-              and any("流程执行失败于节点「生成数据集」" in m for m in messages),
+              and any("流程执行失败于节点「导出数据集」" in m for m in messages),
               f"{ctrl.statuses} / {messages}")
         fake_api.fail_export = False
 
@@ -404,7 +675,7 @@ def test_flow_workspace(app: QApplication) -> None:
         cross_nodes = BASE_NODES + [
             _node("n5", "manual_label", 4, 0),
             _node("x1", "preprocess_gray", 1, 0, branch="aug"),
-            _node("x2", "export_yolo", 3, 0, branch="aug"),
+            _node("x2", "export_dataset", 3, 0, branch="aug"),
         ]
         ctrl.nodes = cross_nodes
         ctrl.statuses.clear()
@@ -455,6 +726,92 @@ def test_flow_workspace(app: QApplication) -> None:
               any(c[0] == "start_export_dataset_task" for c in fake_api.calls)
               and ctrl.get_node_status("n4") == "success",
               f"{fake_api.calls} / {ctrl.statuses}")
+
+        # 统一导出工具：PaddleOCR 格式路由到 paddleocr 导出任务
+        ocr_nodes = [
+            _node("e1", "export_dataset", 0, 0,
+                  params={"format": "paddleocr_rec", "merge_branches": True}),
+        ]
+        ctrl.nodes = ocr_nodes
+        fake_api.calls.clear()
+        ctrl.statuses.clear()
+        ok_ocr_exp = ws.run_flow(ocr_nodes, mode="single", target_node_id="e1")
+        check("统一导出工具按格式路由 PaddleOCR 导出任务",
+              ok_ocr_exp is True
+              and [c[0] for c in fake_api.calls]
+              == ["start_export_paddleocr_task", "get_export_task"]
+              and ctrl.get_node_status("e1") == "success"
+              and fake_api.last_export_merge is True,
+              f"{fake_api.calls} / {ctrl.statuses} / {fake_api.last_export_merge}")
+
+        # 统一训练工具：执行即提交训练池任务（YOLO / PaddleOCR 映射）
+        train_nodes = [
+            _node("t1", "model_train", 0, 0, params={
+                "framework": "paddleocr", "model": "PP-OCRv5",
+                "epochs": 3, "batch": 4, "dataset_path": "C:/fake_ds",
+                "mock": True,
+            }),
+        ]
+        ctrl.nodes = train_nodes
+        fake_api.calls.clear()
+        ctrl.statuses.clear()
+        ok_train = ws.run_flow(train_nodes, mode="single", target_node_id="t1")
+        train_call = next(
+            (c for c in fake_api.calls if c[0] == "create_job"), None
+        )
+        check("统一训练工具按框架提交任务到训练池",
+              ok_train is True
+              and train_call is not None
+              and train_call[1] == "train_paddleocr"
+              and train_call[2] == "C:/fake_ds"
+              and ctrl.get_node_status("t1") == "success"
+              and "已加入训练池" in ctrl.statuses["t1"][1],
+              f"{fake_api.calls} / {ctrl.statuses}")
+
+        # 未配置数据集时执行训练节点失败并提示
+        train_no_ds = [
+            _node("t2", "model_train", 0, 0, params={"framework": "yolo"}),
+        ]
+        ctrl.nodes = train_no_ds
+        ctrl.statuses.clear()
+        ok_train_fail = ws.run_flow(train_no_ds, mode="single", target_node_id="t2")
+        check("训练节点缺少数据集时失败并给出提示",
+              ok_train_fail is False
+              and ctrl.get_node_status("t2") == "failed"
+              and "数据集" in ctrl.statuses["t2"][1],
+              str(ctrl.statuses))
+
+        # 数据集合并节点：执行后台合并，并把结果目录自动绑定到后继训练节点
+        merge_nodes = [
+            _node("m1", "merge_dataset", 0, 0, params={
+                "dataset_paths": ["C:/ds1", "C:/ds2"],
+                "output_dir": "C:/merge_out",
+            }),
+            _node("ty", "model_train", 1, 0, params={
+                "framework": "yolo", "dataset_path": "",
+            }),
+        ]
+        ctrl.nodes = merge_nodes
+        ctrl.successors = {"m1": ["ty"]}
+        fake_api.calls.clear()
+        ctrl.statuses.clear()
+        ok_merge = ws.run_flow(merge_nodes)
+        create_call = next(
+            (c for c in fake_api.calls if c[0] == "create_job"), None
+        )
+        check("合并节点执行并把合并结果目录绑定到后继训练节点",
+              ok_merge is True
+              and [c[0] for c in fake_api.calls]
+              == ["start_merge_task", "get_merge_task", "create_job"]
+              and ctrl.get_node_status("m1") == "success"
+              and "合并完成" in ctrl.statuses["m1"][1]
+              and create_call is not None
+              and create_call[1] == "train_yolo"
+              and create_call[2] == "C:/merged_ds"
+              and ctrl.get_node_status("ty") == "success"
+              and "已加入训练池" in ctrl.statuses["ty"][1],
+              f"{fake_api.calls} / {ctrl.statuses}")
+        ctrl.successors = {}
     finally:
         fw.get_api_client = old_get_api
         if ws is not None:
@@ -466,6 +823,7 @@ def main() -> int:
     app = QApplication.instance() or QApplication([])
     test_flow_plan()
     test_tool_flow_view(app)
+    test_flow_relations(app)
     test_flow_workspace(app)
     print(f"结果: {PASS} PASS / {FAIL} FAIL")
     return 1 if FAIL else 0

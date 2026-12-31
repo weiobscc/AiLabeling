@@ -69,6 +69,11 @@ _STATUS_COLORS = {
     "failed": "#DC2626",
     "cancelled": "#94A3B8",
 }
+_JOB_TYPE_LABELS = {
+    "train_yolo": "YOLO 训练",
+    "train_paddleocr": "PaddleOCR 训练",
+}
+_DEFAULT_MODEL = {"yolo": "yolov8n", "paddleocr": "PP-OCRv5"}
 
 
 class TrainPage(QWidget):
@@ -79,11 +84,13 @@ class TrainPage(QWidget):
         self.ws = ws
         self.session = ws.session
         self._node_id = ""
-        self._tool_id = "train_yolo"
+        self._tool_id = "model_train"
         self._meta: dict = {}
         self._form: Optional[SchemaFormWidget] = None
         self._jobs_cache: list = []
         self._selected_job_id: Optional[int] = None
+        self._preferred_dataset_path = ""
+        self._loading_node = False
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
@@ -108,7 +115,7 @@ class TrainPage(QWidget):
         head.addWidget(icon_lbl)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        self.title = QLabel("训练工具")
+        self.title = QLabel("模型训练")
         self.title.setStyleSheet("font-size: 17px; font-weight: 700; color: #0F172A;")
         title_box.addWidget(self.title)
         subtitle = QLabel("选择标注数据集并配置超参数，加入训练池后由后端顺序执行")
@@ -260,22 +267,109 @@ class TrainPage(QWidget):
             " 'Courier New', monospace; font-size: 12px; padding: 8px; }"
         )
         root.addWidget(self.log_view)
+        self.dataset_combo.currentIndexChanged.connect(self._on_dataset_changed)
+        self.chk_mock.toggled.connect(self._on_mock_changed)
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _normalize_framework(value) -> str:
+        fw = str(value or "yolo").strip().lower()
+        return "paddleocr" if fw == "paddleocr" else "yolo"
+
+    @classmethod
+    def _model_for_framework(cls, framework: str, model) -> str:
+        fw = cls._normalize_framework(framework)
+        name = str(model or "").strip()
+        if fw == "paddleocr":
+            return name if name.upper().startswith("PP-OCR") else _DEFAULT_MODEL[fw]
+        return name if name.startswith("yolov") else _DEFAULT_MODEL[fw]
+
+    @staticmethod
+    def _job_type_for_framework(framework: str) -> str:
+        return "train_paddleocr" if framework == "paddleocr" else "train_yolo"
+
+    def _current_form_values(self) -> dict:
+        if self._form is not None:
+            return dict(self._form.values())
+        meta = self._meta or {}
+        return {
+            str(p.get("key")): p.get("default")
+            for p in (meta.get("params") or [])
+            if p.get("key")
+        }
+
+    def _sync_active_node_params(self, values: Optional[dict] = None) -> None:
+        if self._loading_node:
+            return
+        data = dict(values if values is not None else self._current_form_values())
+        framework = self._normalize_framework(data.get("framework"))
+        data["framework"] = framework
+        data["model"] = self._model_for_framework(framework, data.get("model"))
+        data["dataset_path"] = self.dataset_combo.currentData() or ""
+        data["mock"] = bool(self.chk_mock.isChecked())
+        data["job_type"] = self._job_type_for_framework(framework)
+        self.ws.update_active_node_params(data)
+
+    def _update_framework_visibility(self, framework: str) -> None:
+        if self._form is None:
+            return
+        self._form.set_field_visible("imgsz", framework != "paddleocr")
+
+    def _on_form_changed(self, values: dict) -> None:
+        if self._loading_node:
+            return
+        data = dict(values or {})
+        framework = self._normalize_framework(data.get("framework"))
+        model = self._model_for_framework(framework, data.get("model"))
+        if self._form is not None and data.get("model") != model:
+            self._form.set_value("model", model)
+        data["framework"] = framework
+        data["model"] = model
+        self._update_framework_visibility(framework)
+        self._sync_active_node_params(data)
+
+    def _on_dataset_changed(self, *_args) -> None:
+        if self._loading_node:
+            return
+        self._preferred_dataset_path = self.dataset_combo.currentData() or ""
+        self._sync_active_node_params()
+
+    def _on_mock_changed(self, *_args) -> None:
+        if self._loading_node:
+            return
+        self._sync_active_node_params()
+
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
         self._node_id = node_id
         self._tool_id = tool_id
         self._meta = meta
-        self.title.setText(f"训练工具 · {meta.get('name', tool_id)}")
-        self.desc_label.setText(meta.get("description", ""))
-        if self._form is not None:
-            self._form.setParent(None)
-            self._form.deleteLater()
-        self._form = SchemaFormWidget(meta.get("params", []), params, self.form_host)
-        self._form.params_changed.connect(
-            lambda values: self.ws.update_active_node_params(values)
-        )
-        self.form_lay.addWidget(self._form)
+        self._preferred_dataset_path = str(params.get("dataset_path") or "")
+        self._loading_node = True
+        try:
+            self.title.setText(f"{meta.get('name', '模型训练')}")
+            self.desc_label.setText(meta.get("description", ""))
+            if self._form is not None:
+                self._form.setParent(None)
+                self._form.deleteLater()
+            self._form = SchemaFormWidget(meta.get("params", []), params, self.form_host)
+            self._form.params_changed.connect(self._on_form_changed)
+            self.form_lay.addWidget(self._form)
+            self.chk_mock.setChecked(bool(params.get("mock", False)))
+            framework = self._normalize_framework(params.get("framework"))
+            self._update_framework_visibility(framework)
+            self._select_preferred_dataset()
+        finally:
+            self._loading_node = False
+
+    def _select_preferred_dataset(self) -> None:
+        target = self._preferred_dataset_path
+        if not target:
+            return
+        idx = self.dataset_combo.findData(target)
+        if idx < 0:
+            self.dataset_combo.addItem(f"[外部] {target}", target)
+            idx = self.dataset_combo.count() - 1
+        self.dataset_combo.setCurrentIndex(idx)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -293,7 +387,7 @@ class TrainPage(QWidget):
     def refresh_datasets(self) -> None:
         if not self.session.project_id:
             return
-        current = self.dataset_combo.currentData()
+        current = self._preferred_dataset_path or self.dataset_combo.currentData()
         try:
             datasets = get_api_client().list_datasets(self.session.project_id)
         except Exception:  # noqa: BLE001
@@ -303,7 +397,7 @@ class TrainPage(QWidget):
         for ds in datasets:
             label = f"{ds.get('name')} [{ds.get('task_type') or '?'}] · {ds.get('images', 0)} 图"
             self.dataset_combo.addItem(label, ds.get("path", ""))
-        # 保留手动选择的外部路径
+        # 保留手动选择的外部路径 / 当前节点已保存的数据集路径
         if current and self.dataset_combo.findData(current) < 0:
             self.dataset_combo.addItem(f"[外部] {current}", current)
             self.dataset_combo.setCurrentIndex(self.dataset_combo.count() - 1)
@@ -336,7 +430,8 @@ class TrainPage(QWidget):
             self.jobs_table.setRowCount(len(self._jobs_cache))
             for row, job in enumerate(self._jobs_cache):
                 status = str(job.get("status", ""))
-                type_text = str(job.get("job_type", ""))
+                raw_type = str(job.get("job_type", ""))
+                type_text = _JOB_TYPE_LABELS.get(raw_type, raw_type)
                 if job.get("mock"):
                     type_text += " (Mock)"
                 values = [
@@ -424,20 +519,29 @@ class TrainPage(QWidget):
             return
         dataset_path = self.dataset_combo.currentData() or ""
         if not dataset_path:
-            self.ws.message("请先选择训练数据集（可先通过导出工具生成）", 3000)
+            self.ws.message("请先选择训练数据集（可先通过导出数据集工具生成）", 3000)
             return
-        params = dict(self._form.values() if self._form is not None else {})
+        values = self._current_form_values()
+        framework = self._normalize_framework(values.get("framework"))
+        model = self._model_for_framework(framework, values.get("model"))
+        if self._form is not None and values.get("model") != model:
+            self._form.set_value("model", model)
+        values["framework"] = framework
+        values["model"] = model
+        job_type = self._job_type_for_framework(framework)
+        params = dict(values)
         if self.chk_mock.isChecked():
             params["mock"] = True
             params.setdefault("mock_steps", 12)
             params.setdefault("mock_interval", 0.25)
         else:
             params["mock"] = False
-        self.ws.update_active_node_params(params)
+        self._preferred_dataset_path = dataset_path
+        self._sync_active_node_params({**values, "dataset_path": dataset_path})
         try:
             job = get_api_client().create_job(
                 self.session.project_id,
-                self._tool_id,
+                job_type,
                 dataset_path,
                 params=params,
                 name=self.name_edit.text().strip(),

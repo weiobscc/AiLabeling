@@ -254,6 +254,54 @@ def main() -> int:
                 status_text = page.jobs_table.item(target_row, 4).text()
                 check("训练页状态列显示中文状态", status_text == "已完成", status_text)
                 check("终态任务取消按钮不可用", not page.btn_cancel.isEnabled())
+
+            # 统一模型训练工具：选择框架后加入训练池（PaddleOCR 映射）
+            import frontend.tools_registry as tools_reg
+
+            tools_reg._load_defaults()
+            check("工具注册表提供统一导出/训练工具",
+                  "export_dataset" in tools_reg.TOOL_REGISTRY
+                  and "model_train" in tools_reg.TOOL_REGISTRY
+                  and all(t not in tools_reg.TOOL_REGISTRY for t in (
+                      "export_yolo", "export_paddleocr",
+                      "train_yolo", "train_paddleocr")),
+                  str(sorted(tools_reg.TOOL_REGISTRY.keys())))
+            train_meta = tools_reg.TOOL_REGISTRY["model_train"]
+            page.set_node(
+                "train_node", "model_train", train_meta,
+                tools_reg.default_params("model_train"),
+            )
+            page.dataset_combo.addItem("[外部] 测试数据集", dataset_dir)
+            page.dataset_combo.setCurrentIndex(page.dataset_combo.count() - 1)
+            fw_widget = page._form._widgets.get("framework")
+            if fw_widget is not None:
+                fw_idx = fw_widget.findData("paddleocr")
+                if fw_idx >= 0:
+                    fw_widget.setCurrentIndex(fw_idx)
+            app.processEvents()
+            values = page._form.values()
+            check("切换训练框架后模型自动匹配 PaddleOCR",
+                  values.get("framework") == "paddleocr"
+                  and str(values.get("model", "")).startswith("PP-OCR"),
+                  str(values))
+            page.chk_mock.setChecked(True)
+            page.name_edit.setText("ui_paddle_mock")
+            page.enqueue_job()
+            app.processEvents()
+            jobs = client.get(f"/api/projects/{pid}/jobs").json()
+            uni_job = next(
+                (j for j in jobs if j.get("name") == "ui_paddle_mock"), None
+            )
+            check("统一训练工具按框架加入训练池为 PaddleOCR 任务",
+                  uni_job is not None
+                  and uni_job.get("job_type") == "train_paddleocr"
+                  and uni_job.get("mock") is True,
+                  str(uni_job))
+            if uni_job is not None:
+                try:
+                    client.post(f"/api/jobs/{uni_job['id']}/cancel")
+                except Exception:
+                    pass
             page.deleteLater()
             app.processEvents()
         finally:

@@ -47,6 +47,7 @@ class SchemaFormWidget(QWidget):
         self._schema: List[Dict[str, Any]] = list(schema or [])
         self._values: Dict[str, Any] = dict(values or {})
         self._widgets: Dict[str, QWidget] = {}
+        self._labels: Dict[str, QLabel] = {}
         self._loading = False
         self.setStyleSheet(_STYLE)
         self._build()
@@ -73,6 +74,7 @@ class SchemaFormWidget(QWidget):
             self._widgets[key] = w
             label = QLabel(str(spec.get("label") or key))
             label.setStyleSheet("font-size: 12px; color: #475569; background: transparent;")
+            self._labels[key] = label
             layout.addRow(label, w)
             self._apply_value(key, spec)
 
@@ -166,6 +168,24 @@ class SchemaFormWidget(QWidget):
             key = spec.get("key")
             if key in self._widgets:
                 self._apply_value(key, spec)
+
+    def set_value(self, key: str, value: Any) -> None:
+        """只更新单个字段的显示值（不发射 params_changed）。"""
+        spec = next(
+            (s for s in self._schema if s.get("key") == key), None
+        )
+        if spec is None or key not in self._widgets:
+            return
+        self._values[key] = value
+        self._apply_value(key, spec)
+
+    def set_field_visible(self, key: str, visible: bool) -> None:
+        widget = self._widgets.get(key)
+        if widget is not None:
+            widget.setVisible(bool(visible))
+        label = self._labels.get(key)
+        if label is not None:
+            label.setVisible(bool(visible))
 
     def values(self) -> Dict[str, Any]:
         result: Dict[str, Any] = {}

@@ -262,6 +262,7 @@ class ApiClient:
         sample_ids: Optional[List[int]] = None,
         branch_id: str = "default",
         image_source: str = "original",
+        engine: str = "mock",
     ) -> list:
         return self._post("/api/detection/run", {
             "tool_id": tool_id,
@@ -273,6 +274,7 @@ class ApiClient:
             "sample_ids": sample_ids or [],
             "branch_id": branch_id,
             "image_source": image_source,
+            "engine": engine,
         })
 
     def clear_detection(
@@ -302,6 +304,7 @@ class ApiClient:
         image_source: str = "original",
         name: str = "",
         mock_interval: float = 0.0,
+        engine: str = "mock",
     ) -> dict:
         return self._post("/api/detection/tasks", {
             "project_id": project_id,
@@ -316,7 +319,11 @@ class ApiClient:
             "image_source": image_source,
             "name": name,
             "mock_interval": mock_interval,
+            "engine": engine,
         })
+
+    def list_inference_engines(self) -> dict:
+        return self._get("/api/detection/engines")
 
     def get_inference_task(self, job_id: int) -> dict:
         return self._get(f"/api/detection/tasks/{job_id}")
@@ -342,12 +349,14 @@ class ApiClient:
         model: str = "sam2_tiny",
         points: Optional[List[List[float]]] = None,
         box: Optional[List[float]] = None,
+        engine: str = "auto",
     ) -> dict:
         return self._post("/api/sam/segment", {
             "sample_id": sample_id,
             "model": model,
             "points": points or [],
             "box": box,
+            "engine": engine,
         })
 
     # ================================================================== #
@@ -440,6 +449,7 @@ class ApiClient:
     def preview_export(
         self, project_id: int, include_auto: bool = False, format: str = "yolo_det",
         branch_id: str = "default", image_source: str = "original",
+        merge_branches: bool = False,
     ) -> dict:
         return self._get(
             f"/api/export/preview/{project_id}",
@@ -447,6 +457,7 @@ class ApiClient:
             format=format,
             branch_id=branch_id,
             image_source=image_source,
+            merge_branches=merge_branches,
         )
 
     def export_dataset(
@@ -462,6 +473,7 @@ class ApiClient:
         seed: int = 42,
         generate_configs: bool = False,
         branch_id: str = "default",
+        merge_branches: bool = False,
     ) -> dict:
         return self._post("/api/export/dataset", {
             "project_id": project_id,
@@ -475,6 +487,7 @@ class ApiClient:
             "seed": seed,
             "generate_configs": generate_configs,
             "branch_id": branch_id,
+            "merge_branches": merge_branches,
         })
 
     def export_yolo(
@@ -490,6 +503,7 @@ class ApiClient:
         seed: int = 42,
         generate_configs: bool = False,
         branch_id: str = "default",
+        merge_branches: bool = False,
     ) -> dict:
         return self.export_dataset(
             project_id=project_id,
@@ -503,6 +517,7 @@ class ApiClient:
             seed=seed,
             generate_configs=generate_configs,
             branch_id=branch_id,
+            merge_branches=merge_branches,
         )
 
     def export_paddleocr(
@@ -514,6 +529,7 @@ class ApiClient:
         copy_images: bool = True,
         branch_id: str = "default",
         image_source: str = "original",
+        merge_branches: bool = False,
     ) -> dict:
         return self._post("/api/export/paddleocr", {
             "project_id": project_id,
@@ -523,6 +539,7 @@ class ApiClient:
             "copy_images": copy_images,
             "branch_id": branch_id,
             "image_source": image_source,
+            "merge_branches": merge_branches,
         })
 
     def list_datasets(self, project_id: int) -> list:
@@ -544,6 +561,7 @@ class ApiClient:
         seed: int = 42,
         generate_configs: bool = False,
         branch_id: str = "default",
+        merge_branches: bool = False,
     ) -> dict:
         return self._post("/api/export/dataset/tasks", {
             "project_id": project_id,
@@ -557,6 +575,7 @@ class ApiClient:
             "seed": seed,
             "generate_configs": generate_configs,
             "branch_id": branch_id,
+            "merge_branches": merge_branches,
         })
 
     def start_export_paddleocr_task(
@@ -568,6 +587,7 @@ class ApiClient:
         copy_images: bool = True,
         branch_id: str = "default",
         image_source: str = "original",
+        merge_branches: bool = False,
     ) -> dict:
         return self._post("/api/export/paddleocr/tasks", {
             "project_id": project_id,
@@ -577,6 +597,7 @@ class ApiClient:
             "copy_images": copy_images,
             "branch_id": branch_id,
             "image_source": image_source,
+            "merge_branches": merge_branches,
         })
 
     def get_export_task(self, job_id: int) -> dict:
@@ -588,6 +609,48 @@ class ApiClient:
     def list_export_tasks(self, project_id: int, limit: int = 20) -> list:
         return self._get(
             f"/api/export/projects/{project_id}/export-tasks", limit=limit
+        )
+
+    # ------------------------------------------------------------------ #
+    # 后台数据集合并任务（非阻塞 + 进度 + 取消）
+    # ------------------------------------------------------------------ #
+    def start_merge_task(
+        self,
+        project_id: int,
+        dataset_paths: list,
+        output_dir: str = "",
+        copy_images: bool = True,
+        class_strategy: str = "union",
+        conflict_policy: str = "rename",
+        split_policy: str = "keep",
+        val_ratio: float = 0.2,
+        test_ratio: float = 0.0,
+        seed: int = 42,
+        mock_interval: float = 0.0,
+    ) -> dict:
+        return self._post("/api/merge/tasks", {
+            "project_id": project_id,
+            "dataset_paths": list(dataset_paths or []),
+            "output_dir": output_dir,
+            "copy_images": copy_images,
+            "class_strategy": class_strategy,
+            "conflict_policy": conflict_policy,
+            "split_policy": split_policy,
+            "val_ratio": val_ratio,
+            "test_ratio": test_ratio,
+            "seed": seed,
+            "mock_interval": mock_interval,
+        })
+
+    def get_merge_task(self, job_id: int) -> dict:
+        return self._get(f"/api/merge/tasks/{job_id}")
+
+    def cancel_merge_task(self, job_id: int) -> dict:
+        return self._post(f"/api/merge/tasks/{job_id}/cancel")
+
+    def list_merge_tasks(self, project_id: int, limit: int = 20) -> list:
+        return self._get(
+            f"/api/merge/projects/{project_id}/merge-tasks", limit=limit
         )
 
     def import_dataset(

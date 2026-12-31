@@ -315,9 +315,9 @@ def main() -> int:
         p = r.json()
         tool_ids = [n["tool_id"] for n in p.get("pipeline", {}).get("nodes", [])]
         export_node = next((n for n in p.get("pipeline", {}).get("nodes", [])
-                            if n["tool_id"] == "export_yolo"), {})
+                            if n["tool_id"] == "export_dataset"), {})
         check("检测模板带出流程与导出格式",
-              tool_ids == ["image_loader", "manual_label", "export_yolo"]
+              tool_ids == ["image_loader", "manual_label", "export_dataset"]
               and export_node.get("params", {}).get("format") == "yolo_det"
               and p.get("task_type") == "yolo_detect"
               and p.get("settings", {}).get("template") == "yolo_detect",
@@ -326,7 +326,7 @@ def main() -> int:
         r = create("tpl_seg", template="yolo_seg")
         p = r.json()
         export_node = next((n for n in p.get("pipeline", {}).get("nodes", [])
-                            if n["tool_id"] == "export_yolo"), {})
+                            if n["tool_id"] == "export_dataset"), {})
         check("分割模板导出格式为 yolo_seg",
               export_node.get("params", {}).get("format") == "yolo_seg", str(export_node))
 
@@ -335,7 +335,7 @@ def main() -> int:
         tool_ids = [n["tool_id"] for n in p.get("pipeline", {}).get("nodes", [])]
         check("OCR 模板任务类型与流程正确",
               p.get("task_type") == "paddleocr_det"
-              and tool_ids == ["image_loader", "ocr_label", "export_paddleocr"],
+              and tool_ids == ["image_loader", "ocr_label", "export_dataset"],
               f"{p.get('task_type')} / {tool_ids}")
 
         r = create("tpl_cls", template="yolo_cls")

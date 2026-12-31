@@ -91,7 +91,7 @@ def main() -> int:
                  "params": {"width": 160, "height": 120, "keep_ratio": False},
                  "level": 1},
                 {"id": "n3", "tool_id": "manual_label", "params": {}, "level": 2},
-                {"id": "n4", "tool_id": "export_yolo",
+                {"id": "n4", "tool_id": "export_dataset",
                  "params": {"format": "yolo_det"}, "level": 3},
             ],
         }
@@ -501,6 +501,24 @@ def main() -> int:
               wait_until(lambda: "正在统计" not in page.preview_label.text())
               and "图片源：原图" in page.preview_label.text(),
               page.preview_label.text())
+        exp_meta = tools_reg.TOOL_REGISTRY["export_dataset"]
+        ocr_params = tools_reg.default_params("export_dataset")
+        ocr_params["format"] = "paddleocr_rec"
+        page.set_node("n4", "export_dataset", exp_meta, ocr_params)
+        check("统一导出页支持 PaddleOCR 格式并隐藏划分设置",
+              page._is_ocr() and page._mode() == "rec"
+              and page.split_options.isHidden()
+              and "PaddleOCR 识别 rec" in page.title.text()
+              and page._format_folder() == "paddleocr_rec",
+              f"{page._format()} / {page.title.text()}")
+        merge_params = tools_reg.default_params("export_dataset")
+        merge_params.update({"format": "yolo_det", "merge_branches": True})
+        page.set_node("n4", "export_dataset", exp_meta, merge_params)
+        check("导出页勾选合并分支参数并写入导出设置",
+              page.chk_merge_branches.isChecked()
+              and page._collect_params().get("merge_branches") is True
+              and page._target_dir() == os.path.join(page._current_dir(), "yolo_det"),
+              f"{page._collect_params()} / {page._target_dir()}")
         page._task_timer.stop()
         page.deleteLater()
 

@@ -127,8 +127,24 @@ class DetectPage(AnnotationWorkbench):
             bar.addWidget(self._field_label("模型：", _lbl))
             self.model_combo = QComboBox()
             self.model_combo.setMinimumWidth(120)
+            self.model_combo.setEditable(True)
+            self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            self.model_combo.setToolTip(
+                "可选择预训练模型，或直接输入 backend/model_zoo/yolo/ 下的本地权重文件名/路径"
+            )
             self._populate_models(self._task_key())
             bar.addWidget(self.model_combo)
+
+            bar.addWidget(self._field_label("引擎：", _lbl))
+            self.engine_combo = QComboBox()
+            self.engine_combo.setMinimumWidth(130)
+            self.engine_combo.addItem("自动（真实优先）", "auto")
+            self.engine_combo.addItem("Mock（演示）", "mock")
+            self.engine_combo.setToolTip(
+                "自动：YOLO/PaddleOCR 环境与权重可用时使用真实模型，否则提示并回退 Mock；"
+                "Mock：强制演示输出"
+            )
+            bar.addWidget(self.engine_combo)
 
             bar.addWidget(self._field_label("置信度：", _lbl))
             self.conf_spin = QDoubleSpinBox()
@@ -185,7 +201,7 @@ class DetectPage(AnnotationWorkbench):
 
             status_row = QHBoxLayout()
             status_row.setSpacing(8)
-            self.task_status_label = QLabel("就绪（Mock 引擎 · 非阻塞任务）")
+            self.task_status_label = QLabel("就绪（引擎自动：真实优先，缺失回退 Mock）")
             self.task_status_label.setStyleSheet("font-size: 12px; color: #475569;")
             status_row.addWidget(self.task_status_label, 1)
             self.task_progress = QProgressBar()
@@ -212,6 +228,8 @@ class DetectPage(AnnotationWorkbench):
 
         self.task_combo.currentIndexChanged.connect(self._on_task_changed)
         self.model_combo.currentIndexChanged.connect(self._on_param_changed)
+        self.model_combo.editTextChanged.connect(self._on_param_changed)
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         self.conf_spin.valueChanged.connect(self._on_param_changed)
         self.iou_spin.valueChanged.connect(self._on_param_changed)
         self.chk_pre.toggled.connect(self._on_param_changed)
@@ -292,6 +310,26 @@ class DetectPage(AnnotationWorkbench):
             return str(data)
         return self.model_combo.currentText().strip() or "yolov8n"
 
+    def _engine_key(self) -> str:
+        data = self.engine_combo.currentData()
+        return str(data) if data else "auto"
+
+    def _engine_label(self, key: str = "") -> str:
+        val = key or self._engine_key()
+        if val == "mock":
+            return "Mock（演示）"
+        if val == "yolo":
+            return "YOLO"
+        if val == "paddleocr":
+            return "PaddleOCR"
+        return "自动（真实优先）"
+
+    def _on_engine_changed(self, *_args) -> None:
+        if self._loading_node:
+            return
+        self._update_title()
+        self._on_param_changed()
+
     def _conf(self) -> float:
         return float(self.conf_spin.value())
 
@@ -315,7 +353,13 @@ class DetectPage(AnnotationWorkbench):
 
     def _update_title(self) -> None:
         name = self._meta.get("name", "模型推理")
-        self.title.setText(f"{name} · {self._task_label()}（Mock 引擎 · 数据流演示）")
+        self.title.setText(
+            f"{name} · {self._task_label()} · 引擎：{self._engine_label()}"
+        )
+        self.title.setToolTip(
+            "统一模型推理预标注：自动模式优先真实 YOLO / PaddleOCR，"
+            "环境或权重缺失时给出提示并回退 Mock；Mock 模式强制演示输出"
+        )
 
     def _on_task_changed(self, *_args) -> None:
         if self._loading_node:
@@ -334,6 +378,7 @@ class DetectPage(AnnotationWorkbench):
         values = {
             "task": self._task_key(),
             "model": self._model_name(),
+            "engine": self._engine_key(),
             "conf": self._conf(),
             "iou": self._iou(),
             "image_source": self._image_source(),
@@ -359,6 +404,12 @@ class DetectPage(AnnotationWorkbench):
                 m_idx = self.model_combo.findData(model)
                 if m_idx >= 0:
                     self.model_combo.setCurrentIndex(m_idx)
+                else:
+                    self.model_combo.setCurrentText(model)
+            engine = str(params.get("engine") or "auto")
+            e_idx = self.engine_combo.findData(engine)
+            if e_idx >= 0:
+                self.engine_combo.setCurrentIndex(e_idx)
             if "conf" in params:
                 self.conf_spin.setValue(float(params.get("conf") or 0.45))
             if "iou" in params:
@@ -368,7 +419,7 @@ class DetectPage(AnnotationWorkbench):
             )
             if self._task_id is None:
                 self.task_progress.setVisible(False)
-                self._set_status("就绪（Mock 引擎 · 非阻塞任务）")
+                self._set_status("就绪（引擎自动：真实优先，缺失回退 Mock）")
             self._update_title()
         finally:
             self._loading_node = False
@@ -415,6 +466,24 @@ class DetectPage(AnnotationWorkbench):
             "total_results": total_results,
         }
 
+    def _task_engine_display(self, job: dict) -> tuple:
+        res = job.get("result") or {}
+        actual = str(res.get("engine") or "")
+        requested = str(res.get("requested_engine") or self._engine_key())
+        fallback = str(res.get("fallback_reason") or "")
+        if actual == "mock":
+            label = "Mock"
+        elif actual == "yolo":
+            label = "YOLO"
+        elif actual == "paddleocr":
+            label = "PaddleOCR"
+        elif requested == "mock":
+            label = "Mock"
+        else:
+            label = "自动"
+        note = "Mock 回退" if fallback else label
+        return note, fallback
+
     def _start_task(self, sample_ids: list) -> None:
         if self._task_id is not None:
             self.ws.message("已有推理任务正在运行，请等待完成或先停止", 2500)
@@ -430,6 +499,7 @@ class DetectPage(AnnotationWorkbench):
             self.session.flush_pending()
         except Exception:  # noqa: BLE001
             pass
+        requested_engine = self._engine_key()
         try:
             job = get_api_client().start_inference_task(
                 project_id=int(project_id),
@@ -443,6 +513,7 @@ class DetectPage(AnnotationWorkbench):
                 branch_id=self._branch_id(),
                 image_source=self._image_source(),
                 mock_interval=float(self._mock_interval or 0.0),
+                engine=requested_engine,
             )
         except Exception as exc:  # noqa: BLE001
             self.ws.message(f"启动推理任务失败：{exc}", 4000)
@@ -451,8 +522,11 @@ class DetectPage(AnnotationWorkbench):
         self._task_sample_ids = list(sample_ids)
         self.task_progress.setValue(0)
         self.task_progress.setVisible(True)
+        start_tag = "Mock" if requested_engine == "mock" else "自动"
+        self.task_status_label.setToolTip("")
         self._set_status(
-            f"已提交推理任务 #{self._task_id}（Mock 引擎）…", "#2563EB", bold=True
+            f"已提交推理任务 #{self._task_id}（引擎：{start_tag}）…",
+            "#2563EB", bold=True,
         )
         self._set_running(True)
         self._task_timer.start()
@@ -479,6 +553,11 @@ class DetectPage(AnnotationWorkbench):
         total = summary["total"]
         failed = summary["failed"]
         total_results = summary["total_results"]
+        engine_note, fallback_reason = self._task_engine_display(job)
+        self.task_status_label.setToolTip(
+            f"真实引擎不可用，已回退 Mock：{fallback_reason}"
+            if fallback_reason else ""
+        )
 
         if status in ("pending", "running"):
             if job.get("cancel_requested"):
@@ -488,11 +567,12 @@ class DetectPage(AnnotationWorkbench):
                 )
             elif status == "pending":
                 self._set_status(
-                    f"推理任务 #{self._task_id} 排队中（Mock 引擎）…", "#2563EB", bold=True
+                    f"推理任务 #{self._task_id} 排队中（引擎：{engine_note}）…",
+                    "#2563EB", bold=True,
                 )
             else:
                 self._set_status(
-                    f"推理中（Mock 引擎）：已处理 {processed}/{total} · "
+                    f"推理中（{engine_note}）：已处理 {processed}/{total} · "
                     f"结果 {total_results} · 失败 {failed}",
                     "#2563EB", bold=True,
                 )
@@ -505,18 +585,25 @@ class DetectPage(AnnotationWorkbench):
         if status == "success":
             self.task_progress.setValue(100)
             self._set_status(
-                f"推理完成（Mock）：已处理 {processed}/{total} · "
+                f"推理完成（{engine_note}）：已处理 {processed}/{total} · "
                 f"结果 {total_results} 条 · 失败 {failed}",
                 "#059669", bold=True,
             )
+            tail = (
+                f"；真实引擎不可用，已回退 Mock：{fallback_reason}"
+                if fallback_reason else ""
+            )
             self.ws.message(
-                f"推理完成（Mock）：已处理 {processed}/{total}，结果 {total_results} 条"
-                + (f"，失败 {failed}" if failed else ""),
+                f"推理完成（{engine_note}）：已处理 {processed}/{total}，"
+                f"结果 {total_results} 条"
+                + (f"，失败 {failed}" if failed else "")
+                + tail,
                 4000,
             )
         elif status == "cancelled":
             self._set_status(
-                f"推理已取消（Mock）：已处理 {processed}/{total} · 结果 {total_results}",
+                f"推理已取消（{engine_note}）：已处理 {processed}/{total} · "
+                f"结果 {total_results}",
                 "#B45309", bold=True,
             )
             self.ws.message(

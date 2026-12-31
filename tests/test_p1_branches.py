@@ -86,7 +86,7 @@ def test_backend(client: httpx.Client, tmp: str, created: list) -> None:
              "level": 2, "order": 0, "branch_id": "aug"},
             {"id": "n6", "tool_id": "manual_label", "params": {"label": "dog"},
              "level": 3, "order": 0, "branch_id": "aug"},
-            {"id": "n7", "tool_id": "export_yolo",
+            {"id": "n7", "tool_id": "export_dataset",
              "params": {"format": "yolo_det"}, "level": 4, "order": 0, "branch_id": "aug"},
         ],
     }
@@ -349,6 +349,54 @@ def test_backend(client: httpx.Client, tmp: str, created: list) -> None:
     )
     check("增强分支导出坐标按分支预处理链映射", ok_coords, str(aug_lines))
 
+    # 合并分支勾选：预览与导出汇总全部分支标注到单个数据集
+    rr = client.get(f"/api/export/preview/{pid}", params={
+        "format": "yolo_det", "branch_id": "default",
+        "image_source": "original", "merge_branches": True,
+    })
+    st_merge = rr.json()
+    check("合并分支预览汇总全部分支标注",
+          rr.status_code == 200
+          and st_merge.get("merge_branches") is True
+          and st_merge.get("branch_id") == "merged"
+          and st_merge.get("images") == 1
+          and st_merge.get("boxes") == 3,
+          str(st_merge))
+    rr = client.post("/api/export/dataset", json={
+        "project_id": pid, "output_dir": export_root,
+        "format": "yolo_det", "branch_id": "default",
+        "merge_branches": True,
+        "image_source": "original", "val_ratio": 0.0, "test_ratio": 0.0,
+    })
+    exp_merge = rr.json()
+    merge_dir = os.path.join(export_root, "yolo_det")
+    merge_lbl_dir = os.path.join(merge_dir, "labels", "train")
+    merge_lines = []
+    if os.path.isdir(merge_lbl_dir):
+        for fn in os.listdir(merge_lbl_dir):
+            merge_lines.extend(
+                open(os.path.join(merge_lbl_dir, fn), encoding="utf-8").read().splitlines()
+            )
+    check("勾选合并分支后导出到单个数据集目录",
+          rr.status_code == 200
+          and os.path.normpath(exp_merge["output_dir"]) == os.path.normpath(merge_dir)
+          and exp_merge.get("branch_id") == "merged"
+          and exp_merge.get("merge_branches") is True
+          and exp_merge.get("exported_images") == 1
+          and exp_merge.get("total_boxes") == 3
+          and len(merge_lines) == 3,
+          f"{exp_merge} / {merge_lines}")
+    merge_manifest_path = os.path.join(merge_dir, "manifest.json")
+    merge_manifest = (
+        json.load(open(merge_manifest_path, encoding="utf-8"))
+        if os.path.isfile(merge_manifest_path) else {}
+    )
+    check("合并导出 manifest 记录合并标记",
+          merge_manifest.get("branch_id") == "merged"
+          and merge_manifest.get("merge_branches") is True
+          and merge_manifest.get("multi_branch") is False,
+          str(merge_manifest))
+
     # 推理分支隔离 + 预处理图推理坐标回映射
     rr = client.post("/api/detection/run", json={
         "tool_id": "model_infer", "node_id": "detnode",
@@ -516,7 +564,7 @@ def test_backend(client: httpx.Client, tmp: str, created: list) -> None:
     check("流程视图切换到增强分支只显示该分支节点",
           view.active_branch() == "aug"
           and view.tool_ids() == ["preprocess_resize", "preprocess_gray",
-                                  "manual_label", "export_yolo"],
+                                  "manual_label", "export_dataset"],
           str(view.tool_ids()))
     new_branch = view.add_branch("新分支")
     check("流程视图新建分支生成唯一 id", bool(new_branch.get("id")), str(new_branch))

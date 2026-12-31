@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.database import init_db
 from backend.routers import (
-    detection, export, imports, jobs, models, preprocess, projects, sam, samples, tools,
+    detection, export, imports, jobs, merge, models, preprocess, projects, sam, samples, tools,
 )
 from backend.services.job_service import worker as job_worker
 from backend.services.model_store import ensure_model_dirs
@@ -54,6 +54,7 @@ app.include_router(detection.router)
 app.include_router(sam.router)
 app.include_router(models.router)
 app.include_router(export.router)
+app.include_router(merge.router)
 app.include_router(tools.router)
 app.include_router(preprocess.router)
 app.include_router(jobs.router)

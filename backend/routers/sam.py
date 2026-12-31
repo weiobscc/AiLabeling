@@ -44,6 +44,7 @@ def sam_segment(body: SamSegmentRequest, db: Session = Depends(get_db)):
             model_id=body.model,
             points=body.points,
             box=body.box,
+            engine=body.engine,
         )
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

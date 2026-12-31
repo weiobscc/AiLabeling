@@ -676,8 +676,18 @@ class AnnotatePage(AnnotationWorkbench):
             self.canvas.clear_sam_prompts()
             self.ws.update_active_node_params({"label": label})
             self.ws.refresh_all()
+            engine = str(resp.get("engine") or "mock")
+            fallback = str(resp.get("fallback_reason") or "")
+            if engine == "mock":
+                if fallback:
+                    engine_note = f"Mock 回退：{fallback}"
+                else:
+                    engine_note = "Mock 演示"
+            else:
+                engine_note = f"真实引擎 · {engine}"
             self.ws.message(
-                f"SAM 已生成多边形（{self._sam_model()}，{len(polygon)} 个顶点）", 2500
+                f"SAM 已生成多边形（{self._sam_model()}，{len(polygon)} 个顶点，{engine_note}）",
+                3000,
             )
         except Exception as exc:  # noqa: BLE001
             self.ws.message(f"SAM 分割失败：{exc}", 4000)

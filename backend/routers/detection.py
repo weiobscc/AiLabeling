@@ -16,13 +16,29 @@ from backend.database import get_db
 from backend.models import AnnotationModel, ProjectModel, SampleModel
 from backend.schemas import DetectionRequest, DetectionResponse, JobResponse
 from backend.services import job_service
+from backend.services.inference_engines import (
+    EngineUnavailable,
+    default_engine_for_task,
+    engine_status,
+)
 from backend.services.inference_service import (
-    MOCK_ENGINE,
     normalize_request,
     run_inference_sample,
 )
 
 router = APIRouter(prefix="/api/detection", tags=["detection"])
+
+
+@router.get("/engines")
+def list_inference_engines():
+    """返回可用推理引擎与当前环境就绪状态（未安装不影响启动，附明确提示）。"""
+    return {
+        "engines": engine_status(),
+        "default_engine": "auto",
+        "task_default_engines": {
+            task: default_engine_for_task(task) for task in ("detect", "segment", "obb", "pose", "classify", "ocr")
+        },
+    }
 
 
 @router.post("/run", response_model=List[DetectionResponse])
@@ -37,42 +53,53 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
             tool_id=body.tool_id,
             node_id=body.node_id,
             branch_id=body.branch_id,
+            engine=body.engine,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     results: List[DetectionResponse] = []
     project_cache: dict = {}
-    for sid in sample_ids:
-        s = db.query(SampleModel).filter(SampleModel.id == sid).first()
-        if not s:
-            continue
-        project = project_cache.get(s.project_id)
-        if project is None:
-            project = db.query(ProjectModel).filter(
-                ProjectModel.id == s.project_id
-            ).first()
-            project_cache[s.project_id] = project
-        dets = run_inference_sample(
-            db,
-            project,
-            s,
-            tool_id=meta["tool_id"],
-            node_id=meta["node_id"],
-            task=meta["task"],
-            model=meta["model"],
-            conf=body.conf,
-            branch_id=meta["branch_id"],
-            image_source=body.image_source,
-            delete_existing=True,
-            commit=False,
-            strict=False,
-        )
-        results.append(DetectionResponse(
-            sample_id=sid,
-            results=dets,
-            count=len(dets),
-        ))
+    try:
+        for sid in sample_ids:
+            s = db.query(SampleModel).filter(SampleModel.id == sid).first()
+            if not s:
+                continue
+            project = project_cache.get(s.project_id)
+            if project is None:
+                project = db.query(ProjectModel).filter(
+                    ProjectModel.id == s.project_id
+                ).first()
+                project_cache[s.project_id] = project
+            info: dict = {}
+            dets = run_inference_sample(
+                db,
+                project,
+                s,
+                tool_id=meta["tool_id"],
+                node_id=meta["node_id"],
+                task=meta["task"],
+                model=meta["model"],
+                conf=body.conf,
+                iou=body.iou,
+                branch_id=meta["branch_id"],
+                image_source=body.image_source,
+                engine=meta["requested_engine"],
+                delete_existing=True,
+                commit=False,
+                strict=False,
+                info=info,
+            )
+            results.append(DetectionResponse(
+                sample_id=sid,
+                results=dets,
+                count=len(dets),
+                engine=str(info.get("engine") or ""),
+                fallback_reason=str(info.get("fallback_reason") or ""),
+            ))
+    except EngineUnavailable as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     return results
 
@@ -89,6 +116,7 @@ def create_inference_task(body: DetectionRequest, db: Session = Depends(get_db))
             tool_id=body.tool_id,
             node_id=body.node_id,
             branch_id=body.branch_id,
+            engine=body.engine,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -117,8 +145,7 @@ def create_inference_task(body: DetectionRequest, db: Session = Depends(get_db))
         "branch_id": meta["branch_id"],
         "image_source": str(body.image_source or "original"),
         "mock_interval": max(0.0, float(body.mock_interval or 0.0)),
-        "engine": MOCK_ENGINE,
-        "mock": True,
+        "engine": meta["requested_engine"],
     }
     name = (body.name or "").strip() or f"推理-{meta['task']}-{meta['model']}"
     job = job_service.create_inference_job(db, project_id, params, name=name)

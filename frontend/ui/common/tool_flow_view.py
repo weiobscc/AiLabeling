@@ -6,13 +6,14 @@
 
 交互：
     - 单击工具节点    → 发射 tool_clicked 信号（主窗口据此打开工具基类界面）
-    - 左键拖拽工具节点 → 调整先后/并行关系（松手自动归层对齐）
-    - 右键工具节点    → 在其后添加 / 并行添加 / 移除
+    - 左键拖拽工具节点 → 调整先后/并行关系（松手自动归层对齐；拖拽后不自动连接后续节点）
+    - 右键工具节点    → 添加 / 移除 / 配置「上一个节点」「后一个节点」关系
     - 单击/框选节点   → 选中高亮
     - 滚轮缩放、中键拖拽平移、双击空白适应视图
 """
 from __future__ import annotations
 
+import heapq
 import math
 from typing import Dict, List, Optional
 
@@ -502,6 +503,9 @@ class ToolFlowView(QGraphicsView):
         self._group_node: Dict[str, FlowNodeItem] = {}
         # 工具节点按“层级”组织：外层为先后顺序，内层为并行工具
         self._level_nodes: List[List[FlowNodeItem]] = []
+        # 当前分支显式关系连线（有向边 src→dst）；不再按层级自动全连接
+        self._links: set[tuple[str, str]] = set()
+        self._branch_links: Dict[str, List[tuple[str, str]]] = {"default": []}
         # 多分支：分支配置 + 各分支完整节点数据（后端 pipeline 结构）
         self._branches: List[dict] = [
             {"id": "default", "name": "默认分支", "labels": []}
@@ -658,6 +662,8 @@ class ToolFlowView(QGraphicsView):
         self._next_seq = 1
         self._group_node = {}
         self._level_nodes = []
+        self._links = set()
+        self._branch_links = {"default": []}
         self._branches = [{"id": "default", "name": "默认分支", "labels": []}]
         self._branch_nodes = {"default": []}
         self._active_branch = "default"
@@ -672,6 +678,7 @@ class ToolFlowView(QGraphicsView):
         self._node_params = {}
         self._group_node = {}
         self._level_nodes = []
+        self._links = set()
         self._hint_item = None
 
     # ------------------------------------------------------------------ #
@@ -704,6 +711,148 @@ class ToolFlowView(QGraphicsView):
 
     def active_branch(self) -> str:
         return self._active_branch
+
+    # ------------------------------------------------------------------ #
+    # 节点关系连线（上一个节点 / 后一个节点）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _default_links_for_nodes(raw_nodes: List[dict]) -> List[tuple[str, str]]:
+        """旧流程（无显式 links）按层级兼容生成相邻层全连接关系。"""
+        by_level: Dict[int, List[tuple[int, str]]] = {}
+        for raw in raw_nodes or []:
+            if not isinstance(raw, dict):
+                continue
+            nid = str(raw.get("id") or "").strip()
+            if not nid:
+                continue
+            lv = int(raw.get("level", 0) or 0)
+            order = int(raw.get("order", 0) or 0)
+            by_level.setdefault(lv, []).append((order, nid))
+        levels: List[List[str]] = []
+        for lv in sorted(by_level):
+            ids = [nid for _order, nid in sorted(by_level[lv])]
+            if ids:
+                levels.append(ids)
+        links = set()
+        for i in range(len(levels) - 1):
+            for src in levels[i]:
+                for dst in levels[i + 1]:
+                    if src != dst:
+                        links.add((src, dst))
+        return sorted(links)
+
+    def _ordered_tool_nodes(self) -> List[FlowNodeItem]:
+        out: List[FlowNodeItem] = []
+        for level in self._level_nodes:
+            for node in level:
+                if node.node_type == "tool":
+                    out.append(node)
+        return out
+
+    def _level_index_of(self, node_id: str) -> int:
+        target = str(node_id or "")
+        for li, level in enumerate(self._level_nodes):
+            if any(n.node_id == target for n in level):
+                return li
+        return -1
+
+    def links(self) -> List[tuple[str, str]]:
+        """当前分支的显式有向关系边列表（src_id, dst_id）。"""
+        return sorted(self._links)
+
+    def predecessors_of(self, node_id: str) -> List[str]:
+        target = str(node_id or "")
+        ids = [
+            src for src, dst in self._links
+            if dst == target and src in self._nodes and dst in self._nodes
+        ]
+        order = {n.node_id: i for i, n in enumerate(self._ordered_tool_nodes())}
+        return sorted(set(ids), key=lambda x: (order.get(x, 9999), x))
+
+    def successors_of(self, node_id: str) -> List[str]:
+        target = str(node_id or "")
+        ids = [
+            dst for src, dst in self._links
+            if src == target and src in self._nodes and dst in self._nodes
+        ]
+        order = {n.node_id: i for i, n in enumerate(self._ordered_tool_nodes())}
+        return sorted(set(ids), key=lambda x: (order.get(x, 9999), x))
+
+    def _apply_links_change(self, changed: bool, emit: bool = True) -> None:
+        if not changed:
+            return
+        self._relayout(emit=False)
+        if emit:
+            self.pipeline_changed.emit()
+
+    def set_predecessors(
+        self, node_id: str, predecessor_ids: List[str], emit: bool = True
+    ) -> bool:
+        """重设节点的「上一个节点」集合（清除旧入边后按给定节点建立）。"""
+        target = str(node_id or "")
+        if target not in self._nodes:
+            return False
+        new_sources = {
+            str(pid or "").strip()
+            for pid in (predecessor_ids or [])
+            if str(pid or "").strip() in self._nodes
+            and str(pid or "").strip() != target
+            and self._nodes.get(str(pid or "").strip()) is not None
+            and self._nodes[str(pid or "").strip()].node_type == "tool"
+        }
+        old = {(src, dst) for src, dst in self._links if dst == target}
+        new = {(src, target) for src in new_sources}
+        if old == new:
+            return False
+        self._links = {(src, dst) for src, dst in self._links if dst != target} | new
+        self._apply_links_change(True, emit=emit)
+        return True
+
+    def set_successors(
+        self, node_id: str, successor_ids: List[str], emit: bool = True
+    ) -> bool:
+        """重设节点的「后一个节点」集合（清除旧出边后按给定节点建立）。"""
+        source = str(node_id or "")
+        if source not in self._nodes:
+            return False
+        new_targets = {
+            str(nid or "").strip()
+            for nid in (successor_ids or [])
+            if str(nid or "").strip() in self._nodes
+            and str(nid or "").strip() != source
+            and self._nodes[str(nid or "").strip()].node_type == "tool"
+        }
+        old = {(src, dst) for src, dst in self._links if src == source}
+        new = {(source, dst) for dst in new_targets}
+        if old == new:
+            return False
+        self._links = {(src, dst) for src, dst in self._links if src != source} | new
+        self._apply_links_change(True, emit=emit)
+        return True
+
+    def _clear_relation(self, node_id: str, relation: str) -> None:
+        if relation == "prev":
+            self.set_predecessors(node_id, [])
+        else:
+            self.set_successors(node_id, [])
+
+    def _on_relation_toggled(
+        self, node_id: str, relation: str, other_id: str, checked: bool
+    ) -> None:
+        if relation == "prev":
+            current = set(self.predecessors_of(node_id))
+            if checked:
+                current.add(other_id)
+            else:
+                current.discard(other_id)
+            self.set_predecessors(node_id, sorted(current))
+        else:
+            current = set(self.successors_of(node_id))
+            if checked:
+                current.add(other_id)
+            else:
+                current.discard(other_id)
+            self.set_successors(node_id, sorted(current))
 
     # ------------------------------------------------------------------ #
     # 节点执行状态（待执行/排队/运行/成功/失败/过期）
@@ -790,6 +939,12 @@ class ToolFlowView(QGraphicsView):
                 })
             level_index += 1
         self._branch_nodes[self._active_branch] = nodes
+        valid_ids = {str(n.get("id") or "") for n in nodes}
+        self._branch_links[self._active_branch] = sorted({
+            (str(src), str(dst))
+            for src, dst in self._links
+            if str(src) in valid_ids and str(dst) in valid_ids and src != dst
+        })
 
     def _load_branch_nodes(self, branch_id: str) -> None:
         """按分支缓存重建画布（只显示当前分支节点）。"""
@@ -797,6 +952,8 @@ class ToolFlowView(QGraphicsView):
         self._active_branch = branch_id
         raw_nodes = list(self._branch_nodes.get(branch_id, []))
         if not raw_nodes:
+            self._links = set()
+            self._branch_links[branch_id] = []
             self._build_graph()
             return
         gnode = self._ensure_group_node()
@@ -852,6 +1009,18 @@ class ToolFlowView(QGraphicsView):
             if suffix:
                 max_seq = max(max_seq, int(suffix))
         self._next_seq = max_seq + 1
+        raw_links = self._branch_links.get(branch_id)
+        if raw_links is None:
+            raw_links = self._default_links_for_nodes(raw_nodes)
+        valid_ids = set(self._nodes.keys())
+        self._links = {
+            (str(src), str(dst))
+            for src, dst in raw_links
+            if str(src) in valid_ids
+            and str(dst) in valid_ids
+            and str(src) != str(dst)
+        }
+        self._branch_links[branch_id] = sorted(self._links)
         self._relayout(emit=False)
 
     def set_active_branch(self, branch_id: str, emit: bool = True) -> bool:
@@ -881,6 +1050,7 @@ class ToolFlowView(QGraphicsView):
         }
         self._branches.append(branch)
         self._branch_nodes[branch["id"]] = []
+        self._branch_links[branch["id"]] = []
         self.pipeline_changed.emit()
         return dict(branch)
 
@@ -905,13 +1075,18 @@ class ToolFlowView(QGraphicsView):
         self._serialize_active_branch()
         self._branches = [b for b in self._branches if b["id"] != branch_id]
         self._branch_nodes.pop(branch_id, None)
+        self._branch_links.pop(branch_id, None)
         if self._active_branch == branch_id:
             self._load_branch_nodes("default")
         self.pipeline_changed.emit()
         return True
 
     def set_branches_state(
-        self, branches: List[dict], nodes: List[dict], active: str = "default"
+        self,
+        branches: List[dict],
+        nodes: List[dict],
+        active: str = "default",
+        links: Optional[List] = None,
     ) -> None:
         self.blockSignals(True)
         try:
@@ -947,6 +1122,38 @@ class ToolFlowView(QGraphicsView):
                     "order": int(raw.get("order", 0) or 0),
                     "branch_id": bid,
                 })
+            raw_links = links if isinstance(links, list) else None
+            node_branch = {
+                str(raw["id"]): bid
+                for bid, raws in self._branch_nodes.items()
+                for raw in raws
+            }
+            links_by_branch: Dict[str, set] = {
+                bid: set() for bid in self._branch_nodes
+            }
+            if raw_links is not None:
+                for item in raw_links:
+                    if isinstance(item, dict):
+                        src = item.get("from", item.get("src", ""))
+                        dst = item.get("to", item.get("dst", ""))
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        src, dst = item[0], item[1]
+                    else:
+                        continue
+                    src = str(src or "").strip()
+                    dst = str(dst or "").strip()
+                    if not src or not dst or src == dst:
+                        continue
+                    bid = node_branch.get(src)
+                    if bid is None or node_branch.get(dst) != bid:
+                        continue
+                    links_by_branch.setdefault(bid, set()).add((src, dst))
+            self._branch_links = {}
+            for bid, raws in self._branch_nodes.items():
+                if raw_links is None:
+                    self._branch_links[bid] = self._default_links_for_nodes(raws)
+                else:
+                    self._branch_links[bid] = sorted(links_by_branch.get(bid, set()))
             self._active_branch = active if active in self._branch_nodes else "default"
             self._next_seq = max_seq + 1
             self._load_branch_nodes(self._active_branch)
@@ -968,15 +1175,18 @@ class ToolFlowView(QGraphicsView):
         """从后端的 pipeline 结构加载分支配置与各分支节点参数。"""
         branches: List[dict] = []
         nodes: List[dict] = []
+        links = None
         if isinstance(pipeline, dict):
             branches = list(pipeline.get("branches") or [])
             nodes = list(pipeline.get("nodes") or [])
+            if isinstance(pipeline.get("links"), list):
+                links = list(pipeline.get("links") or [])
         # 兼容旧版仅 tool_ids 或节点列表的情况
         if nodes and isinstance(nodes[0], str):
             nodes = [{"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
                      for i, tid in enumerate(nodes)]
         active = self._active_branch or "default"
-        self.set_branches_state(branches, nodes, active=active)
+        self.set_branches_state(branches, nodes, active=active, links=links)
 
     def set_tool_ids(self, tool_ids: List[str]) -> None:
         """兼容旧调用：按 tool_ids 顺序建立流程。"""
@@ -1013,6 +1223,11 @@ class ToolFlowView(QGraphicsView):
                 for b in self._branches
             ],
             "nodes": nodes,
+            "links": [
+                {"from": src, "to": dst}
+                for branch in self._branches
+                for src, dst in sorted(self._branch_links.get(branch["id"], []))
+            ],
         }
 
     def pipeline_nodes(self) -> List[dict]:
@@ -1095,10 +1310,16 @@ class ToolFlowView(QGraphicsView):
         self, tool_id: str, params: Optional[dict] = None, emit: bool = True
     ) -> str:
         """把工具作为新层级追加到流程末尾，返回节点实例 id（失败返回空串）。"""
+        compact_levels = [lv for lv in self._level_nodes if lv]
+        prev_ids = (
+            [n.node_id for n in compact_levels[-1]] if compact_levels else []
+        )
         node = self._create_tool_node(tool_id, params)
         if node is None:
             return ""
         self._level_nodes.append([node])
+        for src in prev_ids:
+            self._links.add((src, node.node_id))
         self._relayout(emit=False)
         if emit:
             self.pipeline_changed.emit()
@@ -1107,10 +1328,20 @@ class ToolFlowView(QGraphicsView):
     def _add_after_tool(
         self, after: FlowNodeItem, tool_id: str, params: Optional[dict] = None
     ) -> Optional[FlowNodeItem]:
-        """顺序添加：在 after 所在层级之后插入一个新层级。"""
+        """顺序添加：在 after 所在层级之后插入一个新层级，并保持链路衔接。"""
         node = self._create_tool_node(tool_id, params)
         if node is None:
             return None
+        old_targets = [
+            dst for src, dst in self._links if src == after.node_id
+        ]
+        self._links = {
+            (src, dst) for src, dst in self._links if src != after.node_id
+        }
+        self._links.add((after.node_id, node.node_id))
+        for dst in old_targets:
+            if dst != node.node_id:
+                self._links.add((node.node_id, dst))
         for li, level in enumerate(self._level_nodes):
             if after in level:
                 self._level_nodes.insert(li + 1, [node])
@@ -1123,7 +1354,10 @@ class ToolFlowView(QGraphicsView):
     def _add_parallel_tool(
         self, anchor: FlowNodeItem, tool_id: str, params: Optional[dict] = None
     ) -> Optional[FlowNodeItem]:
-        """并行添加：与 anchor 处于同一层级，左右并排。"""
+        """并行添加：与 anchor 处于同一层级并排，不自动连接后续节点。"""
+        pred_ids = [
+            src for src, dst in self._links if dst == anchor.node_id
+        ]
         node = self._create_tool_node(tool_id, params)
         if node is None:
             return None
@@ -1133,11 +1367,13 @@ class ToolFlowView(QGraphicsView):
                 break
         else:
             self._level_nodes.append([node])
+        for src in pred_ids:
+            self._links.add((src, node.node_id))
         self._relayout(emit=False)
         return node
 
     def _remove_tool_node(self, node: FlowNodeItem) -> None:
-        """删除指定工具节点及其连线，其余节点按层级重新布局。"""
+        """删除指定工具节点及其关系连线，其余节点按层级重新布局。"""
         branch_id = self._active_branch
         for level in self._level_nodes:
             if node in level:
@@ -1146,6 +1382,10 @@ class ToolFlowView(QGraphicsView):
         self._nodes.pop(node.node_id, None)
         self._node_params.pop(node.node_id, None)
         self._node_status.pop(node.node_id, None)
+        self._links = {
+            (src, dst) for src, dst in self._links
+            if src != node.node_id and dst != node.node_id
+        }
         # 先删除与节点相关的连线，再删除节点本身
         for item in list(self._scene.items()):
             if isinstance(item, ArrowItem) and (
@@ -1162,17 +1402,18 @@ class ToolFlowView(QGraphicsView):
     # 层级布局与连线
     # ------------------------------------------------------------------ #
     def _relayout(self, compact: bool = True, emit: bool = False) -> None:
-        """按层级重新排列所有工具节点并重建连线。
+        """按层级重新排列所有工具节点，并按显式关系重绘连线。
 
         compact=False 时保留空层级（拖拽归层使用，避免中间空档塌缩）。
         """
         if compact:
             self._level_nodes = [lv for lv in self._level_nodes if lv]
         for li, level in enumerate(self._level_nodes):
+            count = max(1, len(level))
             for ji, node in enumerate(level):
-                node.setPos(ji * PARALLEL_GAP, FIRST_LEVEL_Y + li * LEVEL_GAP)
+                x = (ji - (count - 1) / 2.0) * PARALLEL_GAP
+                node.setPos(x, FIRST_LEVEL_Y + li * LEVEL_GAP)
                 node.setZValue(10)
-        # 重建所有连线（基于非空层级序列）
         for item in list(self._scene.items()):
             if isinstance(item, ArrowItem):
                 self._scene.removeItem(item)
@@ -1187,11 +1428,13 @@ class ToolFlowView(QGraphicsView):
             # 分组 → 第一层级每个工具
             for node in levels[0]:
                 self._connect(gnode, node)
-            # 层级之间：上一层级每个工具 → 下一层级每个工具
-            for li in range(len(levels) - 1):
-                for src in levels[li]:
-                    for dst in levels[li + 1]:
-                        self._connect(src, dst)
+        valid_ids = set(self._nodes.keys())
+        for src_id, dst_id in sorted(self._links):
+            if src_id not in valid_ids or dst_id not in valid_ids or src_id == dst_id:
+                continue
+            src = self._nodes[src_id]
+            dst = self._nodes[dst_id]
+            self._connect(src, dst)
         self._update_scene_rect()
         if emit:
             self.pipeline_changed.emit()
@@ -1232,10 +1475,21 @@ class ToolFlowView(QGraphicsView):
                 item.refresh()
 
     def _on_node_drag_finished(self, node: FlowNodeItem) -> None:
-        """拖拽松手：重新归层并恢复整齐布局。"""
+        """拖拽松手：重新归层；若层级变化则不再自动保留对后续节点的关系。"""
         if node.node_type != "tool":
             return
         self._snap_node_to_level(node)
+        new_level = self._level_index_of(node.node_id)
+        if new_level >= 0:
+            kept = set()
+            for src, dst in self._links:
+                if src == node.node_id:
+                    # 拖拽后默认不再自动连接后续节点，需要关系时通过右键菜单重选
+                    continue
+                if dst == node.node_id and self._level_index_of(src) >= new_level:
+                    continue
+                kept.add((src, dst))
+            self._links = kept
         self._relayout(emit=True)
 
     # -- 添加工具：弹出展开的工具选择列表 -- #
@@ -1359,6 +1613,66 @@ class ToolFlowView(QGraphicsView):
     # ------------------------------------------------------------------ #
     # 视图辅助
     # ------------------------------------------------------------------ #
+    def _layout_levels_from_links(self) -> Optional[List[List[FlowNodeItem]]]:
+        """按显式连接关系计算层级：串行链纵向分层，分叉并列节点同层。
+
+        返回按拓扑深度分组的节点层列表；存在环时返回 None（保持现有层级）。
+        """
+        nodes = self._ordered_tool_nodes()
+        if not nodes:
+            return []
+        order_index = {n.node_id: i for i, n in enumerate(nodes)}
+        adjacency: Dict[str, List[str]] = {n.node_id: [] for n in nodes}
+        indegree: Dict[str, int] = {n.node_id: 0 for n in nodes}
+        for src, dst in sorted(self._links):
+            if src not in adjacency or dst not in adjacency or src == dst:
+                continue
+            adjacency[src].append(dst)
+            indegree[dst] += 1
+        for nid in adjacency:
+            adjacency[nid].sort(key=lambda x: order_index.get(x, 9999))
+        depth: Dict[str, int] = {n.node_id: 0 for n in nodes}
+        ready = [
+            (order_index[nid], nid)
+            for nid, deg in indegree.items() if deg == 0
+        ]
+        heapq.heapify(ready)
+        processed = 0
+        while ready:
+            _idx, src = heapq.heappop(ready)
+            processed += 1
+            for dst in adjacency[src]:
+                depth[dst] = max(depth[dst], depth[src] + 1)
+                indegree[dst] -= 1
+                if indegree[dst] == 0:
+                    heapq.heappush(ready, (order_index[dst], dst))
+        if processed != len(nodes):
+            return None
+        by_depth: Dict[int, List[str]] = {}
+        for nid in sorted(adjacency, key=lambda x: order_index[x]):
+            by_depth.setdefault(depth[nid], []).append(nid)
+        return [
+            [self._nodes[nid] for nid in sorted(ids, key=lambda x: order_index[x])]
+            for _d, ids in sorted(by_depth.items())
+        ]
+
+    def refresh_view(self, emit: bool = False) -> None:
+        """按连接关系刷新流程画布：串行纵向、并列横向排列并重绘连线。"""
+        self._scene.clearSelection()
+        self._press_node = None
+        self._press_moved = False
+        gnode = self._group_node.get(DEFAULT_GROUP)
+        if gnode is not None:
+            gnode.setPos(0, 0)
+        layers = self._layout_levels_from_links()
+        if layers is not None:
+            self._level_nodes = layers
+        self._relayout(compact=True, emit=False)
+        self.fit_graph()
+        self.viewport().update()
+        if emit:
+            self.pipeline_changed.emit()
+
     def fit_graph(self) -> None:
         self.fitInView(
             self._scene.itemsBoundingRect().adjusted(-140, -100, 140, 120),
@@ -1396,90 +1710,195 @@ class ToolFlowView(QGraphicsView):
         if chosen in (act_add, act_pick):
             self._pick_and_add_tool(node)
 
-    def _show_tool_menu(self, node: FlowNodeItem, event) -> None:
-        """工具节点右键菜单：执行节点/执行到此、顺序/并列添加、移除、清除状态。
+    def _node_menu_label(self, node: FlowNodeItem) -> str:
+        same = [
+            n for n in self._nodes.values()
+            if n.node_type == "tool" and n.title == node.title
+        ]
+        if len(same) > 1:
+            return f"{node.title}（{node.node_id}）"
+        return node.title
 
-        流程按 (level, order) 串行执行；同层节点仅并列展示，仍从左到右串行执行。
-        """
+    def _relation_summary(self, node_ids: List[str]) -> str:
+        labels = [
+            self._node_menu_label(self._nodes[nid])
+            for nid in node_ids
+            if nid in self._nodes
+        ]
+        return "、".join(labels) if labels else "无"
+
+    def _populate_relation_menu(
+        self, submenu: QMenu, node: FlowNodeItem, relation: str, current: List[str]
+    ) -> None:
+        current_set = set(current)
+        tip = submenu.addAction("勾选节点建立关系，取消勾选删除")
+        tip.setEnabled(False)
+        if current:
+            act_clear = submenu.addAction(
+                fa_icon("eraser", normal="#64748B", active="#0F172A", size=14),
+                "清除已选",
+            )
+            act_clear.triggered.connect(
+                lambda _checked=False, nid=node.node_id, rel=relation:
+                self._clear_relation(nid, rel)
+            )
+        submenu.addSeparator()
+        others = [
+            n for n in self._ordered_tool_nodes()
+            if n.node_id != node.node_id
+        ]
+        if not others:
+            empty = submenu.addAction("没有其他节点")
+            empty.setEnabled(False)
+            return
+        for other in others:
+            act = submenu.addAction(self._node_menu_label(other))
+            act.setCheckable(True)
+            act.setChecked(other.node_id in current_set)
+            act.triggered.connect(
+                lambda checked=False, nid=node.node_id, rel=relation,
+                oid=other.node_id: self._on_relation_toggled(
+                    nid, rel, oid, bool(checked)
+                )
+            )
+
+    def _build_tool_menu(self, node: FlowNodeItem) -> QMenu:
+        """构建工具节点右键菜单（执行/状态/前后关系/增删）。"""
         menu = QMenu(self)
         act_run = menu.addAction(
             fa_icon("play", normal="#059669", active="#059669", size=14),
             "执行此节点",
         )
+        act_run.setData("run")
         act_run_to = menu.addAction(
             fa_icon("forward-step", normal="#2563EB", active="#2563EB", size=14),
             "执行到此节点（串行至此）",
         )
+        act_run_to.setData("run_to")
         act_clear_status = menu.addAction(
             fa_icon("eraser", normal="#64748B", active="#0F172A", size=14),
             "清除节点状态",
         )
+        act_clear_status.setData("clear_status")
         menu.addSeparator()
+
+        prev_ids = self.predecessors_of(node.node_id)
+        next_ids = self.successors_of(node.node_id)
+        prev_menu = menu.addMenu(
+            fa_icon("chevron-up", normal="#475569", active="#2563EB", size=14),
+            f"上一个节点：{self._relation_summary(prev_ids)}",
+        )
+        self._populate_relation_menu(prev_menu, node, "prev", prev_ids)
+        next_menu = menu.addMenu(
+            fa_icon("chevron-down", normal="#475569", active="#2563EB", size=14),
+            f"后一个节点：{self._relation_summary(next_ids)}",
+        )
+        self._populate_relation_menu(next_menu, node, "next", next_ids)
+        menu.addSeparator()
+
         act_add = menu.addAction(
             fa_icon("plus", normal="#475569", active="#2563EB", size=14),
             "在其后添加工具…",
         )
+        act_add.setData("add_after")
         act_parallel = menu.addAction(
             fa_icon("git-branch", normal="#475569", active="#2563EB", size=14),
             "并列添加工具（同层，仍串行执行）…",
         )
+        act_parallel.setData("add_parallel")
         act_remove = menu.addAction(
             fa_icon("trash", normal="#DC2626", active="#DC2626", size=14),
             "移除此工具",
         )
+        act_remove.setData("remove")
         menu.addSeparator()
         act_pick = menu.addAction(
             fa_icon("list", normal="#475569", active="#2563EB", size=14),
             "选择添加工具…",
         )
+        act_pick.setData("add_after")
+        return menu
+
+    def _show_tool_menu(self, node: FlowNodeItem, event) -> None:
+        """工具节点右键菜单：执行节点/执行到此、前后关系、添加、移除、清除状态。
+
+        流程按 (level, order) 串行执行；关系连线用于配置节点间「上一个/后一个」展示关系，
+        默认可删除或重选，重选后立即更新画布面板与保存结构。
+        """
+        menu = self._build_tool_menu(node)
         chosen = menu.exec(event.globalPos())
-        if chosen == act_run:
+        if chosen is None:
+            return
+        action = str(chosen.data() or "")
+        if action == "run":
             self.execute_requested.emit("single", node.node_id)
-        elif chosen == act_run_to:
+        elif action == "run_to":
             self.execute_requested.emit("to_node", node.node_id)
-        elif chosen == act_clear_status:
+        elif action == "clear_status":
             self.set_node_status(node.node_id, "")
-        elif chosen in (act_add, act_pick):
+        elif action == "add_after":
             # 顺序添加：在该工具所在层级之后插入新层级
             self._pick_and_add_tool(node)
-        elif chosen == act_parallel:
+        elif action == "add_parallel":
             # 并列添加：与该工具同层级并排（执行仍按从左到右串行）
             self._pick_and_add_tool(node, parallel=True)
-        elif chosen == act_remove:
+        elif action == "remove":
             self._remove_tool_node(node)
 
-    def _show_view_menu(self, event) -> None:
-        """空白处右键菜单：添加工具 + 视图辅助操作。"""
+    def _build_view_menu(self) -> QMenu:
+        """空白处右键菜单：添加工具 + 刷新/视图辅助操作。"""
         menu = QMenu(self)
         act_pick = menu.addAction(
             fa_icon("plus", normal="#475569", active="#2563EB", size=14),
             "选择添加工具…",
         )
+        act_pick.setData("pick")
+        menu.addSeparator()
+        act_refresh = menu.addAction(
+            fa_icon("refresh-cw", normal="#2563EB", active="#2563EB", size=14),
+            "刷新界面",
+        )
+        act_refresh.setData("refresh")
+        act_refresh.setToolTip("重新按层级对齐节点、重绘连线并适应视图")
         menu.addSeparator()
         act_clear = menu.addAction(
             fa_icon("eraser", normal="#64748B", active="#0F172A", size=14),
             "清除全部节点状态",
         )
+        act_clear.setData("clear_status")
         act_fit = menu.addAction(
             fa_icon("maximize", normal="#475569", active="#2563EB", size=14),
             "适应视图",
         )
+        act_fit.setData("fit")
         act_zoom_in = menu.addAction(
             fa_icon("zoom-in", normal="#475569", active="#2563EB", size=14),
             "放大",
         )
+        act_zoom_in.setData("zoom_in")
         act_zoom_out = menu.addAction(
             fa_icon("zoom-out", normal="#475569", active="#2563EB", size=14),
             "缩小",
         )
+        act_zoom_out.setData("zoom_out")
+        return menu
+
+    def _show_view_menu(self, event) -> None:
+        """空白处右键菜单：添加工具 + 刷新/视图辅助操作。"""
+        menu = self._build_view_menu()
         chosen = menu.exec(event.globalPos())
-        if chosen == act_pick:
+        if chosen is None:
+            return
+        action = str(chosen.data() or "")
+        if action == "pick":
             self._pick_and_add_tool(None)
-        elif chosen == act_clear:
+        elif action == "refresh":
+            self.refresh_view(emit=True)
+        elif action == "clear_status":
             self.clear_node_statuses()
-        elif chosen == act_fit:
+        elif action == "fit":
             self.fit_graph()
-        elif chosen == act_zoom_in:
+        elif action == "zoom_in":
             self.scale(1.2, 1.2)
-        elif chosen == act_zoom_out:
+        elif action == "zoom_out":
             self.scale(1.0 / 1.2, 1.0 / 1.2)

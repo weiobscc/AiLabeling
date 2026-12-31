@@ -180,6 +180,7 @@ def _build_records(
     branch_id: str = DEFAULT_BRANCH_ID,
     on_step: Optional[Callable[[int, int, SampleModel], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
+    merge_branches: bool = False,
 ) -> Dict[str, Any]:
     seg = fmt.endswith("_seg")
     cls_task = fmt == "yolo_cls"
@@ -197,10 +198,20 @@ def _build_records(
     pipeline = _load_json(project.pipeline_json, {}) or {}
     branch_cfg = branch_config(pipeline, branch_id)
     branch_labels = {str(lb) for lb in (branch_cfg.get("labels") or []) if lb}
-    project_labels = (
-        branch_labels if branch_labels
-        else {lb.name for lb in project.labels if lb.name}
-    )
+    if merge_branches:
+        merged_labels = set()
+        for cfg in pipeline_branches(pipeline):
+            merged_labels.update(
+                str(lb) for lb in (cfg.get("labels") or []) if lb
+            )
+        project_labels = merged_labels or {
+            lb.name for lb in project.labels if lb.name
+        }
+    else:
+        project_labels = (
+            branch_labels if branch_labels
+            else {lb.name for lb in project.labels if lb.name}
+        )
 
     records: List[Dict[str, Any]] = []
     labels: set = set()
@@ -229,7 +240,7 @@ def _build_records(
         raw: List[AnnotationModel] = []
         for ann in sm.annotations:
             ann_branch = str(ann.branch_id or DEFAULT_BRANCH_ID)
-            if ann_branch != branch_id:
+            if not merge_branches and ann_branch != branch_id:
                 continue
             if not include_auto and ann.producer != "manual":
                 continue
@@ -238,7 +249,11 @@ def _build_records(
             raw.append(ann)
         if not raw:
             skipped_empty += 1
-            add_issue("empty_annotation", sm, f"样本在分支「{branch_id}」没有适用于 {fmt} 的有效标注")
+            scope = "全部分支" if merge_branches else f"分支「{branch_id}」"
+            add_issue(
+                "empty_annotation", sm,
+                f"样本在{scope}没有适用于 {fmt} 的有效标注",
+            )
             continue
 
         orig_w, orig_h = _sample_size(sm)
@@ -779,11 +794,13 @@ def export_dataset(
     seed: int = 42,
     generate_configs: bool = False,
     branch_id: str = DEFAULT_BRANCH_ID,
+    merge_branches: bool = False,
     on_progress: Optional[Callable[[float, str, str], None]] = None,
     cancel_event=None,
 ) -> Dict[str, Any]:
     fmt = fmt if fmt in EXPORT_FORMATS else "yolo_det"
     branch_id = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+    merge_branches = bool(merge_branches)
 
     def _emit(pct: float, message: str, log_line: str = "") -> None:
         if on_progress is not None:
@@ -799,11 +816,12 @@ def export_dataset(
             raise TaskCancelled()
 
     _check_cancel()
-    _emit(0.01, "准备导出数据集", f"format={fmt} · branch={branch_id}")
+    scope_label = "全部分支合并" if merge_branches else branch_id
+    _emit(0.01, "准备导出数据集", f"format={fmt} · branch={scope_label}")
 
     pipeline = _load_json(project.pipeline_json, {}) or {}
     branches = pipeline_branches(pipeline)
-    multi_branch = len(branches) > 1
+    multi_branch = len(branches) > 1 and not merge_branches
     out_dir = _resolve_output_dir(
         project, output_dir, fmt, branch_id=branch_id, multi_branch=multi_branch
     )
@@ -828,6 +846,7 @@ def export_dataset(
     _emit(0.03, "整理样本与标注", "开始读取样本并整理标注记录")
     built = _build_records(
         project, fmt, include_auto, image_source, branch_id,
+        merge_branches=merge_branches,
         on_step=lambda done, total, sm: _emit(
             0.03 + 0.47 * done / max(1, total),
             f"整理样本 {done}/{total}",
@@ -964,8 +983,9 @@ def export_dataset(
         "name": os.path.basename(os.path.normpath(out_dir)),
         "task_type": fmt,
         "format": fmt,
-        "branch_id": branch_id,
+        "branch_id": "merged" if merge_branches else branch_id,
         "multi_branch": multi_branch,
+        "merge_branches": merge_branches,
         "classes": list(classes),
         "images": int(exported_images),
         "boxes": int(total_shapes),
@@ -1001,7 +1021,7 @@ def export_dataset(
     skipped_no_size = built["skipped_no_size"]
     summary_parts = [
         f"输出目录：{out_dir}",
-        f"格式：{fmt} · 分支：{branch_id} · 图片源：{effective_source}",
+        f"格式：{fmt} · 分支：{scope_label} · 图片源：{effective_source}",
         f"导出图片：{imported} 张 · 标注 {total_shapes} 条",
         f"划分：train {split_counts.get('train', 0)} / "
         f"val {split_counts.get('val', 0)} / test {split_counts.get('test', 0)}",
@@ -1031,7 +1051,8 @@ def export_dataset(
         "task_type": fmt,
         "format": fmt,
         "image_source": effective_source,
-        "branch_id": branch_id,
+        "branch_id": "merged" if merge_branches else branch_id,
+        "merge_branches": merge_branches,
         "classes": classes,
         "exported_images": imported,
         "total_boxes": total_shapes,
@@ -1179,12 +1200,14 @@ def export_paddleocr_dataset(
     copy_images: bool = True,
     branch_id: str = DEFAULT_BRANCH_ID,
     image_source: str = "original",
+    merge_branches: bool = False,
     on_progress: Optional[Callable[[float, str, str], None]] = None,
     cancel_event=None,
 ) -> Dict[str, Any]:
     mode = mode if mode in ("det", "rec") else "det"
     task_type = f"paddleocr_{mode}"
     branch = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
+    merge_branches = bool(merge_branches)
 
     def _emit(pct: float, message: str, log_line: str = "") -> None:
         if on_progress is not None:
@@ -1200,10 +1223,11 @@ def export_paddleocr_dataset(
             raise TaskCancelled()
 
     _check_cancel()
-    _emit(0.01, "准备导出 PaddleOCR 数据集", f"mode={mode} · branch={branch}")
+    scope_label = "全部分支合并" if merge_branches else branch
+    _emit(0.01, "准备导出 PaddleOCR 数据集", f"mode={mode} · branch={scope_label}")
     pipeline = _load_json(project.pipeline_json, {}) or {}
     branches = pipeline_branches(pipeline)
-    multi_branch = len(branches) > 1
+    multi_branch = len(branches) > 1 and not merge_branches
     output_dir = _resolve_output_dir(
         project, output_dir, task_type,
         branch_id=branch, multi_branch=multi_branch,
@@ -1241,7 +1265,8 @@ def export_paddleocr_dataset(
         _check_cancel()
         anns = []
         for ann in sm.annotations:
-            if str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
+            if (not merge_branches
+                    and str(ann.branch_id or DEFAULT_BRANCH_ID) != branch):
                 continue
             if ann.type not in ("ocr_quad", "poly", "rect"):
                 continue
@@ -1358,7 +1383,8 @@ def export_paddleocr_dataset(
     classes = sorted({
         (json.loads(ann.coords_json) and ann.label) or "text"
         for sm in project.samples for ann in sm.annotations
-        if str(ann.branch_id or DEFAULT_BRANCH_ID) == branch
+        if (merge_branches
+            or str(ann.branch_id or DEFAULT_BRANCH_ID) == branch)
         and ann.type in ("ocr_quad", "poly", "rect")
         and (include_auto or ann.producer == "manual")
     })
@@ -1367,14 +1393,15 @@ def export_paddleocr_dataset(
         extra={
             "label_file": label_file,
             "mode": mode,
-            "branch_id": branch,
+            "branch_id": "merged" if merge_branches else branch,
+            "merge_branches": merge_branches,
             "image_source": effective_source,
         },
     )
 
     summary_parts = [
         f"输出目录：{output_dir}",
-        f"模式：{mode} · 分支：{branch} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
+        f"模式：{mode} · 分支：{scope_label} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
         f"标注文件：{label_file}",
     ]
     if skipped_empty:
@@ -1389,7 +1416,8 @@ def export_paddleocr_dataset(
         "task_type": task_type,
         "format": task_type,
         "image_source": effective_source,
-        "branch_id": branch,
+        "branch_id": "merged" if merge_branches else branch,
+        "merge_branches": merge_branches,
         "classes": classes,
         "exported_images": exported_images,
         "total_boxes": total_texts,

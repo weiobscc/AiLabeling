@@ -84,6 +84,12 @@ def main() -> int:
                 {"id": "n6", "tool_id": "export_paddleocr", "params": {"mode": "det"}, "level": 3},
                 {"id": "n7", "tool_id": "train_yolo", "params": {"epochs": 3}, "level": 4},
             ],
+            "links": [
+                {"from": "n1", "to": "n2"},
+                {"from": "n2", "to": "n3"},
+                {"from": "n2", "to": "missing"},
+                {"from": "n4", "to": "n4"},
+            ],
         }
         r = client.put(f"/api/projects/{pid}/pipeline", json=pipeline)
         check("保存流程 200", r.status_code == 200, r.text)
@@ -95,6 +101,21 @@ def main() -> int:
               str(by_id.get("n3")))
         check("默认参数补齐 keep_ratio",
               by_id.get("n2", {}).get("params", {}).get("keep_ratio") is True)
+        check("旧导出/训练节点迁移到统一工具",
+              by_id.get("n5", {}).get("tool_id") == "export_dataset"
+              and by_id.get("n6", {}).get("tool_id") == "export_dataset"
+              and by_id.get("n6", {}).get("params", {}).get("format") == "paddleocr_det"
+              and by_id.get("n7", {}).get("tool_id") == "model_train"
+              and by_id.get("n7", {}).get("params", {}).get("framework") == "yolo"
+              and by_id.get("n7", {}).get("params", {}).get("epochs") == 3,
+              str({k: (v.get("tool_id"), v.get("params", {}).get("format"))
+                   for k, v in by_id.items()}))
+        check("流程节点关系 links 校验并持久化",
+              saved.get("links") == [
+                  {"from": "n1", "to": "n2"},
+                  {"from": "n2", "to": "n3"},
+              ],
+              str(saved.get("links")))
         r = client.get(f"/api/projects/{pid}")
         check("项目返回 pipeline 与 tool_ids",
               len(r.json().get("pipeline", {}).get("nodes", [])) == 7

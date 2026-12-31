@@ -294,6 +294,9 @@ def main() -> int:
 
         ws = FakeWs(session)
         page = DetectPage(ws)
+        mock_idx = page.engine_combo.findData("mock")
+        if mock_idx >= 0:
+            page.engine_combo.setCurrentIndex(mock_idx)
         page._mock_interval = 0.5
         page.resize(1100, 780)
         app.processEvents()

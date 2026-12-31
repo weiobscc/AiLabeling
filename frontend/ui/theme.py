@@ -58,6 +58,7 @@ CATEGORY_COLORS: Dict[str, str] = {
     "训练": SUCCESS_DARK,
     "导出": INDIGO,
     "数据源": "#0EA5E9",
+    "数据集": "#0891B2",
     "几何变换": "#0EA5E9",
     "颜色变换": "#F59E0B",
     "滤波": VIOLET,

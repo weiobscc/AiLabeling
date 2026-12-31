@@ -32,6 +32,7 @@ AiLabeling/
 │   │   ├── sam.py                        # SAM 交互式辅助分割（模型目录 + 点/框提示生成多边形）
 │   │   ├── models.py                     # 统一模型下载中心（魔搭 / HuggingFace / 镜像 / 直链）
 │   │   ├── export.py                     # 数据集导出路由、PaddleOCR 导出、数据集扫描
+│   │   ├── merge.py                      # 数据集合并路由（同步合并 + 后台合并任务/取消/列表）
 │   │   ├── imports.py                    # 标准格式数据集导入（VOC/YOLO/COCO/PaddleOCR）
 │   │   ├── jobs.py                       # 训练池任务列表/创建/取消
 │   │   └── tools.py                      # 工具注册表与模板 API
@@ -41,12 +42,14 @@ AiLabeling/
 │   │   ├── templates.py                  # ★ 项目与流程模板（空白/YOLO/OCR）
 │   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链、分支链缓存与坐标逆映射
 │   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射、校验报告
+│   │   ├── dataset_merge.py              # ★ 同类型多数据集合并（YOLO/COCO/PaddleOCR，类别并集/严格、重名/划分策略）
 │   │   ├── dataset_import.py             # ★ 标准标注格式导入、标签映射、去重
 │   │   ├── model_store.py                # ★ 统一模型仓库 backend/model_zoo/ 目录管理
 │   │   ├── model_hub.py                  # ★ 模型下载中心（魔搭/HuggingFace/镜像/直链，进度/取消）
 │   │   ├── sam_service.py                # SAM 交互式辅助分割（当前 Mock，模型目录 sam/）
-│   │   ├── inference_service.py          # ★ Mock 推理引擎与单样本推理服务（同步接口/后台任务共用）
-│   │   └── job_service.py                # 单 worker 任务队列（训练 + 推理任务，进度/日志/协作式取消）
+│   │   ├── inference_service.py          # ★ 推理服务（请求规范化、图像源/坐标映射、标注入库；委托引擎层）
+│   │   ├── inference_engines.py          # ★ 推理引擎层：Mock / YOLO(ultralytics) / PaddleOCR（惰性导入、可用性探测、EngineUnavailable）
+│   │   └── job_service.py                # 单 worker 任务队列（训练 + 推理/导出/预处理/合并任务，进度/日志/协作式取消）
 │   ├── model_zoo/                        # 统一模型权重目录（.gitignore 忽略权重文件）
 │   │   ├── sam/                          # SAM 2.1 权重（Tiny / Small / Base+ / Large）
 │   │   ├── yolo/                         # YOLO 预训练权重
@@ -86,9 +89,10 @@ AiLabeling/
 │           ├── workbench.py              # ★ 标注工作台基类（公共工具栏 + 右侧停靠面板）
 │           ├── annotate_page.py          # 统一人工标注页（画布工具条切换各类标注）
 │           ├── ocr_annotate_page.py      # OCR 四点框 + 文本标注页
-│           ├── detect_page.py            # 统一模型推理页（任务/模型下拉，非阻塞后台任务、进度/失败统计/停止，仅运行/清除/查看 AI 结果）
+│           ├── detect_page.py            # 统一模型推理页（任务/模型/引擎下拉，模型可输入本地权重；非阻塞后台任务、进度/失败统计/停止、实际引擎与回退提示）
 │           ├── preprocess_page.py        # 预处理参数与派生图预览（整批分支链后台任务/进度/取消）
-│           ├── export_page.py            # 数据集导出页（异步预览统计、后台导出任务、进度/停止/日志与产物树）
+│           ├── export_page.py            # 数据集导出页（异步预览统计、后台导出任务、进度/停止/日志与产物树、分支合并勾选）
+│           ├── merge_page.py             # 数据集合并页（多目录列表、合并策略、后台任务进度/停止/结果日志）
 │           └── train_page.py             # 训练池页面（Mock 开关、状态/进度、取消反馈、任务日志面板）
 │
 ├── envmanger/                            # 依赖环境管理
@@ -100,19 +104,21 @@ AiLabeling/
 │
 ├── tests/
 │   ├── test_e2e.py                       # 端到端 API 测试（101 条）
-│   ├── test_new_features.py              # 新功能测试（57 条）
+│   ├── test_new_features.py              # 新功能测试（59 条）
 │   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
 │   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑/AI 微调测试（49 条）
 │   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
 │   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助测试（22 条）
-│   ├── test_p1_branches.py               # P1-7 多分支隔离/预处理链缓存/标注复用/分支导出/前端切换测试（56 条）
-│   ├── test_p1_tasks.py                  # 训练池任务闭环：Mock 长任务/进度日志/运行中取消/训练页日志面板测试（19 条）
+│   ├── test_p1_branches.py               # P1-7 多分支隔离/预处理链缓存/标注复用/分支与合并导出/前端切换测试（59 条）
+│   ├── test_p1_tasks.py                  # 训练池任务闭环：Mock 长任务/进度日志/运行中取消/训练页日志面板与统一训练工具测试（22 条）
 │   ├── test_p1_infer_tasks.py            # 8.2 推理页非阻塞：后台推理任务/进度失败统计/取消/推理页交互测试（25 条）
-│   ├── test_p1_flow_status.py            # 8.3 流程节点状态/串行执行/单节点与执行到当前/失败定位/过期测试（32 条）
-│   ├── test_p1_export_tasks.py           # 8.4 预览 image_source/后台导出与预处理任务/取消/导出页与预处理页测试（37 条）
+│   ├── test_p1_flow_status.py            # 8.3 流程节点状态/串行执行/单节点与执行到当前/失败定位/过期/统一工具/节点关系连线与刷新界面测试（54 条）
+│   ├── test_p1_export_tasks.py           # 8.4 预览 image_source/后台导出与预处理任务/取消/统一导出页与预处理页测试（39 条）
 │   ├── test_p1_sample_tool_ux.py         # 8.5 样本条状态筛选/缩略图占位重试/工具面板最近使用与系统工具规则测试（29 条）
-│   └── test_p4_prepare.py                # P4 envmanger 报告、共享 torch 机制、模板 API、首页环境面板与模型下载对话框测试（34 条）
+│   ├── test_p2_engines.py                # P2-8 推理引擎：状态接口/Mock与auto回退/显式提示/YOLO/PaddleOCR/SAM适配与推理页测试（39 条）
+│   ├── test_p4_prepare.py                # P4 envmanger 报告、共享 torch 机制、模板 API、首页环境面板与模型下载对话框测试（34 条）
+│   └── test_p1_merge.py                  # 数据集合并工具：多格式合并/策略校验/后台任务/合并页/流程衔接测试（23 条）
 │
 ├── start.py / start.bat / start.sh       # 统一启动脚本（检查/安装环境 + 启动后端与桌面前端）
 │
@@ -143,7 +149,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 |---------|------|
 | `projects.root_dir` | 项目工作目录（images/derived/datasets/runs/models） |
 | `projects.task_type` | 项目任务类型（默认 `yolo_detect`） |
-| `projects.pipeline_json` | 实例级流程图：`{schema_version:2, branches:[{id,name,labels}], nodes:[{id,tool_id,params,level,order,branch_id}]}`；旧流程自动归入 `default` 默认分支 |
+| `projects.pipeline_json` | 实例级流程图：`{schema_version:2, branches:[{id,name,labels}], nodes:[{id,tool_id,params,level,order,branch_id}], links?:[{from,to}]}`；`links` 为显式节点关系连线（前端按分支保存、后端校验同分支有效边），旧流程缺失时按相邻层级兼容生成；旧流程自动归入 `default` 默认分支 |
 | `projects.labels` | 标签关系表，持久化类别（共享标签池；分支可通过 `labels` 绑定独立子集） |
 | `samples.width/height` | 按需读取并缓存；未读取前可为 0，后端导出/推理会懒加载 |
 | `samples.meta_json` | 扩展元数据（如预处理派生图路径、`branch_derived[branch_id]` 分支链缓存信息） |
@@ -155,7 +161,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | `annotations.producer` | `manual` 或 `auto:<tool_id>...` |
 | `annotations.locked` | AI 标注默认锁定，避免人工误删 |
 | `annotations.branch_id / annotation_set_id` | 标注所属分支/标注集（默认 `default`）；各分支标注互相隔离，坐标真值统一为原图坐标 |
-| `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/log_json/result_json/output_dir`；训练任务 `train_yolo/train_paddleocr`，推理 `infer`，导出 `export_dataset/export_paddleocr`，预处理 `preprocess`；状态约定 `pending/running/success/failed/cancelled` |
+| `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/log_json/result_json/output_dir`；训练任务 `train_yolo/train_paddleocr`（由统一工具 `model_train` 按 framework 映射），推理 `infer`，导出 `export_dataset/export_paddleocr`（由统一工具 `export_dataset` 按 format 路由），预处理 `preprocess`；状态约定 `pending/running/success/failed/cancelled` |
 
 ### 3.3 索引与迁移
 
@@ -237,13 +243,14 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | POST | `/api/preprocess/branch` | 按分支完整预处理链生成/复用派生图（同步单张预览/兼容）：按 `(sample_id, chain_hash)` 缓存到 `derived/branches/<branch>/`，返回 `affine/steps/cached` |
 | POST | `/api/preprocess/tasks` | 创建后台分支预处理任务（整批派生图，进度/日志/取消，结果含 `processed/total/cached/generated/chain_hash/ops`） |
 | GET/POST | `/api/preprocess/tasks/{job_id}` / `cancel` | 查询/取消预处理任务；`GET /api/preprocess/projects/{id}/preprocess-tasks` 列表 |
-| POST | `/api/detection/run` | 同步推理（保留兼容）：`tool_id/node_id/task/model/conf/iou/branch_id/image_source`；Mock 按任务输出 rect/poly/obb/keypoint/cls/ocr_quad，结果按 `auto:<tool_id>:<node_id>` 归属并写入指定分支；`image_source=preprocessed` 使用分支预处理链并把坐标映射回原图 |
-| POST | `/api/detection/tasks` | 创建后台推理任务（非阻塞）：返回任务 `{id,status,progress,result,logs,mock,...}`；支持 `sample_ids/project_id/branch_id/image_source/name/mock_interval` |
+| GET | `/api/detection/engines` | 推理引擎可用性状态（Mock/YOLO/PaddleOCR 的 `available` 与安装/权重提示，未安装不阻塞启动） |
+| POST | `/api/detection/run` | 同步推理（保留兼容）：`tool_id/node_id/task/model/conf/iou/branch_id/image_source/engine`；`engine=mock` 强制 Mock，`auto` 真实引擎优先、缺失回退 Mock 并返回 `fallback_reason`，显式 `yolo/paddleocr` 缺失返回 400；结果按 `auto:<tool_id>:<node_id>:<task>:<actual_engine>` 归属并写入指定分支；`image_source=preprocessed` 使用分支预处理链并把坐标映射回原图 |
+| POST | `/api/detection/tasks` | 创建后台推理任务（非阻塞）：返回任务 `{id,status,progress,result,logs,mock,...}`；支持 `sample_ids/project_id/branch_id/image_source/name/mock_interval/engine`；结果 `result` 含 `engine/requested_engine/fallback_reason` |
 | GET | `/api/detection/tasks/{job_id}` | 推理任务状态/进度/结果（`result.total/processed/failed/total_results/failed_samples`） |
 | POST | `/api/detection/tasks/{job_id}/cancel` | 取消推理任务（运行中协作式停止，已完成样本结果保留） |
 | GET | `/api/detection/projects/{id}/inference-tasks` | 项目最近推理任务列表 |
 | GET | `/api/sam/models` | SAM 2.1 模型目录（`sam2_tiny / sam2_small / sam2_base_plus / sam2_large`，返回权重目录 `backend/model_zoo/sam/` 与安装状态） |
-| POST | `/api/sam/segment` | SAM 交互式辅助分割：按点提示（`[x,y,label]`，1 正/0 负）或框提示 `[x1,y1,x2,y2]` 返回多边形（当前 Mock） |
+| POST | `/api/sam/segment` | SAM 交互式辅助分割：按点提示（`[x,y,label]`，1 正/0 负）或框提示 `[x1,y1,x2,y2]` 返回原图坐标多边形；`engine=auto` 优先通过 others/yolo 的 ultralytics SAM 加载 `model_zoo/sam` 权重，缺失/失败回退 Mock 并返回 `fallback_reason`；`engine=mock` 强制 Mock |
 | GET | `/api/models/catalog` | 统一模型目录（预置 SAM 模型、魔搭/HuggingFace/镜像/直链源信息、本地安装状态） |
 | POST | `/api/models/download` | 启动模型下载任务（`model_id` 或自定义 `source/repo/file/url/category/filename/overwrite`），后台流式落盘到 `backend/model_zoo/` |
 | GET | `/api/models/downloads` / `/api/models/downloads/{job_id}` | 下载任务列表 / 进度状态（`pending/running/success/failed/cancelled`、progress、downloaded/total） |
@@ -262,7 +269,23 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | GET | `/api/export/datasets/{project_id}` | 扫描项目 datasets 下的数据集与 manifest |
 | POST | `/api/import/dataset` | 导入标准数据集（VOC/YOLO(det/seg/OBB/Pose/Classify)/COCO/PaddleOCR rec，支持自动识别、标签映射、跳过重复/覆盖导入） |
 
-`/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|yolo_obb|yolo_pose|yolo_cls|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed, generate_configs, branch_id`。单分支项目输出到 `<输出目录>/<格式>/`；多分支项目输出到 `<输出目录>/<格式>/<branch_id>/`，且只读取该分支标注与该分支预处理链。PaddleOCR 导出同样支持 `branch_id/image_source`。
+`/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|yolo_obb|yolo_pose|yolo_cls|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed, generate_configs, branch_id, merge_branches`。单分支项目输出到 `<输出目录>/<格式>/`；多分支项目输出到 `<输出目录>/<格式>/<branch_id>/`，且只读取该分支标注与该分支预处理链。PaddleOCR 导出同样支持 `branch_id/image_source/merge_branches`。
+
+导出页提供「合并所有分支为单个数据集」勾选（`merge_branches`）：勾选后预览与导出忽略分支过滤而汇总全部分支标注，输出到 `<输出目录>/<格式>/` 单数据集目录，manifest 记录 `merge_branches=true / branch_id=merged`；取消勾选保持原分支/分支子目录行为。
+
+工具层已合并为统一 `export_dataset` 节点：`format` 额外支持 `paddleocr_det|paddleocr_rec`；前端与流程执行按 `format` 路由到 PaddleOCR 导出任务，旧流程中的 `export_yolo/export_paddleocr` 节点在规范化时自动迁移到 `export_dataset`（`mode` 转换为 `format=paddleocr_{mode}`）。
+
+### 5.7 数据集合并
+
+| 方法 | 路由 | 说明 |
+|------|------|------|
+| POST | `/api/merge/tasks` | 创建后台合并任务；`dataset_paths` 输入多个同类型数据集，`output_dir` 留空自动生成到项目 `datasets/merged_<类型>_<时间>` |
+| GET | `/api/merge/tasks/{job_id}` | 合并任务状态/进度/日志/结果（`output_dir/exported_images/total_boxes/classes/splits/sources`） |
+| POST | `/api/merge/tasks/{job_id}/cancel` | 取消合并任务（协作式检查点） |
+| GET | `/api/merge/projects/{id}/merge-tasks` | 项目合并任务列表 |
+| POST | `/api/merge/run` | 同步合并（调试/兼容） |
+
+合并服务 `backend/services/dataset_merge.py` 支持 `yolo_det/yolo_seg/yolo_obb/yolo_pose/yolo_cls/coco_det/coco_seg/paddleocr_det/paddleocr_rec`：自动识别 manifest/目录格式，仅允许同类型合并；`class_strategy=union/strict`、`conflict_policy=rename/skip/overwrite`、`split_policy=keep/resplit`（`val_ratio/test_ratio/seed`）；合并结果写入标准目录与 `manifest.json`（记录来源与策略）。流程中执行 `merge_dataset` 节点会在完成后把输出目录自动绑定到后继 `model_train` 节点。
 
 ### 5.6 训练池
 
@@ -271,6 +294,8 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | GET/POST | `/api/projects/{id}/jobs` | 任务列表（默认仅训练池任务，`include_infer=true` 可含推理任务）/创建训练任务（返回状态、进度、日志 `logs`、`mock`、`cancel_requested`、`result`） |
 | GET | `/api/jobs/{job_id}` | 单个任务详情 |
 | POST | `/api/jobs/{job_id}/cancel` | 取消任务：`pending` 直接取消；`running` 通过协作式取消事件停止并标记 `cancelled`（终态任务保持不变） |
+
+工具层已合并为统一 `model_train` 节点：`params.framework` 选择 `yolo` 或 `paddleocr`，训练页按框架映射到 `train_yolo/train_paddleocr` 任务并加入训练池；流程执行训练节点时若已配置 `dataset_path` 则直接提交训练池任务（不阻塞等待训练完成），未配置时失败并提示先选择数据集。旧流程中的 `train_yolo/train_paddleocr` 节点自动迁移到 `model_train`。
 
 训练池后端（`backend/services/job_service.py`）：单 worker 顺序执行；任务状态统一在 `backend/services/task_status.py`；`params.mock=true` 时运行 Mock 长训练（`mock_steps/mock_interval`，产物写入 `runs/job_<id>/mock/mock_result.json`），支持进度/日志/取消；真实 YOLO 训练接入 epoch 回调进度与取消检查，PaddleOCR 未接入时失败提示可使用 Mock 模式。
 
@@ -351,7 +376,7 @@ coco_det|coco_seg/
 - 新建项目对话框：输入项目名称并选择项目/流程模板（空白、YOLO 检测/分割/OBB/姿态/分类、OCR），创建时由后端带出任务类型、标签与流程节点；
 - 菜单栏最前面的「主页」可随时保存待同步数据并返回启动首页；菜单栏不再单独提供「项目管理」菜单；
 - 打开项目后切换为工作区，左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、分支下拉与「＋ 新建分支 / 删除分支」、流程节点视图（按当前分支分组显示，只编辑该分支节点）；新建分支时可选择从当前分支复制人工标注（分支间标注互不污染）；启动首页时隐藏该 Dock；
-- 流程串行语义与节点状态：执行固定按 `(level, order)` 串行（层级从上到下、同层从左到右，同层仅并列展示）；节点卡片显示状态（`pending/running/success/failed/stale`，对应边框/状态圆点与 tooltip 详情）；右键节点支持「执行此节点」「执行到此节点（串行至此）」「清除节点状态」，失败时定位到节点名称/ID 与错误上下文并停止后续节点；节点参数变更使其及同分支下游过期，分支结构变更使该分支已执行节点过期，单节点重跑使未包含在本次执行内的下游过期；推理节点执行走后台推理任务并轮询进度；
+- 流程串行语义与节点状态：执行固定按 `(level, order)` 串行（层级从上到下、同层从左到右，同层仅并列展示）；节点关系连线可配置：右键节点提供「上一个节点：…」「后一个节点：…」子菜单，可勾选/取消或「清除已选」重选前后节点，重选后画布箭头立即刷新并随 pipeline 的 `links` 持久化（分支间隔离）；旧流程无 `links` 时按相邻层级兼容生成关系，拖拽节点/并列添加后默认不再自动连接后续节点；空白处右键提供「刷新界面」，按显式连接关系做串并层级布局（串行纵向、分叉并列同层横向居中）并同步层级/顺序、重绘连线、清除选中与适应视图；节点卡片显示状态（`pending/running/success/failed/stale`，对应边框/状态圆点与 tooltip 详情）；右键节点支持「执行此节点」「执行到此节点（串行至此）」「清除节点状态」，失败时定位到节点名称/ID 与错误上下文并停止后续节点；节点参数变更使其及同分支下游过期，分支结构变更使该分支已执行节点过期，单节点重跑使未包含在本次执行内的下游过期；推理节点执行走后台推理任务并轮询进度；
 - 右侧 `FlowWorkspace`：按节点 `kind/page` 路由到对应工具页；
 - 底部状态栏：流程/标注操作消息、标注保存状态（保存中/已保存时间/保存失败已回滚）。
 
@@ -390,8 +415,9 @@ coco_det|coco_seg/
 | `preprocess` | 传统预处理 | preprocess_resize/rotate/gray/denoise/brightness |
 | `annotate` | 人工标注 | manual_label（统一人工标注：矩形/多边形/画笔/OBB/关键点/分类）, ocr_label |
 | `infer` | AI 推理 | model_infer（统一模型推理：任务类型 + 模型下拉；Mock 按任务输出对应类型标注） |
-| `export` | 数据集导出 | export_yolo, export_paddleocr |
-| `train` | 训练 | train_yolo, train_paddleocr |
+| `export` | 数据集导出 | export_dataset（统一 YOLO / COCO / PaddleOCR det、rec） |
+| `merge` | 数据集合并 | merge_dataset（多份同类型外部数据集合并，类别/重名/划分策略，支持后台任务） |
+| `train` | 训练 | model_train（统一训练工具：framework=yolo/paddleocr，负责加入训练池） |
 
 ---
 
@@ -455,6 +481,7 @@ python tests\test_p1_infer_tasks.py
 python tests\test_p1_flow_status.py
 python tests\test_p1_export_tasks.py
 python tests\test_p1_sample_tool_ux.py
+python tests\test_p2_engines.py
 python tests\test_p4_prepare.py
 ```
 
@@ -469,7 +496,7 @@ python tests\test_p4_prepare.py
 步骤4: 在标注页标注矩形/多边形/画笔/OCR 四点框，右侧管理标签与类别
 步骤5: 可选：执行预处理生成派生图预览；添加「模型推理」节点，下拉选择任务
        （检测/分割/OBB/姿态/分类/OCR）与模型，执行 Mock 推理生成对应类型 AI 预标注
-步骤6: 打开导出节点，选择格式（YOLO/COCO、检测/分割）、图片来源（原图/预处理后）、
-        val/test 比例与 seed → 生成数据集到 输出目录/<格式>/ 
-步骤7: 训练页选择数据集加入训练池，后端 JobWorker 顺序执行
+步骤6: 打开「导出数据集」节点，选择格式（YOLO/COCO/PaddleOCR det、rec）、图片来源（原图/预处理后）、
+        val/test 比例与 seed → 导出数据集到 输出目录/<格式>/
+步骤7: 打开「模型训练」节点选择框架（YOLO/PaddleOCR）、数据集与参数，加入训练池或让流程执行节点自动提交任务，后端 JobWorker 顺序执行
 ```

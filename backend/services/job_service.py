@@ -23,6 +23,8 @@ from backend.services.dataset_export import (
     export_dataset,
     export_paddleocr_dataset,
 )
+from backend.services.dataset_merge import merge_datasets
+from backend.services.inference_engines import EngineUnavailable
 from backend.services.inference_service import (
     MOCK_ENGINE,
     normalize_request,
@@ -44,6 +46,7 @@ TRAIN_JOB_TYPES = {"train_yolo", "train_paddleocr"}
 INFER_JOB_TYPE = "infer"
 EXPORT_JOB_TYPES = {"export_dataset", "export_paddleocr"}
 PREPROCESS_JOB_TYPE = "preprocess"
+MERGE_JOB_TYPE = "merge_dataset"
 _LOG_MAX_LINES = 300
 
 JobCancelled = TaskCancelled
@@ -106,6 +109,14 @@ def job_to_dict(job: JobModel) -> Dict[str, Any]:
                 cancel_requested = bool(w.is_cancel_requested(job.id))
             except Exception:  # noqa: BLE001
                 cancel_requested = False
+    result = _load_result(job)
+    is_mock = _is_mock(params)
+    if job.job_type == INFER_JOB_TYPE:
+        if result.get("engine"):
+            is_mock = str(result.get("engine")) == "mock"
+        else:
+            req = str(params.get("engine") or MOCK_ENGINE).strip().lower()
+            is_mock = req in ("", "mock")
     return {
         "id": job.id,
         "project_id": job.project_id,
@@ -120,9 +131,9 @@ def job_to_dict(job: JobModel) -> Dict[str, Any]:
         "created_at": job.created_at or "",
         "updated_at": job.updated_at or "",
         "logs": _load_logs(job),
-        "mock": _is_mock(params),
+        "mock": is_mock,
         "cancel_requested": cancel_requested,
-        "result": _load_result(job),
+        "result": result,
     }
 
 
@@ -321,23 +332,42 @@ def _run_infer_job(
     on_progress: Callable[..., None],
     cancel_event: threading.Event,
 ) -> tuple:
+    requested_engine = str(params.get("engine") or MOCK_ENGINE)
     meta = normalize_request(
         task=str(params.get("task") or "detect"),
         model=str(params.get("model") or ""),
         tool_id=str(params.get("tool_id") or "model_infer"),
         node_id=str(params.get("node_id") or ""),
         branch_id=str(params.get("branch_id") or "default"),
+        engine=requested_engine,
     )
     task = meta["task"]
     model = meta["model"]
     branch = meta["branch_id"]
+    requested = meta["requested_engine"]
     image_source = str(params.get("image_source") or "original")
     sample_ids = [int(x) for x in (params.get("sample_ids") or [])]
     total = len(sample_ids)
     mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
-    engine = str(params.get("engine") or MOCK_ENGINE)
+
+    def _tag(res: Dict[str, Any]) -> str:
+        actual = str(res.get("engine") or "")
+        if actual == "mock":
+            return "[Mock]"
+        if actual == "yolo":
+            return "[YOLO]"
+        if actual == "paddleocr":
+            return "[PaddleOCR]"
+        if requested == "mock":
+            return "[Mock]"
+        if requested == "auto":
+            return "[Auto]"
+        return f"[{requested}]"
+
     result: Dict[str, Any] = {
-        "engine": engine,
+        "engine": MOCK_ENGINE if requested == "mock" else "",
+        "requested_engine": requested,
+        "fallback_reason": "",
         "task": task,
         "model": model,
         "tool_id": meta["tool_id"],
@@ -350,12 +380,14 @@ def _run_infer_job(
         "total_results": 0,
         "failed_samples": [],
     }
+    start_tag = _tag(result)
     on_progress(
         0.0,
-        f"[Mock] 推理中 0/{total} · 结果 0 · 失败 0",
-        f"[Mock] 开始推理：{total} 张样本 · 任务={task} · 模型={model} · 分支={branch}",
+        f"{start_tag} 推理中 0/{total} · 结果 0 · 失败 0",
+        f"{start_tag} 开始推理：{total} 张样本 · 任务={task} · 模型={model} · 分支={branch}",
         result=dict(result),
     )
+    engine_logged = False
     for sid in sample_ids:
         if cancel_event.is_set():
             raise JobCancelled()
@@ -372,15 +404,17 @@ def _run_infer_job(
                     "sample_id": sid, "error": "样本不存在",
                 })
             pct = result["processed"] / max(1, total)
+            tag = _tag(result)
             msg = (
-                f"[Mock] 推理中 {result['processed']}/{total} · "
+                f"{tag} 推理中 {result['processed']}/{total} · "
                 f"结果 {result['total_results']} · 失败 {result['failed']}"
             )
             on_progress(
-                pct, msg, f"[Mock] 样本 #{sid} 推理失败：样本不存在",
+                pct, msg, f"{tag} 样本 #{sid} 推理失败：样本不存在",
                 result=dict(result),
             )
             continue
+        engine_info: Dict[str, Any] = {}
         try:
             dets = run_inference_sample(
                 db,
@@ -391,14 +425,21 @@ def _run_infer_job(
                 task=task,
                 model=model,
                 conf=float(params.get("conf") or 0.45),
+                iou=float(params.get("iou") or 0.5),
                 branch_id=branch,
                 image_source=image_source,
+                engine=requested,
                 delete_existing=True,
                 commit=False,
                 strict=True,
+                info=engine_info,
             )
             db.commit()
         except JobCancelled:
+            db.rollback()
+            raise
+        except EngineUnavailable:
+            # 显式引擎环境/加载失败属于任务级错误，直接失败并保留明确安装提示
             db.rollback()
             raise
         except Exception as exc:  # noqa: BLE001 - 单样本失败计入失败数并继续
@@ -413,24 +454,40 @@ def _run_infer_job(
                     "error": err,
                 })
             pct = result["processed"] / max(1, total)
+            tag = _tag(result)
             msg = (
-                f"[Mock] 推理中 {result['processed']}/{total} · "
+                f"{tag} 推理中 {result['processed']}/{total} · "
                 f"结果 {result['total_results']} · 失败 {result['failed']}"
             )
             on_progress(
-                pct, msg, f"[Mock] 样本 #{sid} 推理失败：{err}",
+                pct, msg, f"{tag} 样本 #{sid} 推理失败：{err}",
                 result=dict(result),
             )
             continue
+        if engine_info:
+            new_engine = str(engine_info.get("engine") or "")
+            new_fallback = str(engine_info.get("fallback_reason") or "")
+            if new_engine:
+                result["engine"] = new_engine
+            if new_fallback:
+                result["fallback_reason"] = new_fallback
         result["processed"] += 1
         result["total_results"] += len(dets)
         pct = result["processed"] / max(1, total)
+        tag = _tag(result)
+        extra_log = ""
+        if not engine_logged:
+            engine_logged = True
+            if result.get("fallback_reason"):
+                extra_log = f"{tag} 真实引擎不可用，已回退 Mock：{result['fallback_reason']}；"
+            else:
+                extra_log = f"{tag} 引擎就绪：engine={result.get('engine') or requested} model={model}；"
         msg = (
-            f"[Mock] 推理中 {result['processed']}/{total} · "
+            f"{tag} 推理中 {result['processed']}/{total} · "
             f"结果 {result['total_results']} · 失败 {result['failed']}"
         )
         on_progress(
-            pct, msg, f"[Mock] 样本 #{sid} 完成：{len(dets)} 条结果",
+            pct, msg, f"{extra_log}{tag} 样本 #{sid} 完成：{len(dets)} 条结果",
             result=dict(result),
         )
     if cancel_event.is_set():
@@ -448,6 +505,7 @@ def _run_export_job(
 ) -> tuple:
     branch = str(params.get("branch_id") or "default")
     image_source = str(params.get("image_source") or "original")
+    merge_branches = bool(params.get("merge_branches", False))
     mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
 
     def _progress(pct: float, message: str, log_line: str = "") -> None:
@@ -465,6 +523,7 @@ def _run_export_job(
             copy_images=bool(params.get("copy_images", True)),
             branch_id=branch,
             image_source=image_source,
+            merge_branches=merge_branches,
             on_progress=_progress,
             cancel_event=cancel_event,
         )
@@ -482,9 +541,42 @@ def _run_export_job(
             seed=int(params.get("seed", 42) or 0),
             generate_configs=bool(params.get("generate_configs", False)),
             branch_id=branch,
+            merge_branches=merge_branches,
             on_progress=_progress,
             cancel_event=cancel_event,
         )
+    return str(result.get("output_dir") or ""), result
+
+
+def _run_merge_job(
+    db: Session,
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[..., None],
+    cancel_event: threading.Event,
+) -> tuple:
+    mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
+
+    def _progress(pct: float, message: str, log_line: str = "") -> None:
+        on_progress(pct, message, log_line)
+        if mock_interval > 0:
+            _sleep_cancellable(mock_interval, cancel_event)
+
+    result = merge_datasets(
+        project,
+        dataset_paths=list(params.get("dataset_paths") or []),
+        output_dir=str(params.get("output_dir") or ""),
+        copy_images=bool(params.get("copy_images", True)),
+        class_strategy=str(params.get("class_strategy") or "union"),
+        conflict_policy=str(params.get("conflict_policy") or "rename"),
+        split_policy=str(params.get("split_policy") or "keep"),
+        val_ratio=float(params.get("val_ratio", 0.2) or 0.0),
+        test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
+        seed=int(params.get("seed", 42) or 0),
+        on_progress=_progress,
+        cancel_event=cancel_event,
+    )
     return str(result.get("output_dir") or ""), result
 
 
@@ -624,6 +716,10 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
                 output_dir, result_payload = _run_preprocess_job(
                     db, job, project, params, on_progress, event
                 )
+            elif job.job_type == MERGE_JOB_TYPE:
+                output_dir, result_payload = _run_merge_job(
+                    db, job, project, params, on_progress, event
+                )
             elif mock:
                 output_dir = _run_mock_train(job, project, params, on_progress, event)
             elif job.job_type == "train_yolo":
@@ -637,12 +733,21 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
             job.output_dir = output_dir
             if job.job_type == INFER_JOB_TYPE:
                 res = result_payload or _load_result(job)
+                actual = str(res.get("engine") or "mock")
+                tag = (
+                    "[Mock]" if actual == "mock"
+                    else "[YOLO]" if actual == "yolo"
+                    else "[PaddleOCR]" if actual == "paddleocr"
+                    else f"[{actual}]"
+                )
                 summary = (
-                    f"[Mock] 推理完成：已处理 {res.get('processed', 0)}/{res.get('total', 0)}"
+                    f"{tag} 推理完成：已处理 {res.get('processed', 0)}/{res.get('total', 0)}"
                     f" · 结果 {res.get('total_results', 0)} 条"
                 )
                 if res.get("failed"):
                     summary += f" · 失败 {res['failed']}"
+                if res.get("fallback_reason"):
+                    summary += f" · 已回退 Mock（{res['fallback_reason']}）"
                 _write_state(
                     db, job,
                     status=STATUS_SUCCESS,
@@ -681,6 +786,21 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
                     log_line=summary,
                     result=res,
                 )
+            elif job.job_type == MERGE_JOB_TYPE:
+                res = result_payload or _load_result(job)
+                summary = (
+                    f"数据集合并完成：{res.get('output_dir', '')}"
+                    f" · 图片 {res.get('exported_images', 0)}"
+                    f" · 标注 {res.get('total_boxes', 0)}"
+                )
+                _write_state(
+                    db, job,
+                    status=STATUS_SUCCESS,
+                    progress=1.0,
+                    message=summary,
+                    log_line=summary,
+                    result=res,
+                )
             else:
                 _write_state(
                     db, job,
@@ -693,14 +813,15 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
             res = _load_result(job)
             msg = "已取消"
             if job.job_type in (
-                INFER_JOB_TYPE, PREPROCESS_JOB_TYPE, *EXPORT_JOB_TYPES
+                INFER_JOB_TYPE, PREPROCESS_JOB_TYPE, *EXPORT_JOB_TYPES,
+                MERGE_JOB_TYPE,
             ):
                 if res.get("total") is not None:
                     msg = (
                         f"已取消（已处理 {res.get('processed', 0)}/"
                         f"{res.get('total', 0)}）"
                     )
-                if job.job_type in EXPORT_JOB_TYPES:
+                if job.job_type in (*EXPORT_JOB_TYPES, MERGE_JOB_TYPE):
                     msg += "；部分文件可能保留，重跑将覆盖目标目录"
             _write_state(
                 db, job,
@@ -850,8 +971,9 @@ def create_inference_job(
     if not project:
         raise ValueError("项目不存在")
     payload = dict(params or {})
-    payload.setdefault("engine", MOCK_ENGINE)
-    payload.setdefault("mock", True)
+    requested_engine = str(payload.get("engine") or MOCK_ENGINE).strip().lower() or MOCK_ENGINE
+    payload["engine"] = requested_engine
+    payload["mock"] = requested_engine == MOCK_ENGINE
     return _create_task_job(
         db, project_id, INFER_JOB_TYPE, payload,
         name=name, default_name="推理任务", initial_message="已加入推理队列",
@@ -921,6 +1043,18 @@ def create_preprocess_job(
     return _create_task_job(
         db, project_id, PREPROCESS_JOB_TYPE, dict(params or {}),
         name=name, default_name="预处理任务", initial_message="已加入预处理队列",
+    )
+
+
+def create_merge_job(
+    db: Session,
+    project_id: int,
+    params: Dict[str, Any],
+    name: str = "",
+) -> Dict[str, Any]:
+    return _create_task_job(
+        db, project_id, MERGE_JOB_TYPE, dict(params or {}),
+        name=name, default_name="合并任务", initial_message="已加入合并队列",
     )
 
 

@@ -55,6 +55,7 @@ def preview_export(
     format: str = "yolo_det",
     branch_id: str = "default",
     image_source: str = "original",
+    merge_branches: bool = False,
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
@@ -106,7 +107,7 @@ def preview_export(
     for sm in project.samples:
         shape_count = 0
         for ann in sm.annotations:
-            if str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
+            if not merge_branches and str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
                 continue
             if ann.type not in allowed_types:
                 continue
@@ -154,7 +155,8 @@ def preview_export(
         empty=empty,
         requested_image_source=requested_source,
         image_source=effective_source,
-        branch_id=branch,
+        branch_id="merged" if merge_branches else branch,
+        merge_branches=bool(merge_branches),
         preprocess_chain=chain,
         fallback_note=fallback_note,
         cached_derived=cached_derived,
@@ -178,6 +180,7 @@ def _export_dataset(body: ExportRequest, db: Session):
         seed=body.seed,
         generate_configs=body.generate_configs,
         branch_id=body.branch_id,
+        merge_branches=body.merge_branches,
     )
 
 
@@ -200,6 +203,7 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
         include_auto=body.include_auto,
         copy_images=body.copy_images,
         branch_id=body.branch_id,
+        merge_branches=body.merge_branches,
         image_source=body.image_source,
     )
     return ExportResponse(**report)
@@ -225,6 +229,7 @@ def create_export_dataset_task(body: ExportRequest, db: Session = Depends(get_db
         "seed": body.seed,
         "generate_configs": body.generate_configs,
         "branch_id": body.branch_id,
+        "merge_branches": body.merge_branches,
         "mock_interval": body.mock_interval,
     }
     return job_service.create_export_job(
@@ -246,6 +251,7 @@ def create_export_paddleocr_task(body: ExportPaddleOCRRequest, db: Session = Dep
         "include_auto": body.include_auto,
         "copy_images": body.copy_images,
         "branch_id": body.branch_id,
+        "merge_branches": body.merge_branches,
         "image_source": body.image_source,
         "mock_interval": body.mock_interval,
     }

@@ -14,6 +14,7 @@ KIND_PREPROCESS = "preprocess"
 KIND_ANNOTATE = "annotate"
 KIND_INFER = "infer"
 KIND_EXPORT = "export"
+KIND_MERGE = "merge"
 KIND_TRAIN = "train"
 
 _inited = False
@@ -140,14 +141,15 @@ def _load_defaults() -> None:
             "description": "调整图像亮度",
             "params": [{"key": "factor", "label": "亮度系数", "type": "float", "default": 1.2, "min": 0.1, "max": 3.0}],
         },
-        "export_yolo": {
-            "id": "export_yolo", "name": "生成数据集", "group": "通用工具",
+        "export_dataset": {
+            "id": "export_dataset", "name": "导出数据集", "group": "通用工具",
             "category": "导出", "kind": KIND_EXPORT, "page": "export", "env": "common",
-            "description": "导出为 YOLO / COCO 数据集（检测/分割/OBB/姿态/分类，含训练验证划分）",
+            "description": "导出 YOLO / COCO（检测/分割/OBB/姿态/分类）与 PaddleOCR（det/rec）数据集（含训练验证划分与预处理图导出）",
             "params": [
                 {"key": "format", "label": "导出格式", "type": "combo", "default": "yolo_det",
                  "options": ["yolo_det", "yolo_seg", "yolo_obb", "yolo_pose", "yolo_cls",
-                             "coco_det", "coco_seg"]},
+                             "coco_det", "coco_seg", "paddleocr_det", "paddleocr_rec"]},
+                {"key": "merge_branches", "label": "合并分支为单个数据集", "type": "bool", "default": False},
                 {"key": "image_source", "label": "图片来源", "type": "combo", "default": "original",
                  "options": ["original", "preprocessed"]},
                 {"key": "val_ratio", "label": "验证集比例", "type": "float", "default": 0.2, "min": 0.0, "max": 0.9},
@@ -159,15 +161,33 @@ def _load_defaults() -> None:
                 {"key": "generate_configs", "label": "生成训练框架配置(COCO)", "type": "bool", "default": False},
             ],
         },
-        "export_paddleocr": {
-            "id": "export_paddleocr", "name": "导出OCR数据集", "group": "Paddle工具",
-            "category": "导出", "kind": KIND_EXPORT, "page": "export", "env": "common",
-            "description": "导出为 PaddleOCR 检测/识别格式数据集",
+        "merge_dataset": {
+            "id": "merge_dataset", "name": "数据集合并", "group": "通用工具",
+            "category": "数据集", "kind": KIND_MERGE, "page": "merge", "env": "common",
+            "description": "把多份同类型的已导出数据集（YOLO/COCO/PaddleOCR）合并为一个标准数据集，输出可直接用于模型训练",
             "params": [
-                {"key": "mode", "label": "导出模式", "type": "combo", "default": "det", "options": ["det", "rec"]},
+                {"key": "dataset_paths", "label": "输入数据集目录", "type": "list_paths", "default": []},
                 {"key": "output_dir", "label": "输出目录", "type": "str", "default": ""},
-                {"key": "include_auto", "label": "包含AI预标注", "type": "bool", "default": False},
                 {"key": "copy_images", "label": "复制图片", "type": "bool", "default": True},
+                {"key": "class_strategy", "label": "类别合并策略", "type": "combo", "default": "union",
+                 "options": [
+                     {"label": "按类别名合并并重映射", "value": "union"},
+                     {"label": "类别必须完全一致", "value": "strict"},
+                 ]},
+                {"key": "conflict_policy", "label": "重名文件处理", "type": "combo", "default": "rename",
+                 "options": [
+                     {"label": "自动重命名", "value": "rename"},
+                     {"label": "跳过", "value": "skip"},
+                     {"label": "覆盖", "value": "overwrite"},
+                 ]},
+                {"key": "split_policy", "label": "划分策略", "type": "combo", "default": "keep",
+                 "options": [
+                     {"label": "保留源划分", "value": "keep"},
+                     {"label": "合并后重新划分", "value": "resplit"},
+                 ]},
+                {"key": "val_ratio", "label": "验证集比例", "type": "float", "default": 0.2, "min": 0.0, "max": 0.9},
+                {"key": "test_ratio", "label": "测试集比例", "type": "float", "default": 0.0, "min": 0.0, "max": 0.9},
+                {"key": "seed", "label": "划分随机种子", "type": "int", "default": 42, "min": 0, "max": 999999},
             ],
         },
         "model_infer": {
@@ -181,31 +201,31 @@ def _load_defaults() -> None:
                              for k, s in _INFERENCE_TASKS.items()]},
                 {"key": "model", "label": "模型", "type": "combo", "default": "yolov8n",
                  "options": _INFERENCE_MODEL_OPTIONS},
+                {"key": "engine", "label": "推理引擎", "type": "combo", "default": "auto",
+                 "options": [
+                     {"label": "自动（真实优先，缺失回退 Mock）", "value": "auto"},
+                     {"label": "Mock（演示）", "value": "mock"},
+                 ]},
                 {"key": "conf", "label": "置信度阈值", "type": "float", "default": 0.45, "min": 0.0, "max": 1.0},
                 {"key": "iou", "label": "IoU 阈值", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0},
             ],
         },
-        "train_yolo": {
-            "id": "train_yolo", "name": "YOLO训练", "group": "YOLO工具",
-            "category": "训练", "kind": KIND_TRAIN, "page": "train", "env": "others/yolo",
-            "description": "选择标注数据集并加入训练池",
+        "model_train": {
+            "id": "model_train", "name": "模型训练", "group": "通用工具",
+            "category": "训练", "kind": KIND_TRAIN, "page": "train", "env": "common",
+            "description": "选择训练框架（YOLO / PaddleOCR）、数据集与超参数，将训练任务加入训练池",
             "params": [
+                {"key": "framework", "label": "训练框架", "type": "combo", "default": "yolo",
+                 "options": [
+                     {"label": "YOLO（Ultralytics）", "value": "yolo"},
+                     {"label": "PaddleOCR", "value": "paddleocr"},
+                 ]},
                 {"key": "model", "label": "基础模型", "type": "combo", "default": "yolov8n",
-                 "options": ["yolov8n", "yolov8s", "yolov8m", "yolov8l"]},
+                 "options": ["yolov8n", "yolov8s", "yolov8m", "yolov8l",
+                             "PP-OCRv4", "PP-OCRv5"]},
                 {"key": "epochs", "label": "训练轮数", "type": "int", "default": 100, "min": 1, "max": 1000},
-                {"key": "imgsz", "label": "输入尺寸", "type": "int", "default": 640, "min": 32, "max": 2048},
+                {"key": "imgsz", "label": "输入尺寸（YOLO）", "type": "int", "default": 640, "min": 32, "max": 2048},
                 {"key": "batch", "label": "批次大小", "type": "int", "default": 16, "min": 1, "max": 256},
-            ],
-        },
-        "train_paddleocr": {
-            "id": "train_paddleocr", "name": "PaddleOCR训练", "group": "Paddle工具",
-            "category": "训练", "kind": KIND_TRAIN, "page": "train", "env": "others/paddleocr",
-            "description": "选择 OCR 数据集并加入训练池",
-            "params": [
-                {"key": "model", "label": "基础模型", "type": "combo", "default": "PP-OCRv5",
-                 "options": ["PP-OCRv4", "PP-OCRv5"]},
-                {"key": "epochs", "label": "训练轮数", "type": "int", "default": 100, "min": 1, "max": 1000},
-                {"key": "batch", "label": "批次大小", "type": "int", "default": 8, "min": 1, "max": 256},
             ],
         },
         "tool_base": {

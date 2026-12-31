@@ -23,6 +23,36 @@ EMPTY_PIPELINE: Dict[str, Any] = {
     "nodes": [],
 }
 
+# 旧版分散工具节点 → 合并后的统一工具节点
+LEGACY_TOOL_IDS: Dict[str, str] = {
+    "export_yolo": "export_dataset",
+    "export_paddleocr": "export_dataset",
+    "train_yolo": "model_train",
+    "train_paddleocr": "model_train",
+}
+
+
+def migrate_legacy_node(tool_id: str, params: Any) -> tuple[str, Dict[str, Any]]:
+    """把旧导出/训练节点迁移到统一工具，并转换对应参数。"""
+    data = dict(params) if isinstance(params, dict) else {}
+    tid = str(tool_id or "")
+    mapped = LEGACY_TOOL_IDS.get(tid, tid)
+    if tid == "export_paddleocr":
+        mode = str(data.pop("mode", "det") or "det").strip().lower()
+        if mode not in ("det", "rec"):
+            mode = "det"
+        fmt = str(data.get("format") or "").strip()
+        if not fmt.startswith("paddleocr"):
+            data["format"] = f"paddleocr_{mode}"
+    elif tid == "export_yolo" and not str(data.get("format") or "").strip():
+        data["format"] = "yolo_det"
+    elif tid == "train_yolo":
+        data.setdefault("framework", "yolo")
+    elif tid == "train_paddleocr":
+        data.setdefault("framework", "paddleocr")
+        data.pop("imgsz", None)
+    return mapped, data
+
 
 def _clean_branch(raw: Any, fallback_id: str = "") -> Dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
@@ -69,6 +99,37 @@ def _normalize_branches(raw_branches: Any) -> List[Dict[str, Any]]:
     return branches
 
 
+def _normalize_links(raw_links: Any, nodes: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """校验节点关系连线：只保留同分支内、指向已存在节点的有效有向边。"""
+    if not isinstance(raw_links, list):
+        return []
+    node_branch = {str(n["id"]): str(n.get("branch_id") or DEFAULT_BRANCH_ID) for n in nodes}
+    links: List[Dict[str, str]] = []
+    seen = set()
+    for raw in raw_links:
+        if isinstance(raw, dict):
+            src = raw.get("from", raw.get("src", ""))
+            dst = raw.get("to", raw.get("dst", ""))
+        elif isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            src, dst = raw[0], raw[1]
+        else:
+            continue
+        src = str(src or "").strip()
+        dst = str(dst or "").strip()
+        if not src or not dst or src == dst:
+            continue
+        if src not in node_branch or dst not in node_branch:
+            continue
+        if node_branch[src] != node_branch[dst]:
+            continue
+        key = (src, dst)
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append({"from": src, "to": dst})
+    return links
+
+
 def normalize_pipeline(pipeline: Any) -> Dict[str, Any]:
     """校验并补齐节点默认参数与分支信息，返回标准结构。"""
     if not pipeline:
@@ -92,8 +153,9 @@ def normalize_pipeline(pipeline: Any) -> Dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError(f"pipeline.nodes[{idx}] 必须是对象")
         tool_id = str(raw.get("tool_id", "") or "")
+        tool_id, migrated = migrate_legacy_node(tool_id, raw.get("params"))
         if tool_id not in TOOL_REGISTRY:
-            raise ValueError(f"未知工具节点: {tool_id}")
+            raise ValueError(f"未知工具节点: {raw.get('tool_id', '')}")
         node_id = str(raw.get("id") or f"n{idx + 1}")
         if node_id in seen_ids:
             raise ValueError(f"节点 id 重复: {node_id}")
@@ -105,9 +167,7 @@ def normalize_pipeline(pipeline: Any) -> Dict[str, Any]:
             branch_ids.add(branch_id)
 
         params = dict(default_params(tool_id))
-        incoming = raw.get("params")
-        if isinstance(incoming, dict):
-            params.update(incoming)
+        params.update(migrated)
         nodes.append({
             "id": node_id,
             "tool_id": tool_id,
@@ -117,23 +177,29 @@ def normalize_pipeline(pipeline: Any) -> Dict[str, Any]:
             "branch_id": branch_id,
         })
 
-    return {
+    result: Dict[str, Any] = {
         "schema_version": 2,
         "branches": branches,
         "nodes": nodes,
     }
+    if "links" in pipeline:
+        result["links"] = _normalize_links(pipeline.get("links"), nodes)
+    return result
 
 
 def pipeline_from_tools(tool_ids: List[str]) -> Dict[str, Any]:
     """兼容旧版 tool_ids 列表，转换为默认分支的节点流程。"""
     nodes = []
-    for idx, tool_id in enumerate(tool_ids or []):
+    for idx, raw_tid in enumerate(tool_ids or []):
+        tool_id, migrated = migrate_legacy_node(str(raw_tid or ""), {})
         if tool_id not in TOOL_REGISTRY:
             continue
+        params = dict(default_params(tool_id))
+        params.update(migrated)
         nodes.append({
             "id": f"n{idx + 1}",
             "tool_id": tool_id,
-            "params": default_params(tool_id),
+            "params": params,
             "level": idx,
             "order": 0,
             "branch_id": DEFAULT_BRANCH_ID,

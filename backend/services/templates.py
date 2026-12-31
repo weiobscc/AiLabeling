@@ -21,8 +21,8 @@ PROJECT_TEMPLATES: List[Dict[str, Any]] = [
         "description": "加载图片 → 人工标注 → 导出 YOLO 检测数据集",
         "task_type": "yolo_detect",
         "labels": ["object"],
-        "tools": ["image_loader", "manual_label", "export_yolo"],
-        "params": {"export_yolo": {"format": "yolo_det"}},
+        "tools": ["image_loader", "manual_label", "export_dataset"],
+        "params": {"export_dataset": {"format": "yolo_det"}},
     },
     {
         "id": "yolo_seg",
@@ -30,8 +30,8 @@ PROJECT_TEMPLATES: List[Dict[str, Any]] = [
         "description": "加载图片 → 人工标注（多边形/画笔） → 导出 YOLO 分割数据集",
         "task_type": "yolo_seg",
         "labels": ["object"],
-        "tools": ["image_loader", "manual_label", "export_yolo"],
-        "params": {"export_yolo": {"format": "yolo_seg"}},
+        "tools": ["image_loader", "manual_label", "export_dataset"],
+        "params": {"export_dataset": {"format": "yolo_seg"}},
     },
     {
         "id": "yolo_obb",
@@ -39,8 +39,8 @@ PROJECT_TEMPLATES: List[Dict[str, Any]] = [
         "description": "加载图片 → 人工标注（OBB 旋转框） → 导出 YOLO OBB 数据集",
         "task_type": "yolo_obb",
         "labels": ["object"],
-        "tools": ["image_loader", "manual_label", "export_yolo"],
-        "params": {"export_yolo": {"format": "yolo_obb"}},
+        "tools": ["image_loader", "manual_label", "export_dataset"],
+        "params": {"export_dataset": {"format": "yolo_obb"}},
     },
     {
         "id": "yolo_pose",
@@ -48,8 +48,8 @@ PROJECT_TEMPLATES: List[Dict[str, Any]] = [
         "description": "加载图片 → 人工标注（关键点） → 导出 YOLO Pose 数据集",
         "task_type": "yolo_pose",
         "labels": ["person"],
-        "tools": ["image_loader", "manual_label", "export_yolo"],
-        "params": {"export_yolo": {"format": "yolo_pose"}},
+        "tools": ["image_loader", "manual_label", "export_dataset"],
+        "params": {"export_dataset": {"format": "yolo_pose"}},
     },
     {
         "id": "yolo_cls",
@@ -57,8 +57,8 @@ PROJECT_TEMPLATES: List[Dict[str, Any]] = [
         "description": "加载图片 → 人工标注（图像分类） → 导出 YOLO Classify 数据集",
         "task_type": "yolo_cls",
         "labels": ["class_a", "class_b"],
-        "tools": ["image_loader", "manual_label", "export_yolo"],
-        "params": {"export_yolo": {"format": "yolo_cls"}},
+        "tools": ["image_loader", "manual_label", "export_dataset"],
+        "params": {"export_dataset": {"format": "yolo_cls"}},
     },
     {
         "id": "ocr",
@@ -66,8 +66,8 @@ PROJECT_TEMPLATES: List[Dict[str, Any]] = [
         "description": "加载图片 → OCR 四点文本标注 → 导出 PaddleOCR 数据集",
         "task_type": "paddleocr_det",
         "labels": ["object"],
-        "tools": ["image_loader", "ocr_label", "export_paddleocr"],
-        "params": {"export_paddleocr": {"mode": "det"}},
+        "tools": ["image_loader", "ocr_label", "export_dataset"],
+        "params": {"export_dataset": {"format": "paddleocr_det"}},
     },
 ]
 

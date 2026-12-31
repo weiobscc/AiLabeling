@@ -1,4 +1,4 @@
-"""导出数据集工具页 —— YOLO 检测 / PaddleOCR 检测与识别格式，输出到项目目录。"""
+"""统一导出数据集页 —— YOLO / COCO / PaddleOCR 格式，输出到项目目录。"""
 from __future__ import annotations
 
 import os
@@ -57,9 +57,21 @@ QPushButton:hover { background: #FEF2F2; border-color: #FCA5A5; }
 QPushButton:disabled { color: #E2E8F0; border-color: #F1F5F9; background: #FFFFFF; }
 """
 
+_FORMAT_LABELS = {
+    "yolo_det": "YOLO 检测",
+    "yolo_seg": "YOLO 实例分割",
+    "yolo_obb": "YOLO 旋转框 OBB",
+    "yolo_pose": "YOLO 姿态 Pose",
+    "yolo_cls": "YOLO 分类 Classify",
+    "coco_det": "COCO 检测",
+    "coco_seg": "COCO 实例分割",
+    "paddleocr_det": "PaddleOCR 检测 det",
+    "paddleocr_rec": "PaddleOCR 识别 rec",
+}
+
 
 class ExportPage(QWidget):
-    """生成数据集导出页（支持 export_yolo / export_paddleocr 节点）。"""
+    """统一导出数据集页（单节点支持 YOLO / COCO / PaddleOCR 格式）。"""
 
     preview_ready = pyqtSignal(int, object)
     preview_failed = pyqtSignal(int, str)
@@ -69,7 +81,7 @@ class ExportPage(QWidget):
         self.ws = ws
         self.session = ws.session
         self._node_id = ""
-        self._tool_id = "export_yolo"
+        self._tool_id = "export_dataset"
         self._meta: dict = {}
         self._manual_dir = False
         self._loading = False
@@ -104,7 +116,7 @@ class ExportPage(QWidget):
         head.addWidget(icon_lbl)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        self.title = QLabel("生成数据集 · YOLO 检测格式导出")
+        self.title = QLabel("导出数据集 · 多格式导出")
         self.title.setStyleSheet(
             "font-size: 17px; font-weight: 700; color: #0F172A;"
         )
@@ -141,16 +153,15 @@ class ExportPage(QWidget):
         self.chk_configs = QCheckBox("生成训练框架配置(COCO)")
         self.chk_configs.setStyleSheet("font-size: 12px; color: #475569;")
         self.chk_configs.setVisible(False)
+        self.chk_merge_branches = QCheckBox("合并所有分支为单个数据集")
+        self.chk_merge_branches.setStyleSheet("font-size: 12px; color: #475569;")
+        self.chk_merge_branches.setToolTip(
+            "勾选后合并项目全部分支标注导出为一个数据集；取消则仅导出当前分支"
+        )
         opt.addWidget(self.chk_auto)
         opt.addWidget(self.chk_copy)
         opt.addWidget(self.chk_configs)
-        self.mode_label = QLabel("OCR模式：")
-        self.mode_label.setStyleSheet(_FIELD_LBL)
-        opt.addWidget(self.mode_label)
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("det（检测：整图+四点框）", "det")
-        self.mode_combo.addItem("rec（识别：裁剪文本图）", "rec")
-        opt.addWidget(self.mode_combo)
+        opt.addWidget(self.chk_merge_branches)
         self.btn_preview = QPushButton("刷新统计")
         self.btn_preview.setStyleSheet(_BTN)
         self.btn_preview.setIcon(fa_icon("refresh-cw", size=14))
@@ -159,7 +170,7 @@ class ExportPage(QWidget):
         opt.addWidget(self.btn_preview)
         cv.addLayout(opt)
 
-        # 数据集格式 / 图片来源 / 划分（export_yolo：YOLO 与 COCO，检测与实例分割）
+        # 数据集格式 / 图片来源 / 划分（统一导出：YOLO / COCO / PaddleOCR）
         self.ds_options = QWidget()
         ds_row = QHBoxLayout(self.ds_options)
         ds_row.setContentsMargins(0, 0, 0, 0)
@@ -168,15 +179,7 @@ class ExportPage(QWidget):
         lbl_fmt.setStyleSheet(_FIELD_LBL)
         ds_row.addWidget(lbl_fmt)
         self.format_combo = QComboBox()
-        for label, value in (
-            ("YOLO 检测", "yolo_det"),
-            ("YOLO 实例分割", "yolo_seg"),
-            ("YOLO 旋转框 OBB", "yolo_obb"),
-            ("YOLO 姿态 Pose", "yolo_pose"),
-            ("YOLO 分类 Classify", "yolo_cls"),
-            ("COCO 检测", "coco_det"),
-            ("COCO 实例分割", "coco_seg"),
-        ):
+        for value, label in _FORMAT_LABELS.items():
             self.format_combo.addItem(label, value)
         ds_row.addWidget(self.format_combo)
         lbl_src = QLabel("图片来源：")
@@ -187,31 +190,36 @@ class ExportPage(QWidget):
         self.source_combo.addItem("流程预处理后", "preprocessed")
         self.source_combo.setToolTip("选择流程预处理后，将按流程中的预处理节点生成图片并映射标注坐标")
         ds_row.addWidget(self.source_combo)
+        self.split_options = QWidget()
+        split_row = QHBoxLayout(self.split_options)
+        split_row.setContentsMargins(0, 0, 0, 0)
+        split_row.setSpacing(8)
         lbl_val = QLabel("验证：")
         lbl_val.setStyleSheet(_FIELD_LBL)
-        ds_row.addWidget(lbl_val)
+        split_row.addWidget(lbl_val)
         self.val_spin = QDoubleSpinBox()
         self.val_spin.setRange(0.0, 0.9)
         self.val_spin.setSingleStep(0.05)
         self.val_spin.setDecimals(2)
         self.val_spin.setValue(0.2)
-        ds_row.addWidget(self.val_spin)
+        split_row.addWidget(self.val_spin)
         lbl_test = QLabel("测试：")
         lbl_test.setStyleSheet(_FIELD_LBL)
-        ds_row.addWidget(lbl_test)
+        split_row.addWidget(lbl_test)
         self.test_spin = QDoubleSpinBox()
         self.test_spin.setRange(0.0, 0.9)
         self.test_spin.setSingleStep(0.05)
         self.test_spin.setDecimals(2)
         self.test_spin.setValue(0.0)
-        ds_row.addWidget(self.test_spin)
+        split_row.addWidget(self.test_spin)
         lbl_seed = QLabel("种子：")
         lbl_seed.setStyleSheet(_FIELD_LBL)
-        ds_row.addWidget(lbl_seed)
+        split_row.addWidget(lbl_seed)
         self.seed_spin = QSpinBox()
         self.seed_spin.setRange(0, 999999)
         self.seed_spin.setValue(42)
-        ds_row.addWidget(self.seed_spin)
+        split_row.addWidget(self.seed_spin)
+        ds_row.addWidget(self.split_options)
         ds_row.addStretch()
         cv.addWidget(self.ds_options)
 
@@ -246,7 +254,7 @@ class ExportPage(QWidget):
 
         act = QHBoxLayout()
         act.setSpacing(8)
-        self.btn_generate = QPushButton("生成数据集")
+        self.btn_generate = QPushButton("导出数据集")
         self.btn_generate.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_generate.setStyleSheet(_PRIMARY)
         self.btn_generate.setIcon(
@@ -312,7 +320,7 @@ class ExportPage(QWidget):
         self.chk_auto.toggled.connect(self._on_option_changed)
         self.chk_copy.toggled.connect(self._on_option_changed)
         self.chk_configs.toggled.connect(self._on_option_changed)
-        self.mode_combo.currentIndexChanged.connect(self._on_option_changed)
+        self.chk_merge_branches.toggled.connect(self._on_option_changed)
         self.format_combo.currentIndexChanged.connect(self._on_option_changed)
         self.source_combo.currentIndexChanged.connect(self._on_option_changed)
         self.val_spin.valueChanged.connect(self._on_option_changed)
@@ -335,21 +343,34 @@ class ExportPage(QWidget):
         super().hideEvent(event)
 
     # ------------------------------------------------------------------ #
-    def _mode(self) -> str:
-        data = self.mode_combo.currentData()
-        return data or "det"
-
     def _format(self) -> str:
         data = self.format_combo.currentData()
-        return data or "yolo_det"
+        return str(data or "yolo_det")
+
+    def _is_ocr(self, fmt: str = "") -> bool:
+        return str(fmt or self._format()).startswith("paddleocr")
+
+    def _mode(self) -> str:
+        return "rec" if self._format().endswith("_rec") else "det"
+
+    def _format_label(self, fmt: str = "") -> str:
+        key = str(fmt or self._format())
+        return _FORMAT_LABELS.get(key, key)
 
     def _image_source(self) -> str:
         return self.source_combo.currentData() or "original"
 
     def _format_folder(self) -> str:
-        if self._tool_id == "export_paddleocr":
-            return f"paddleocr_{self._mode()}"
         return self._format()
+
+    def _apply_format_visibility(self) -> None:
+        is_ocr = self._is_ocr()
+        self.split_options.setVisible(not is_ocr)
+        self.chk_configs.setVisible(
+            (not is_ocr) and self._format().startswith("coco")
+        )
+        name = str(self._meta.get("name") or "导出数据集")
+        self.title.setText(f"{name} · {self._format_label()}")
 
     def _default_dir(self) -> str:
         root = getattr(self.session, "root_dir", "") or ""
@@ -380,9 +401,13 @@ class ExportPage(QWidget):
     def _multi_branch(self) -> bool:
         return len(getattr(self.session, "branches", []) or []) > 1
 
+    def _merge_branches(self) -> bool:
+        chk = getattr(self, "chk_merge_branches", None)
+        return bool(chk is not None and chk.isChecked())
+
     def _target_dir(self) -> str:
         fmt_dir = os.path.join(self._current_dir(), self._format_folder())
-        if self._multi_branch():
+        if self._multi_branch() and not self._merge_branches():
             return os.path.join(fmt_dir, self._branch_id())
         return fmt_dir
 
@@ -392,31 +417,27 @@ class ExportPage(QWidget):
         self._meta = meta
         self._loading = True
         try:
-            is_ocr = tool_id == "export_paddleocr"
-            for w in (self.mode_label, self.mode_combo):
-                w.setVisible(is_ocr)
-            self.ds_options.setVisible(not is_ocr)
-            if is_ocr:
-                self.title.setText(f"{meta.get('name', '导出OCR数据集')} · PaddleOCR")
-                idx = self.mode_combo.findData(params.get("mode", "det"))
-                if idx >= 0:
-                    self.mode_combo.setCurrentIndex(idx)
-            else:
-                self.title.setText(f"{meta.get('name', '生成数据集')} · YOLO / COCO 导出")
-                idx = self.format_combo.findData(params.get("format", "yolo_det"))
-                if idx >= 0:
-                    self.format_combo.setCurrentIndex(idx)
-                idx = self.source_combo.findData(params.get("image_source", "original"))
-                if idx >= 0:
-                    self.source_combo.setCurrentIndex(idx)
-                self.val_spin.setValue(float(params.get("val_ratio", 0.2) or 0.0))
-                self.test_spin.setValue(float(params.get("test_ratio", 0.0) or 0.0))
-                self.seed_spin.setValue(int(params.get("seed", 42) or 0))
+            fmt = str(params.get("format") or "yolo_det")
+            if not fmt.startswith("paddleocr") and "format" not in params:
+                legacy_mode = str(params.get("mode") or "").strip().lower()
+                if legacy_mode in ("det", "rec"):
+                    fmt = f"paddleocr_{legacy_mode}"
+            idx = self.format_combo.findData(fmt)
+            if idx < 0:
+                idx = self.format_combo.findData("yolo_det")
+            if idx >= 0:
+                self.format_combo.setCurrentIndex(idx)
+            idx = self.source_combo.findData(params.get("image_source", "original"))
+            if idx >= 0:
+                self.source_combo.setCurrentIndex(idx)
+            self.val_spin.setValue(float(params.get("val_ratio", 0.2) or 0.0))
+            self.test_spin.setValue(float(params.get("test_ratio", 0.0) or 0.0))
+            self.seed_spin.setValue(int(params.get("seed", 42) or 0))
             self.chk_auto.setChecked(bool(params.get("include_auto", False)))
             self.chk_copy.setChecked(bool(params.get("copy_images", True)))
             self.chk_configs.setChecked(bool(params.get("generate_configs", False)))
-            self.chk_configs.setVisible(
-                not is_ocr and self._format().startswith("coco")
+            self.chk_merge_branches.setChecked(
+                bool(params.get("merge_branches", False))
             )
             out = str(params.get("output_dir") or "").strip()
             self._manual_dir = bool(out)
@@ -424,6 +445,7 @@ class ExportPage(QWidget):
             self.dir_edit.setText(out if out else self._default_dir())
         finally:
             self._loading = False
+        self._apply_format_visibility()
 
     def set_tool_info(self, name: str) -> None:
         self.title.setText(f"{name}")
@@ -433,30 +455,23 @@ class ExportPage(QWidget):
             return
         if not self._manual_dir:
             self._update_dir_display()
-        self.chk_configs.setVisible(
-            self._tool_id != "export_paddleocr" and self._format().startswith("coco")
-        )
+        self._apply_format_visibility()
         self.ws.update_active_node_params(self._collect_params())
         self.refresh()
 
     def _collect_params(self) -> dict:
-        params = {
+        return {
+            "format": self._format(),
+            "image_source": self._image_source(),
+            "val_ratio": float(self.val_spin.value()),
+            "test_ratio": float(self.test_spin.value()),
+            "seed": int(self.seed_spin.value()),
+            "generate_configs": self.chk_configs.isChecked(),
+            "merge_branches": self.chk_merge_branches.isChecked(),
             "include_auto": self.chk_auto.isChecked(),
             "copy_images": self.chk_copy.isChecked(),
             "output_dir": self._current_dir() if self._manual_dir else "",
         }
-        if self._tool_id == "export_paddleocr":
-            params["mode"] = self._mode()
-        else:
-            params.update({
-                "format": self._format(),
-                "image_source": self._image_source(),
-                "val_ratio": float(self.val_spin.value()),
-                "test_ratio": float(self.test_spin.value()),
-                "seed": int(self.seed_spin.value()),
-                "generate_configs": self.chk_configs.isChecked(),
-            })
-        return params
 
     def _browse(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "选择数据集输出目录", self._current_dir())
@@ -493,7 +508,16 @@ class ExportPage(QWidget):
     def refresh(self) -> None:
         self._update_dir_display()
         if hasattr(self, "branch_label"):
-            self.branch_label.setText(f"分支：{self._branch_name()}")
+            if self._merge_branches():
+                self.branch_label.setText("导出范围：全部分支合并")
+                self.branch_label.setToolTip(
+                    "已勾选合并所有分支为单个数据集，预处理链采用当前分支配置"
+                )
+            else:
+                self.branch_label.setText(f"分支：{self._branch_name()}")
+                self.branch_label.setToolTip(
+                    "只导出当前分支的标注入与预处理链图片"
+                )
         s = self.session
         if not s.samples or not s.project_id:
             self._preview_gen += 1
@@ -505,16 +529,18 @@ class ExportPage(QWidget):
             return
         if self._task_id is None:
             self.btn_generate.setEnabled(True)
-        is_ocr = self._tool_id == "export_paddleocr"
+        fmt = self._format()
+        is_ocr = self._is_ocr(fmt)
         ctx = {
             "project_id": int(s.project_id),
             "include_auto": self.chk_auto.isChecked(),
             "is_paddle": is_ocr,
             "mode": self._mode(),
-            "format": self._format(),
-            "fmt": f"paddleocr_{self._mode()}" if is_ocr else self._format(),
+            "format": fmt,
+            "fmt": fmt,
             "branch_id": self._branch_id(),
             "branch_name": self._branch_name(),
+            "merge_branches": self._merge_branches(),
             "requested_source": self._image_source(),
             "sample_count": len(s.samples),
             "no_manual": sum(1 for sm in s.samples if s.has_manual(sm)),
@@ -543,6 +569,7 @@ class ExportPage(QWidget):
                 format=ctx["fmt"],
                 branch_id=ctx["branch_id"],
                 image_source=ctx["requested_source"],
+                merge_branches=bool(ctx.get("merge_branches", False)),
             )
             self.preview_ready.emit(int(token), st)
         except Exception as exc:  # noqa: BLE001
@@ -569,11 +596,15 @@ class ExportPage(QWidget):
         else:
             img_note = "原图"
         src = "人工 + AI" if ctx.get("include_auto") else "仅人工真值"
+        merge_scope = "全部分支合并" if ctx.get("merge_branches") else (
+            f"分支：{ctx.get('branch_name')}"
+        )
         if ctx.get("is_paddle"):
+            mode = ctx.get("mode") or "det"
             self.preview_label.setText(
-                f"分支：{ctx.get('branch_name')}　来源：{src}　样本 {ctx.get('sample_count', 0)} 张\n"
+                f"{merge_scope}　来源：{src}　样本 {ctx.get('sample_count', 0)} 张\n"
                 f"图片源：{img_note}\n"
-                f"将导出 OCR 模式 {ctx.get('mode')}：{data.get('images', 0)} 张图 · "
+                f"将导出 PaddleOCR 模式 {mode}：{data.get('images', 0)} 张图 · "
                 f"{data.get('boxes', 0)} 个文本框（含文本 {data.get('texts', 0)} 条）\n"
                 f"输出：{ctx.get('target_dir')}"
                 + (f"\n（{data.get('empty', 0)} 张无有效OCR标注会被跳过）"
@@ -581,7 +612,7 @@ class ExportPage(QWidget):
             )
             return
         self.preview_label.setText(
-            f"分支：{ctx.get('branch_name')} · 格式：{ctx.get('format')}　来源：{src}\n"
+            f"{merge_scope} · 格式：{ctx.get('format')}　来源：{src}\n"
             f"图片源：{img_note}\n"
             f"样本 {ctx.get('sample_count', 0)} 张 · 人工已标注 {ctx.get('no_manual', 0)} 张\n"
             f"将导出：{data.get('images', 0)} 张图 · {data.get('boxes', 0)} 条标注 · "
@@ -614,7 +645,7 @@ class ExportPage(QWidget):
         self.session.flush_pending()
         api = get_api_client()
         branch = self._branch_id()
-        is_ocr = self._tool_id == "export_paddleocr"
+        is_ocr = self._is_ocr()
         try:
             if is_ocr:
                 job = api.start_export_paddleocr_task(
@@ -625,6 +656,7 @@ class ExportPage(QWidget):
                     copy_images=self.chk_copy.isChecked(),
                     branch_id=branch,
                     image_source=self._image_source(),
+                    merge_branches=self.chk_merge_branches.isChecked(),
                 )
             else:
                 job = api.start_export_dataset_task(
@@ -639,6 +671,7 @@ class ExportPage(QWidget):
                     seed=int(self.seed_spin.value()),
                     generate_configs=self.chk_configs.isChecked(),
                     branch_id=branch,
+                    merge_branches=self.chk_merge_branches.isChecked(),
                 )
         except Exception as exc:  # noqa: BLE001
             self.log.appendPlainText(f"[错误] 启动导出任务失败：{exc}")
@@ -747,7 +780,7 @@ class ExportPage(QWidget):
     def _render_report(self, report: dict) -> str:
         report_dir = os.path.abspath(report.get("output_dir", "") or self._target_dir())
         self._last_output_dir = report_dir
-        is_ocr = bool(getattr(self, "_task_is_ocr", self._tool_id == "export_paddleocr"))
+        is_ocr = bool(getattr(self, "_task_is_ocr", self._is_ocr()))
         mode = str(getattr(self, "_task_mode", self._mode()))
         lines = [
             report.get("summary", ""),
