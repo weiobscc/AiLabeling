@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon, QImageReader, QPixmap
+from PyQt6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -40,6 +40,24 @@ _COLLAPSE_H = 34    # 折叠时面板高度（仅折叠按钮）
 _THUMB_CACHE_MAX = 128   # 所有样本条共享缩略图缓存上限
 
 _THUMB_CACHE: "OrderedDict[str, QIcon]" = OrderedDict()
+
+_ROLE_INDEX = Qt.ItemDataRole.UserRole
+_ROLE_PATH = Qt.ItemDataRole.UserRole + 1
+_ROLE_FAILED = Qt.ItemDataRole.UserRole + 2
+_ROLE_LOADING = Qt.ItemDataRole.UserRole + 3
+
+_STATUS_FILTER_OPTIONS = [
+    ("all", "全部状态"),
+    ("pending", "待标注"),
+    ("labeled", "已标注"),
+    ("skipped", "已跳过"),
+]
+_STATUS_SHORT = {
+    "all": "全部",
+    "pending": "待标注",
+    "labeled": "已标注",
+    "skipped": "已跳过",
+}
 
 
 def _load_thumb_pixmap(path: str) -> QPixmap:
@@ -120,17 +138,20 @@ class SampleStrip(QWidget):
         super().__init__(parent)
         self.ws = ws
         self.session = ws.session
-        # 标签筛选（"" = 不过滤/全部）
+        # 标签筛选（"" = 不过滤/全部）与状态筛选（all/pending/labeled/skipped）
         self.filter_label: str = ""
+        self.filter_status: str = "all"
         # 当前可见项对应的 session 索引（过滤后，跨页）
         self._visible_idx: List[int] = []
         self._page = 0
         self._page_size = 8
         self._page_count = 1
         self._thumb_cache = _THUMB_CACHE
+        self._failed_thumbs: Set[str] = set()
         self._expanded = True
         self._filter_panel: QFrame | None = None
         self._filter_tree: QTreeWidget | None = None
+        self._status_tree: QTreeWidget | None = None
         self._build_ui()
         self.refresh()
 
@@ -291,16 +312,110 @@ class SampleStrip(QWidget):
             self._thumb_cache.popitem(last=False)
         return icon
 
+    @staticmethod
+    def _placeholder_icon(text: str, color: str, bg: str) -> QIcon:
+        pm = QPixmap(_THUMB, _THUMB_H)
+        pm.fill(QColor(bg))
+        painter = QPainter(pm)
+        painter.setPen(QColor(color))
+        font = QFont("Microsoft YaHei", 9)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, text)
+        painter.end()
+        return QIcon(pm)
+
+    def _set_loading_state(self, item: QListWidgetItem, sm) -> None:
+        item.setData(_ROLE_LOADING, True)
+        item.setData(_ROLE_FAILED, False)
+        item.setIcon(self._placeholder_icon("加载中…", "#64748B", "#F1F5F9"))
+        item.setText(f"{sm.name} · 加载中…")
+        item.setToolTip(f"{sm.path}\n缩略图加载中…")
+
+    def _set_failed_state(self, item: QListWidgetItem, sm) -> None:
+        self._failed_thumbs.add(sm.path)
+        item.setData(_ROLE_LOADING, False)
+        item.setData(_ROLE_FAILED, True)
+        item.setIcon(self._placeholder_icon("加载失败", "#DC2626", "#FEF2F2"))
+        item.setText(f"{sm.name} · 加载失败")
+        item.setToolTip(
+            f"{sm.path}\n缩略图加载失败，点击缩略图重试；若仍失败请检查文件是否存在"
+        )
+
+    def _load_thumb_for_row(self, row: int, path: str, sample_index: int) -> None:
+        if row < 0 or row >= self.list.count():
+            return
+        item = self.list.item(row)
+        if item is None or item.data(_ROLE_PATH) != path:
+            return
+        s = self.session
+        if sample_index < 0 or sample_index >= len(s.samples):
+            return
+        sm = s.samples[sample_index]
+        if path in self._failed_thumbs:
+            self._set_failed_state(item, sm)
+            return
+        icon = self._thumb_icon(path)
+        if icon is None:
+            self._set_failed_state(item, sm)
+            return
+        self._failed_thumbs.discard(path)
+        item.setData(_ROLE_LOADING, False)
+        item.setData(_ROLE_FAILED, False)
+        item.setIcon(icon)
+        self._apply_item_text(item, sm)
+
+    def retry_thumbnail(self, row: int) -> bool:
+        """重试指定行的缩略图加载（清空失败记录并异步重新读取）。"""
+        item = self.list.item(row)
+        if item is None:
+            return False
+        path = str(item.data(_ROLE_PATH) or "")
+        sample_index = item.data(_ROLE_INDEX)
+        if not path or sample_index is None:
+            return False
+        try:
+            sample_index = int(sample_index)
+        except (TypeError, ValueError):
+            return False
+        if sample_index < 0 or sample_index >= len(self.session.samples):
+            return False
+        sm = self.session.samples[sample_index]
+        self._failed_thumbs.discard(path)
+        self._set_loading_state(item, sm)
+        QTimer.singleShot(
+            0,
+            lambda r=row, p=path, i=sample_index: self._load_thumb_for_row(r, p, i),
+        )
+        return True
+
     def _filtered_indices(self) -> List[int]:
         """仅记录图片名/索引（不加载全部标注），供分页取用。"""
         s = self.session
         filter_lb = (self.filter_label or "").strip()
-        if not filter_lb:
-            return list(range(len(s.samples)))
-        return s.indices_with_label(filter_lb)
+        if filter_lb:
+            indices = s.indices_with_label(filter_lb)
+        else:
+            indices = list(range(len(s.samples)))
+        status = str(self.filter_status or "all")
+        if status != "all":
+            indices = [
+                i for i in indices
+                if str(getattr(s.samples[i], "status", "pending") or "pending") == status
+            ]
+        return indices
+
+    def set_status_filter(self, status: str) -> None:
+        valid = {key for key, _label in _STATUS_FILTER_OPTIONS}
+        self.filter_status = status if status in valid else "all"
+        self.refresh()
+
+    def set_label_filter(self, label: str) -> None:
+        self.filter_label = str(label or "").strip()
+        self.refresh()
 
     def _load_page(self) -> None:
-        """只加载当前页可见数量的缩略图（按照图片名/路径读取）。"""
+        """只加载当前页可见数量的缩略图（异步按需读取，先显示占位）。"""
         s = self.session
         self.list.blockSignals(True)
         self.list.clear()
@@ -311,16 +426,32 @@ class SampleStrip(QWidget):
             s.ensure_indices_loaded(page_indices)
         except Exception:  # noqa: BLE001
             pass
-        for i in page_indices:
+        pending: List[tuple] = []
+        for row, i in enumerate(page_indices):
             sm = s.samples[i]
             item = QListWidgetItem()
-            icon = self._thumb_icon(sm.path)
-            if icon is not None:
-                item.setIcon(icon)
-            self._apply_item_text(item, sm)
-            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setData(_ROLE_INDEX, i)
+            item.setData(_ROLE_PATH, sm.path)
+            item.setData(_ROLE_FAILED, False)
+            item.setData(_ROLE_LOADING, False)
             self.list.addItem(item)
+            if sm.path in self._failed_thumbs:
+                self._set_failed_state(item, sm)
+                continue
+            if sm.path in self._thumb_cache:
+                icon = self._thumb_icon(sm.path)
+                if icon is not None:
+                    item.setIcon(icon)
+                    self._apply_item_text(item, sm)
+                    continue
+            self._set_loading_state(item, sm)
+            pending.append((row, sm.path, i))
         self.list.blockSignals(False)
+        for row, path, i in pending:
+            QTimer.singleShot(
+                0,
+                lambda r=row, p=path, idx=i: self._load_thumb_for_row(r, p, idx),
+            )
         self._update_pager()
         self._highlight_current()
 
@@ -349,8 +480,11 @@ class SampleStrip(QWidget):
         end = min(start + self._page_size, len(self._visible_idx))
         for row, pos in enumerate(range(start, end)):
             item = self.list.item(row)
-            if item is not None:
-                self._apply_item_text(item, s.samples[self._visible_idx[pos]])
+            if item is None:
+                continue
+            if item.data(_ROLE_FAILED) or item.data(_ROLE_LOADING):
+                continue
+            self._apply_item_text(item, s.samples[self._visible_idx[pos]])
 
     def _highlight_current(self) -> None:
         """仅高亮当前页内的当前样本，不主动翻页。"""
@@ -425,6 +559,18 @@ class SampleStrip(QWidget):
         self._page_count = new_page_count
         self._page = target_page
 
+        # 空态提示区分“无样本”与“筛选无结果”
+        if getattr(s, "samples", None):
+            self.empty_label.setText(
+                "当前筛选条件下没有匹配的样本\n"
+                "请调整状态/类别筛选，或点击筛选面板中的「清除」"
+            )
+        else:
+            self.empty_label.setText(
+                "尚无样本 —— 点击左侧「添加图片」按钮，"
+                "或先在左侧流程运行「加载图片」选择文件夹"
+            )
+
         # 有样本 → 缩略图页；无样本 → 空态引导页（列表区域仍可见）
         self._stack.setCurrentIndex(0 if new_visible else 1)
         if unchanged:
@@ -438,10 +584,27 @@ class SampleStrip(QWidget):
             self._refresh_filter_panel()
 
     def _refresh_filter_button(self) -> None:
-        """刷新「标签筛选」按钮文字与图标。"""
-        text = self.filter_label or "所有类别"
+        """刷新筛选按钮文字与图标。"""
+        parts = []
+        if self.filter_label:
+            parts.append(self.filter_label)
+        status = str(self.filter_status or "all")
+        if status != "all":
+            parts.append(_STATUS_SHORT.get(status, status))
+        text = " · ".join(parts) if parts else "所有类别"
+        if len(text) > 9:
+            text = text[:8] + "…"
         self.btn_filter.setText(text)
-        active = bool(self.filter_label)
+        active = bool(self.filter_label) or status != "all"
+        if active:
+            desc = []
+            if self.filter_label:
+                desc.append(f"类别：{self.filter_label}")
+            if status != "all":
+                desc.append(f"状态：{_STATUS_SHORT.get(status, status)}")
+            self.btn_filter.setToolTip("当前筛选：" + "；".join(desc))
+        else:
+            self.btn_filter.setToolTip("按标签与状态筛选图片列表")
         self.btn_filter.setIcon(
             fa_icon(
                 "funnel",
@@ -556,6 +719,8 @@ class SampleStrip(QWidget):
             "QFrame { background: #FFFFFF; border: 1px solid #E2E8F0;"
             " border-radius: 12px; }"
             "QLabel#ftitle { font-size: 12px; font-weight: 700; color: #0F172A; }"
+            "QLabel#fsection { font-size: 11px; font-weight: 700; color: #64748B;"
+            " padding-top: 2px; }"
             "QPushButton#fclear { border: none; background: transparent;"
             " color: #2563EB; font-size: 12px; font-weight: 600; padding: 2px 6px; }"
             "QPushButton#fclear:hover { color: #1D4ED8; background: #EFF6FF;"
@@ -575,18 +740,39 @@ class SampleStrip(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(6)
-        title = QLabel("类别筛选")
+        title = QLabel("筛选样本")
         title.setObjectName("ftitle")
         head.addWidget(title)
         head.addStretch()
         clear = QPushButton("清除")
         clear.setObjectName("fclear")
         clear.setCursor(Qt.CursorShape.PointingHandCursor)
-        clear.setToolTip("清除筛选（显示全部样本）")
+        clear.setToolTip("清除状态与类别筛选（显示全部样本）")
         clear.clicked.connect(self._clear_filter)
         head.addWidget(clear)
         v.addLayout(head)
 
+        status_title = QLabel("状态筛选")
+        status_title.setObjectName("fsection")
+        v.addWidget(status_title)
+        status_tree = QTreeWidget()
+        status_tree.setColumnCount(2)
+        status_tree.setHeaderLabels(["状态", "样本数量"])
+        status_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        status_tree.header().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.ResizeToContents)
+        status_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        status_tree.setRootIsDecorated(False)
+        status_tree.setIndentation(0)
+        status_tree.setFixedWidth(210)
+        status_tree.setFixedHeight(136)
+        status_tree.itemClicked.connect(self._on_status_filter_item)
+        self._status_tree = status_tree
+        v.addWidget(status_tree)
+
+        cat_title = QLabel("类别筛选")
+        cat_title.setObjectName("fsection")
+        v.addWidget(cat_title)
         tree = QTreeWidget()
         tree.setColumnCount(2)
         tree.setHeaderLabels(["类别名称", "图片数量"])
@@ -599,7 +785,7 @@ class SampleStrip(QWidget):
         tree.setRootIsDecorated(False)
         tree.setIndentation(0)
         tree.setFixedWidth(210)
-        tree.setFixedHeight(200)
+        tree.setFixedHeight(170)
         tree.itemClicked.connect(self._on_filter_item)
         self._filter_tree = tree
         v.addWidget(tree)
@@ -607,11 +793,30 @@ class SampleStrip(QWidget):
         return panel
 
     def _refresh_filter_panel(self) -> None:
-        """重建筛选面板中的标签行（名称 + 用量 + 选中态）。"""
+        """重建筛选面板中的状态与标签行（名称 + 数量 + 选中态）。"""
+        samples = list(self.session.samples)
+        if self._status_tree is not None:
+            self._status_tree.clear()
+            counts: Dict[str, int] = {"pending": 0, "labeled": 0, "skipped": 0}
+            for sm in samples:
+                st = str(getattr(sm, "status", "pending") or "pending")
+                if st in counts:
+                    counts[st] += 1
+            for key, label in _STATUS_FILTER_OPTIONS:
+                count = len(samples) if key == "all" else counts.get(key, 0)
+                item = QTreeWidgetItem([label, str(count)])
+                item.setData(0, Qt.ItemDataRole.UserRole, key)
+                self._status_tree.addTopLevelItem(item)
+            for i in range(self._status_tree.topLevelItemCount()):
+                it = self._status_tree.topLevelItem(i)
+                if (it.data(0, Qt.ItemDataRole.UserRole) or "all") == self.filter_status:
+                    self._status_tree.setCurrentItem(it)
+                    break
+
         if self._filter_tree is None:
             return
         self._filter_tree.clear()
-        all_item = QTreeWidgetItem(["全部样本", str(len(self.session.samples))])
+        all_item = QTreeWidgetItem(["全部类别", str(len(samples))])
         all_item.setData(0, Qt.ItemDataRole.UserRole, "")
         self._filter_tree.addTopLevelItem(all_item)
 
@@ -631,6 +836,12 @@ class SampleStrip(QWidget):
                 self._filter_tree.setCurrentItem(it)
                 break
 
+    def _on_status_filter_item(self, item: QTreeWidgetItem, _col: int) -> None:
+        status = str(item.data(0, Qt.ItemDataRole.UserRole) or "all")
+        self.filter_status = status if status in _STATUS_SHORT else "all"
+        self._close_filter_panel()
+        self.refresh()
+
     def _on_filter_item(self, item: QTreeWidgetItem, _col: int) -> None:
         self.filter_label = item.data(0, Qt.ItemDataRole.UserRole) or ""
         self._close_filter_panel()
@@ -638,6 +849,7 @@ class SampleStrip(QWidget):
 
     def _clear_filter(self) -> None:
         self.filter_label = ""
+        self.filter_status = "all"
         self._close_filter_panel()
         self.refresh()
 
@@ -648,6 +860,9 @@ class SampleStrip(QWidget):
     # ------------------------------------------------------------------ #
     def _on_row(self, row: int) -> None:
         if 0 <= row < self.list.count():
+            item = self.list.item(row)
+            if item is not None and item.data(_ROLE_FAILED):
+                self.retry_thumbnail(row)
             pos = self._page * self._page_size + row
             if 0 <= pos < len(self._visible_idx):
                 self.sample_activated.emit(self._visible_idx[pos])

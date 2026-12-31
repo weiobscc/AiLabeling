@@ -229,6 +229,21 @@ def inference_catalog() -> Dict[str, Dict[str, Any]]:
     return _INFERENCE_TASKS
 
 
+SYSTEM_TOOL_IDS = {"tool_base", "yolo_engine"}
+SYSTEM_GROUP_NAME = "系统"
+
+
+def is_system_tool(meta: Dict[str, Any]) -> bool:
+    """系统基座/引擎条目默认不在工具选择面板展示。"""
+    if not isinstance(meta, dict):
+        return False
+    if str(meta.get("group") or "") == SYSTEM_GROUP_NAME:
+        return True
+    if str(meta.get("kind") or "") == "system":
+        return True
+    return str(meta.get("id") or "") in SYSTEM_TOOL_IDS
+
+
 def get_tools_by_group(group_name: str) -> List[Dict[str, Any]]:
     return [t for t in TOOL_REGISTRY.values() if t.get("group") == group_name]
 
