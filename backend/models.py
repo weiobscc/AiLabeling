@@ -115,6 +115,8 @@ class JobModel(Base):
     status: Mapped[str] = Column(String(30), default="pending")
     progress: Mapped[float] = Column(Float, default=0.0)
     message: Mapped[str] = Column(Text, default="")
+    log_json: Mapped[str] = Column(Text, default="[]")
+    result_json: Mapped[str] = Column(Text, default="{}")
     output_dir: Mapped[str] = Column(String(1024), default="")
     created_at: Mapped[str] = Column(String(30), default="")
     updated_at: Mapped[str] = Column(String(30), default="")

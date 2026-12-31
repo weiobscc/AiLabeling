@@ -4,13 +4,16 @@ from __future__ import annotations
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -50,6 +53,23 @@ _CARD_STYLE = (
     " border-radius: 12px; }"
 )
 
+_STATUS_LABELS = {
+    "idle": "空闲",
+    "pending": "排队中",
+    "running": "运行中",
+    "success": "已完成",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "done": "已完成",
+}
+_STATUS_COLORS = {
+    "pending": "#B45309",
+    "running": "#2563EB",
+    "success": "#059669",
+    "failed": "#DC2626",
+    "cancelled": "#94A3B8",
+}
+
 
 class TrainPage(QWidget):
     """训练池页面：数据集选择 + 训练参数 + 任务队列。"""
@@ -62,6 +82,8 @@ class TrainPage(QWidget):
         self._tool_id = "train_yolo"
         self._meta: dict = {}
         self._form: Optional[SchemaFormWidget] = None
+        self._jobs_cache: list = []
+        self._selected_job_id: Optional[int] = None
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
@@ -167,6 +189,13 @@ class TrainPage(QWidget):
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("留空自动命名")
         act_row.addWidget(self.name_edit, 1)
+        self.chk_mock = QCheckBox("Mock 训练")
+        self.chk_mock.setStyleSheet("font-size: 12px; color: #475569;")
+        self.chk_mock.setToolTip(
+            "勾选后不调用真实 YOLO / PaddleOCR 引擎，仅模拟排队、进度、日志与取消，"
+            "用于验证训练池流程"
+        )
+        act_row.addWidget(self.chk_mock)
         self.btn_enqueue = QPushButton("加入训练池")
         self.btn_enqueue.setStyleSheet(_PRIMARY)
         self.btn_enqueue.setIcon(
@@ -211,7 +240,26 @@ class TrainPage(QWidget):
         self.jobs_table.verticalHeader().setVisible(False)
         self.jobs_table.horizontalHeader().setStretchLastSection(True)
         self.jobs_table.setShowGrid(False)
+        self.jobs_table.itemSelectionChanged.connect(self._on_job_selected)
         root.addWidget(self.jobs_table, 1)
+
+        log_head = QHBoxLayout()
+        log_head.setSpacing(6)
+        log_title = QLabel("任务日志 / 错误详情")
+        log_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        log_head.addWidget(log_title)
+        log_head.addStretch()
+        root.addLayout(log_head)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumHeight(150)
+        self.log_view.setPlaceholderText("选择任务查看进度日志与错误详情")
+        self.log_view.setStyleSheet(
+            "QPlainTextEdit { border: 1px solid #1E293B; border-radius: 10px;"
+            " background: #0B1220; color: #CBD5E1; font-family: Consolas,"
+            " 'Courier New', monospace; font-size: 12px; padding: 8px; }"
+        )
+        root.addWidget(self.log_view)
 
     # ------------------------------------------------------------------ #
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
@@ -279,23 +327,96 @@ class TrainPage(QWidget):
             jobs = get_api_client().list_jobs(self.session.project_id)
         except Exception:  # noqa: BLE001
             jobs = []
-        self.jobs_table.setRowCount(len(jobs))
-        for row, job in enumerate(jobs):
-            values = [
-                str(job.get("id", "")),
-                job.get("name", ""),
-                job.get("job_type", ""),
-                job.get("dataset_path", ""),
-                job.get("status", ""),
-                f"{int(round(float(job.get('progress', 0.0)) * 100))}%",
-                job.get("message", ""),
-            ]
-            for col, val in enumerate(values):
-                item = QTableWidgetItem(str(val))
-                if col == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, job.get("id"))
-                self.jobs_table.setItem(row, col, item)
-        self.jobs_table.resizeColumnsToContents()
+        self._jobs_cache = list(jobs or [])
+        selected_id = self._current_selected_job_id()
+        if selected_id is None:
+            selected_id = self._selected_job_id
+        self.jobs_table.blockSignals(True)
+        try:
+            self.jobs_table.setRowCount(len(self._jobs_cache))
+            for row, job in enumerate(self._jobs_cache):
+                status = str(job.get("status", ""))
+                type_text = str(job.get("job_type", ""))
+                if job.get("mock"):
+                    type_text += " (Mock)"
+                values = [
+                    str(job.get("id", "")),
+                    job.get("name", ""),
+                    type_text,
+                    job.get("dataset_path", ""),
+                    _STATUS_LABELS.get(status, status),
+                    f"{int(round(float(job.get('progress', 0.0) or 0.0) * 100))}%",
+                    job.get("message", ""),
+                ]
+                for col, val in enumerate(values):
+                    item = QTableWidgetItem(str(val))
+                    if col == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, int(job.get("id", 0) or 0))
+                    if col == 4 and status in _STATUS_COLORS:
+                        item.setForeground(QColor(_STATUS_COLORS[status]))
+                    self.jobs_table.setItem(row, col, item)
+            self.jobs_table.resizeColumnsToContents()
+            target_row = -1
+            for row, job in enumerate(self._jobs_cache):
+                if selected_id is not None and int(job.get("id", 0) or 0) == int(selected_id):
+                    target_row = row
+                    break
+            if target_row < 0 and self._jobs_cache:
+                target_row = 0
+            if target_row >= 0:
+                self.jobs_table.selectRow(target_row)
+        finally:
+            self.jobs_table.blockSignals(False)
+        current_id = self._current_selected_job_id()
+        if current_id is not None:
+            self._selected_job_id = current_id
+        self._update_log_panel()
+
+    def _current_selected_job_id(self) -> Optional[int]:
+        row = self.jobs_table.currentRow()
+        if row < 0:
+            return None
+        item = self.jobs_table.item(row, 0)
+        value = item.data(Qt.ItemDataRole.UserRole) if item else None
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _job_by_id(self, job_id: Optional[int]) -> Optional[dict]:
+        if job_id is None:
+            return None
+        for job in self._jobs_cache:
+            if int(job.get("id", 0) or 0) == int(job_id):
+                return job
+        return None
+
+    def _on_job_selected(self) -> None:
+        self._selected_job_id = self._current_selected_job_id()
+        self._update_log_panel()
+
+    def _update_log_panel(self) -> None:
+        job = self._job_by_id(self._selected_job_id)
+        if job is None:
+            self.log_view.setPlainText("")
+            self.btn_cancel.setEnabled(False)
+            return
+        status = str(job.get("status", ""))
+        self.btn_cancel.setEnabled(status in ("pending", "running"))
+        header = (
+            f"#{job.get('id')} {job.get('name', '')} · "
+            f"{_STATUS_LABELS.get(status, status)} · "
+            f"{int(round(float(job.get('progress', 0.0) or 0.0) * 100))}%"
+        )
+        if job.get("cancel_requested"):
+            header += " · 正在取消…"
+        logs = job.get("logs") or []
+        lines = [header]
+        if logs:
+            lines.extend(str(line) for line in logs)
+        elif job.get("message"):
+            lines.append(str(job.get("message")))
+        self.log_view.setPlainText("\n".join(lines))
 
     def enqueue_job(self) -> None:
         if not self.session.project_id:
@@ -305,7 +426,13 @@ class TrainPage(QWidget):
         if not dataset_path:
             self.ws.message("请先选择训练数据集（可先通过导出工具生成）", 3000)
             return
-        params = self._form.values() if self._form is not None else {}
+        params = dict(self._form.values() if self._form is not None else {})
+        if self.chk_mock.isChecked():
+            params["mock"] = True
+            params.setdefault("mock_steps", 12)
+            params.setdefault("mock_interval", 0.25)
+        else:
+            params["mock"] = False
         self.ws.update_active_node_params(params)
         try:
             job = get_api_client().create_job(
@@ -332,9 +459,16 @@ class TrainPage(QWidget):
         if job_id is None:
             return
         try:
-            get_api_client().cancel_job(int(job_id))
+            job = get_api_client().cancel_job(int(job_id)) or {}
         except Exception as exc:  # noqa: BLE001
             self.ws.message(f"取消失败：{exc}", 3000)
             return
+        status = str(job.get("status", ""))
+        self._selected_job_id = int(job_id)
         self.refresh_jobs()
-        self.ws.message("任务已取消", 2000)
+        if status == "cancelled":
+            self.ws.message("任务已取消", 2000)
+        elif status == "running" and job.get("cancel_requested"):
+            self.ws.message("已请求取消，等待任务在检查点停止…", 3000)
+        else:
+            self.ws.message("任务已结束，无需取消", 2500)

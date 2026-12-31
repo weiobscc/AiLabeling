@@ -241,6 +241,7 @@ class PreprocessResponse(BaseModel):
 # 检测
 # ---------------------------------------------------------------------- #
 class DetectionRequest(BaseModel):
+    project_id: int = 0
     tool_id: str = "model_infer"
     node_id: str = ""
     task: str = "detect"
@@ -250,6 +251,8 @@ class DetectionRequest(BaseModel):
     sample_ids: Optional[List[int]] = None
     branch_id: str = "default"
     image_source: str = "original"
+    name: str = ""
+    mock_interval: float = 0.0
 
 
 class DetectionResult(BaseModel):
@@ -414,6 +417,10 @@ class JobResponse(BaseModel):
     output_dir: str
     created_at: str
     updated_at: str
+    logs: List[str] = []
+    mock: bool = False
+    cancel_requested: bool = False
+    result: Dict[str, Any] = {}
 
 
 # ---------------------------------------------------------------------- #

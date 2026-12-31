@@ -286,6 +286,51 @@ class ApiClient:
         })
 
     # ================================================================== #
+    # 后台推理任务（非阻塞，进度/取消/失败统计）
+    # ================================================================== #
+    def start_inference_task(
+        self,
+        project_id: int,
+        tool_id: str = "model_infer",
+        node_id: str = "",
+        task: str = "detect",
+        model: str = "",
+        conf: float = 0.45,
+        iou: float = 0.5,
+        sample_ids: Optional[List[int]] = None,
+        branch_id: str = "default",
+        image_source: str = "original",
+        name: str = "",
+        mock_interval: float = 0.0,
+    ) -> dict:
+        return self._post("/api/detection/tasks", {
+            "project_id": project_id,
+            "tool_id": tool_id,
+            "node_id": node_id,
+            "task": task,
+            "model": model,
+            "conf": conf,
+            "iou": iou,
+            "sample_ids": sample_ids or [],
+            "branch_id": branch_id,
+            "image_source": image_source,
+            "name": name,
+            "mock_interval": mock_interval,
+        })
+
+    def get_inference_task(self, job_id: int) -> dict:
+        return self._get(f"/api/detection/tasks/{job_id}")
+
+    def cancel_inference_task(self, job_id: int) -> dict:
+        return self._post(f"/api/detection/tasks/{job_id}/cancel")
+
+    def list_inference_tasks(self, project_id: int, limit: int = 20) -> list:
+        return self._get(
+            f"/api/detection/projects/{project_id}/inference-tasks",
+            limit=limit,
+        )
+
+    # ================================================================== #
     # SAM 交互式辅助分割
     # ================================================================== #
     def list_sam_models(self) -> dict:
@@ -495,6 +540,9 @@ class ApiClient:
 
     def cancel_job(self, job_id: int) -> dict:
         return self._post(f"/api/jobs/{job_id}/cancel")
+
+    def get_job(self, job_id: int) -> dict:
+        return self._get(f"/api/jobs/{job_id}")
 
     # ================================================================== #
     # 工具注册表

@@ -47,6 +47,10 @@ def _migrate_columns() -> None:
             "branch_id": "VARCHAR(100) DEFAULT 'default'",
             "annotation_set_id": "VARCHAR(100) DEFAULT 'default'",
         },
+        "jobs": {
+            "log_json": "TEXT DEFAULT '[]'",
+            "result_json": "TEXT DEFAULT '{}'",
+        },
     }
     with engine.begin() as conn:
         insp = inspect(conn)

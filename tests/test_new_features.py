@@ -297,11 +297,11 @@ def main() -> int:
             r = client.get(f"/api/projects/{pid}/jobs")
             job = next((j for j in r.json() if j["id"] == job_id), None)
             status = job["status"] if job else "missing"
-            if status in ("failed", "done", "cancelled"):
+            if status in ("failed", "success", "done", "cancelled"):
                 break
             time.sleep(0.25)
         check("训练任务执行结束（环境未安装则失败提示）",
-              status in ("failed", "done"), f"status={status}")
+              status in ("failed", "success", "done"), f"status={status}")
         if status == "failed":
             check("失败信息包含环境提示", "envmanger" in (job.get("message", "") or ""))
         r = client.post(f"/api/projects/{pid}/jobs", json={

@@ -45,7 +45,8 @@ AiLabeling/
 │   │   ├── model_store.py                # ★ 统一模型仓库 backend/model_zoo/ 目录管理
 │   │   ├── model_hub.py                  # ★ 模型下载中心（魔搭/HuggingFace/镜像/直链，进度/取消）
 │   │   ├── sam_service.py                # SAM 交互式辅助分割（当前 Mock，模型目录 sam/）
-│   │   └── job_service.py                # 单 worker 训练队列
+│   │   ├── inference_service.py          # ★ Mock 推理引擎与单样本推理服务（同步接口/后台任务共用）
+│   │   └── job_service.py                # 单 worker 任务队列（训练 + 推理任务，进度/日志/协作式取消）
 │   ├── model_zoo/                        # 统一模型权重目录（.gitignore 忽略权重文件）
 │   │   ├── sam/                          # SAM 2.1 权重（Tiny / Small / Base+ / Large）
 │   │   ├── yolo/                         # YOLO 预训练权重
@@ -84,10 +85,10 @@ AiLabeling/
 │           ├── workbench.py              # ★ 标注工作台基类（公共工具栏 + 右侧停靠面板）
 │           ├── annotate_page.py          # 统一人工标注页（画布工具条切换各类标注）
 │           ├── ocr_annotate_page.py      # OCR 四点框 + 文本标注页
-│           ├── detect_page.py            # 统一模型推理页（任务/模型下拉，仅运行/清除/查看 AI 结果）
+│           ├── detect_page.py            # 统一模型推理页（任务/模型下拉，非阻塞后台任务、进度/失败统计/停止，仅运行/清除/查看 AI 结果）
 │           ├── preprocess_page.py        # 预处理参数与派生图预览
 │           ├── export_page.py            # 数据集导出页
-│           └── train_page.py             # 训练池页面
+│           └── train_page.py             # 训练池页面（Mock 开关、状态/进度、取消反馈、任务日志面板）
 │
 ├── envmanger/                            # 依赖环境管理
 │   ├── envmanger.py                      # 解析/检查/安装/激活环境（含共享 torch 运行时机制）
@@ -105,6 +106,8 @@ AiLabeling/
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
 │   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助测试（22 条）
 │   ├── test_p1_branches.py               # P1-7 多分支隔离/预处理链缓存/标注复用/分支导出/前端切换测试（56 条）
+│   ├── test_p1_tasks.py                  # 训练池任务闭环：Mock 长任务/进度日志/运行中取消/训练页日志面板测试（19 条）
+│   ├── test_p1_infer_tasks.py            # 8.2 推理页非阻塞：后台推理任务/进度失败统计/取消/推理页交互测试（25 条）
 │   └── test_p4_prepare.py                # P4 envmanger 报告、共享 torch 机制、模板 API、首页环境面板与模型下载对话框测试（34 条）
 │
 ├── start.py / start.bat / start.sh       # 统一启动脚本（检查/安装环境 + 启动后端与桌面前端）
@@ -148,7 +151,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | `annotations.producer` | `manual` 或 `auto:<tool_id>...` |
 | `annotations.locked` | AI 标注默认锁定，避免人工误删 |
 | `annotations.branch_id / annotation_set_id` | 标注所属分支/标注集（默认 `default`）；各分支标注互相隔离，坐标真值统一为原图坐标 |
-| `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/output_dir` |
+| `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/log_json/result_json/output_dir`；训练任务 `train_yolo/train_paddleocr`，推理任务 `infer`；状态约定 `pending/running/success/failed/cancelled` |
 
 ### 3.3 索引与迁移
 
@@ -228,7 +231,11 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 |------|------|------|
 | POST | `/api/preprocess/run` | 单节点预处理，生成派生图并返回变换参数（支持 `branch_id`） |
 | POST | `/api/preprocess/branch` | 按分支完整预处理链生成/复用派生图：按 `(sample_id, chain_hash)` 缓存到 `derived/branches/<branch>/`，返回 `affine/steps/cached` |
-| POST | `/api/detection/run` | 统一模型推理（`tool_id/node_id/task/model/conf/iou/branch_id/image_source`；Mock 按任务输出 rect/poly/obb/keypoint/cls/ocr_quad，结果按 `auto:<tool_id>:<node_id>` 归属并写入指定分支；`image_source=preprocessed` 使用分支预处理链并把坐标映射回原图） |
+| POST | `/api/detection/run` | 同步推理（保留兼容）：`tool_id/node_id/task/model/conf/iou/branch_id/image_source`；Mock 按任务输出 rect/poly/obb/keypoint/cls/ocr_quad，结果按 `auto:<tool_id>:<node_id>` 归属并写入指定分支；`image_source=preprocessed` 使用分支预处理链并把坐标映射回原图 |
+| POST | `/api/detection/tasks` | 创建后台推理任务（非阻塞）：返回任务 `{id,status,progress,result,logs,mock,...}`；支持 `sample_ids/project_id/branch_id/image_source/name/mock_interval` |
+| GET | `/api/detection/tasks/{job_id}` | 推理任务状态/进度/结果（`result.total/processed/failed/total_results/failed_samples`） |
+| POST | `/api/detection/tasks/{job_id}/cancel` | 取消推理任务（运行中协作式停止，已完成样本结果保留） |
+| GET | `/api/detection/projects/{id}/inference-tasks` | 项目最近推理任务列表 |
 | GET | `/api/sam/models` | SAM 2.1 模型目录（`sam2_tiny / sam2_small / sam2_base_plus / sam2_large`，返回权重目录 `backend/model_zoo/sam/` 与安装状态） |
 | POST | `/api/sam/segment` | SAM 交互式辅助分割：按点提示（`[x,y,label]`，1 正/0 负）或框提示 `[x1,y1,x2,y2]` 返回多边形（当前 Mock） |
 | GET | `/api/models/catalog` | 统一模型目录（预置 SAM 模型、魔搭/HuggingFace/镜像/直链源信息、本地安装状态） |
@@ -253,8 +260,11 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| GET/POST | `/api/projects/{id}/jobs` | 任务列表/创建训练任务 |
-| POST | `/api/jobs/{job_id}/cancel` | 取消任务 |
+| GET/POST | `/api/projects/{id}/jobs` | 任务列表（默认仅训练池任务，`include_infer=true` 可含推理任务）/创建训练任务（返回状态、进度、日志 `logs`、`mock`、`cancel_requested`、`result`） |
+| GET | `/api/jobs/{job_id}` | 单个任务详情 |
+| POST | `/api/jobs/{job_id}/cancel` | 取消任务：`pending` 直接取消；`running` 通过协作式取消事件停止并标记 `cancelled`（终态任务保持不变） |
+
+训练池后端（`backend/services/job_service.py`）：单 worker 顺序执行；任务状态统一在 `backend/services/task_status.py`；`params.mock=true` 时运行 Mock 长训练（`mock_steps/mock_interval`，产物写入 `runs/job_<id>/mock/mock_result.json`），支持进度/日志/取消；真实 YOLO 训练接入 epoch 回调进度与取消检查，PaddleOCR 未接入时失败提示可使用 Mock 模式。
 
 ---
 
@@ -431,6 +441,8 @@ python tests\test_p1_import.py
 python tests\test_p1_complete.py
 python tests\test_p1_canvas.py
 python tests\test_p1_branches.py
+python tests\test_p1_tasks.py
+python tests\test_p1_infer_tasks.py
 python tests\test_p4_prepare.py
 ```
 

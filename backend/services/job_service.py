@@ -1,4 +1,9 @@
-"""训练任务队列（训练池）—— 单 worker 顺序执行，避免 GPU 任务并发冲突。"""
+"""训练任务队列（训练池）—— 单 worker 顺序执行，支持进度、日志与协作式取消。
+
+任务状态统一使用 backend.services.task_status 中的约定：
+pending（排队中）→ running（运行中）→ success / failed / cancelled。
+运行中任务通过 threading.Event 协作式取消，在检查点退出并标记为 cancelled。
+"""
 from __future__ import annotations
 
 import json
@@ -7,20 +12,76 @@ import queue
 import threading
 import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
 from backend.database import SessionLocal
-from backend.models import JobModel, ProjectModel
+from backend.models import JobModel, ProjectModel, SampleModel
 from backend.schemas import JobCreate
+from backend.services.inference_service import (
+    MOCK_ENGINE,
+    normalize_request,
+    run_inference_sample,
+)
 from backend.services.project_service import resolve_project_root
+from backend.services.task_status import (
+    STATUS_CANCELLED,
+    STATUS_FAILED,
+    STATUS_PENDING,
+    STATUS_RUNNING,
+    STATUS_SUCCESS,
+    normalize_status,
+)
 
 TRAIN_JOB_TYPES = {"train_yolo", "train_paddleocr"}
+INFER_JOB_TYPE = "infer"
+_LOG_MAX_LINES = 300
+
+
+class JobCancelled(Exception):
+    """任务在检查点检测到取消请求。"""
 
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _is_mock(params: Dict[str, Any]) -> bool:
+    if bool(params.get("mock")):
+        return True
+    return str(params.get("mode") or "").strip().lower() == "mock"
+
+
+def _load_logs(job: JobModel) -> List[str]:
+    raw = getattr(job, "log_json", "") or "[]"
+    try:
+        logs = json.loads(raw)
+    except (ValueError, TypeError):
+        logs = []
+    if not isinstance(logs, list):
+        logs = []
+    return [str(line) for line in logs if str(line).strip()]
+
+
+def _load_result(job: JobModel) -> Dict[str, Any]:
+    raw = getattr(job, "result_json", "") or "{}"
+    try:
+        result = json.loads(raw)
+    except (ValueError, TypeError):
+        result = {}
+    return result if isinstance(result, dict) else {}
+
+
+def _append_log(job: JobModel, line: str) -> None:
+    line = str(line or "").strip()
+    if not line:
+        return
+    logs = _load_logs(job)
+    logs.append(f"[{time.strftime('%H:%M:%S')}] {line}")
+    if len(logs) > _LOG_MAX_LINES:
+        logs = logs[-_LOG_MAX_LINES:]
+    job.log_json = json.dumps(logs, ensure_ascii=False)
 
 
 def job_to_dict(job: JobModel) -> Dict[str, Any]:
@@ -28,6 +89,17 @@ def job_to_dict(job: JobModel) -> Dict[str, Any]:
         params = json.loads(job.params_json) if job.params_json else {}
     except ValueError:
         params = {}
+    if not isinstance(params, dict):
+        params = {}
+    status = normalize_status(job.status)
+    cancel_requested = False
+    if status == STATUS_RUNNING:
+        w = globals().get("worker")
+        if w is not None:
+            try:
+                cancel_requested = bool(w.is_cancel_requested(job.id))
+            except Exception:  # noqa: BLE001
+                cancel_requested = False
     return {
         "id": job.id,
         "project_id": job.project_id,
@@ -35,13 +107,41 @@ def job_to_dict(job: JobModel) -> Dict[str, Any]:
         "job_type": job.job_type,
         "dataset_path": job.dataset_path or "",
         "params": params,
-        "status": job.status,
+        "status": status,
         "progress": float(job.progress or 0.0),
         "message": job.message or "",
         "output_dir": job.output_dir or "",
         "created_at": job.created_at or "",
         "updated_at": job.updated_at or "",
+        "logs": _load_logs(job),
+        "mock": _is_mock(params),
+        "cancel_requested": cancel_requested,
+        "result": _load_result(job),
     }
+
+
+def _write_state(
+    db: Session,
+    job: JobModel,
+    *,
+    status: Optional[str] = None,
+    progress: Optional[float] = None,
+    message: Optional[str] = None,
+    log_line: Optional[str] = None,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    if status is not None:
+        job.status = status
+    if progress is not None:
+        job.progress = max(0.0, min(1.0, float(progress)))
+    if message is not None:
+        job.message = message
+    if result is not None:
+        job.result_json = json.dumps(result, ensure_ascii=False)
+    if log_line:
+        _append_log(job, log_line)
+    job.updated_at = _now()
+    db.commit()
 
 
 def _require_engine_env(env_name: str, install_hint: str) -> None:
@@ -54,7 +154,72 @@ def _require_engine_env(env_name: str, install_hint: str) -> None:
         ) from exc
 
 
-def _run_yolo_train(job: JobModel, project: ProjectModel, params: Dict[str, Any]) -> str:
+def _sleep_cancellable(seconds: float, cancel_event: threading.Event) -> None:
+    remaining = max(0.0, float(seconds or 0.0))
+    while remaining > 0:
+        if cancel_event.is_set():
+            raise JobCancelled()
+        step = min(0.05, remaining)
+        time.sleep(step)
+        remaining -= step
+    if cancel_event.is_set():
+        raise JobCancelled()
+
+
+def _run_mock_train(
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[[float, str, str], None],
+    cancel_event: threading.Event,
+) -> str:
+    """模拟长任务：按步骤递增进度/日志，支持取消与失败演示。"""
+    steps = max(1, min(1000, int(params.get("mock_steps") or 8)))
+    interval = max(0.0, min(10.0, float(params.get("mock_interval") or 0.25)))
+    if cancel_event.is_set():
+        raise JobCancelled()
+    task_label = "YOLO" if job.job_type == "train_yolo" else "PaddleOCR"
+    for step in range(1, steps + 1):
+        if cancel_event.is_set():
+            raise JobCancelled()
+        _sleep_cancellable(interval, cancel_event)
+        progress = 0.05 + 0.90 * (step / steps)
+        loss = round(max(0.02, 1.0 - 0.8 * step / steps + ((step * 37) % 10) * 0.003), 4)
+        message = f"[Mock] {task_label} 训练中 {step}/{steps} epoch · loss={loss:.4f}"
+        on_progress(
+            progress,
+            message,
+            f"[Mock] {task_label} epoch {step}/{steps} loss={loss:.4f}",
+        )
+    if cancel_event.is_set():
+        raise JobCancelled()
+
+    root = resolve_project_root(project)
+    run_dir = os.path.join(root, "runs", f"job_{job.id}", "mock")
+    os.makedirs(run_dir, exist_ok=True)
+    result = {
+        "mock": True,
+        "job_id": job.id,
+        "job_type": job.job_type,
+        "dataset_path": job.dataset_path,
+        "params": params,
+        "steps": steps,
+        "finished_at": _now(),
+    }
+    with open(os.path.join(run_dir, "mock_result.json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False, indent=2)
+    return run_dir
+
+
+def _run_yolo_train(
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[[float, str, str], None],
+    cancel_event: threading.Event,
+) -> str:
+    if cancel_event.is_set():
+        raise JobCancelled()
     _require_engine_env("others/yolo", "python -m envmanger install yolo")
     try:
         from ultralytics import YOLO
@@ -76,20 +241,57 @@ def _run_yolo_train(job: JobModel, project: ProjectModel, params: Dict[str, Any]
     model_name = str(params.get("model") or "yolov8n")
     if not model_name.endswith(".pt"):
         model_name += ".pt"
+    epochs = max(1, int(params.get("epochs") or 100))
+    on_progress(0.05, f"加载模型 {model_name}", f"加载模型 {model_name}，数据集 {data_yaml}")
     model = YOLO(model_name)
-    model.train(
-        data=data_yaml,
-        epochs=int(params.get("epochs") or 100),
-        imgsz=int(params.get("imgsz") or 640),
-        batch=int(params.get("batch") or 16),
-        project=run_dir,
-        name="train",
-        exist_ok=True,
-    )
+
+    def _on_epoch_end(trainer) -> None:
+        if cancel_event.is_set():
+            raise JobCancelled()
+        epoch = int(getattr(trainer, "epoch", 0) or 0) + 1
+        pct = min(0.92, 0.05 + 0.87 * epoch / epochs)
+        on_progress(
+            pct,
+            f"YOLO 训练中 epoch {epoch}/{epochs}",
+            f"YOLO epoch {epoch}/{epochs} 完成",
+        )
+
+    try:
+        model.add_callback("on_fit_epoch_end", _on_epoch_end)
+    except Exception:  # noqa: BLE001 - 不同 ultralytics 版本回调注册方式兼容
+        pass
+
+    try:
+        model.train(
+            data=data_yaml,
+            epochs=epochs,
+            imgsz=int(params.get("imgsz") or 640),
+            batch=int(params.get("batch") or 16),
+            project=run_dir,
+            name="train",
+            exist_ok=True,
+        )
+    except JobCancelled:
+        raise
+    except Exception:
+        if cancel_event.is_set():
+            raise JobCancelled()
+        raise
+    if cancel_event.is_set():
+        raise JobCancelled()
+    on_progress(0.98, "YOLO 训练收尾", "YOLO 训练完成，整理输出目录")
     return os.path.join(run_dir, "train")
 
 
-def _run_paddleocr_train(job: JobModel, project: ProjectModel, params: Dict[str, Any]) -> str:
+def _run_paddleocr_train(
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[[float, str, str], None],
+    cancel_event: threading.Event,
+) -> str:
+    if cancel_event.is_set():
+        raise JobCancelled()
     _require_engine_env("others/paddleocr", "python -m envmanger install paddleocr")
     try:
         import paddleocr  # noqa: F401
@@ -100,61 +302,263 @@ def _run_paddleocr_train(job: JobModel, project: ProjectModel, params: Dict[str,
     dataset_dir = os.path.abspath(job.dataset_path or "")
     if not os.path.isdir(dataset_dir):
         raise RuntimeError(f"数据集目录不存在：{job.dataset_path}")
-    raise RuntimeError("PaddleOCR 训练命令适配尚未接入，当前可使用 OCR 标注与数据集导出。")
+    raise RuntimeError(
+        "PaddleOCR 训练命令适配尚未接入；可勾选「Mock 训练」模拟训练任务流程。"
+    )
 
 
-def _process_job(job_id: int) -> None:
+def _run_infer_job(
+    db: Session,
+    job: JobModel,
+    project: ProjectModel,
+    params: Dict[str, Any],
+    on_progress: Callable[..., None],
+    cancel_event: threading.Event,
+) -> tuple:
+    meta = normalize_request(
+        task=str(params.get("task") or "detect"),
+        model=str(params.get("model") or ""),
+        tool_id=str(params.get("tool_id") or "model_infer"),
+        node_id=str(params.get("node_id") or ""),
+        branch_id=str(params.get("branch_id") or "default"),
+    )
+    task = meta["task"]
+    model = meta["model"]
+    branch = meta["branch_id"]
+    image_source = str(params.get("image_source") or "original")
+    sample_ids = [int(x) for x in (params.get("sample_ids") or [])]
+    total = len(sample_ids)
+    mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
+    engine = str(params.get("engine") or MOCK_ENGINE)
+    result: Dict[str, Any] = {
+        "engine": engine,
+        "task": task,
+        "model": model,
+        "tool_id": meta["tool_id"],
+        "node_id": meta["node_id"],
+        "branch_id": branch,
+        "image_source": image_source,
+        "total": total,
+        "processed": 0,
+        "failed": 0,
+        "total_results": 0,
+        "failed_samples": [],
+    }
+    on_progress(
+        0.0,
+        f"[Mock] 推理中 0/{total} · 结果 0 · 失败 0",
+        f"[Mock] 开始推理：{total} 张样本 · 任务={task} · 模型={model} · 分支={branch}",
+        result=dict(result),
+    )
+    for sid in sample_ids:
+        if cancel_event.is_set():
+            raise JobCancelled()
+        if mock_interval > 0:
+            _sleep_cancellable(mock_interval, cancel_event)
+            if cancel_event.is_set():
+                raise JobCancelled()
+        sample = db.query(SampleModel).filter(SampleModel.id == sid).first()
+        if sample is None:
+            result["processed"] += 1
+            result["failed"] += 1
+            if len(result["failed_samples"]) < 50:
+                result["failed_samples"].append({
+                    "sample_id": sid, "error": "样本不存在",
+                })
+            pct = result["processed"] / max(1, total)
+            msg = (
+                f"[Mock] 推理中 {result['processed']}/{total} · "
+                f"结果 {result['total_results']} · 失败 {result['failed']}"
+            )
+            on_progress(
+                pct, msg, f"[Mock] 样本 #{sid} 推理失败：样本不存在",
+                result=dict(result),
+            )
+            continue
+        try:
+            dets = run_inference_sample(
+                db,
+                project,
+                sample,
+                tool_id=meta["tool_id"],
+                node_id=meta["node_id"],
+                task=task,
+                model=model,
+                conf=float(params.get("conf") or 0.45),
+                branch_id=branch,
+                image_source=image_source,
+                delete_existing=True,
+                commit=False,
+                strict=True,
+            )
+            db.commit()
+        except JobCancelled:
+            db.rollback()
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单样本失败计入失败数并继续
+            db.rollback()
+            err = str(exc) or exc.__class__.__name__
+            result["processed"] += 1
+            result["failed"] += 1
+            if len(result["failed_samples"]) < 50:
+                result["failed_samples"].append({
+                    "sample_id": sid,
+                    "path": getattr(sample, "path", ""),
+                    "error": err,
+                })
+            pct = result["processed"] / max(1, total)
+            msg = (
+                f"[Mock] 推理中 {result['processed']}/{total} · "
+                f"结果 {result['total_results']} · 失败 {result['failed']}"
+            )
+            on_progress(
+                pct, msg, f"[Mock] 样本 #{sid} 推理失败：{err}",
+                result=dict(result),
+            )
+            continue
+        result["processed"] += 1
+        result["total_results"] += len(dets)
+        pct = result["processed"] / max(1, total)
+        msg = (
+            f"[Mock] 推理中 {result['processed']}/{total} · "
+            f"结果 {result['total_results']} · 失败 {result['failed']}"
+        )
+        on_progress(
+            pct, msg, f"[Mock] 样本 #{sid} 完成：{len(dets)} 条结果",
+            result=dict(result),
+        )
+    if cancel_event.is_set():
+        raise JobCancelled()
+    return "", result
+
+
+def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) -> None:
     db = SessionLocal()
     try:
         job = db.query(JobModel).filter(JobModel.id == job_id).first()
-        if job is None or job.status != "pending":
+        if job is None or normalize_status(job.status) != STATUS_PENDING:
             return
+        event = cancel_event or threading.Event()
         project = db.query(ProjectModel).filter(ProjectModel.id == job.project_id).first()
         if project is None:
-            job.status = "failed"
-            job.message = "项目不存在"
-            job.updated_at = _now()
-            db.commit()
+            _write_state(
+                db, job,
+                status=STATUS_FAILED, message="项目不存在", log_line="任务失败：项目不存在",
+            )
             return
 
         try:
             params = json.loads(job.params_json) if job.params_json else {}
         except ValueError:
             params = {}
+        if not isinstance(params, dict):
+            params = {}
+        mock = _is_mock(params)
+        tag = " [Mock]" if mock else ""
+        _write_state(
+            db, job,
+            status=STATUS_RUNNING,
+            progress=0.0,
+            message=f"任务开始执行{tag}",
+            log_line=f"任务开始执行（{job.job_type}{tag}）",
+        )
 
-        job.status = "running"
-        job.progress = 0.05
-        job.message = "任务开始执行"
-        job.updated_at = _now()
-        db.commit()
+        def on_progress(
+            progress: float,
+            message: str,
+            log_line: str = "",
+            result: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            if event.is_set():
+                return
+            _write_state(
+                db, job,
+                progress=progress,
+                message=message,
+                log_line=log_line or None,
+                result=result,
+            )
 
+        result_payload: Optional[Dict[str, Any]] = None
         try:
-            if job.job_type == "train_yolo":
-                output_dir = _run_yolo_train(job, project, params)
+            if job.job_type == INFER_JOB_TYPE:
+                output_dir, result_payload = _run_infer_job(
+                    db, job, project, params, on_progress, event
+                )
+            elif mock:
+                output_dir = _run_mock_train(job, project, params, on_progress, event)
+            elif job.job_type == "train_yolo":
+                output_dir = _run_yolo_train(job, project, params, on_progress, event)
             elif job.job_type == "train_paddleocr":
-                output_dir = _run_paddleocr_train(job, project, params)
+                output_dir = _run_paddleocr_train(job, project, params, on_progress, event)
             else:
                 raise RuntimeError(f"不支持的任务类型：{job.job_type}")
-            job.status = "done"
-            job.progress = 1.0
+            if event.is_set():
+                raise JobCancelled()
             job.output_dir = output_dir
-            job.message = f"训练完成：{output_dir}"
+            if job.job_type == INFER_JOB_TYPE:
+                res = result_payload or _load_result(job)
+                summary = (
+                    f"[Mock] 推理完成：已处理 {res.get('processed', 0)}/{res.get('total', 0)}"
+                    f" · 结果 {res.get('total_results', 0)} 条"
+                )
+                if res.get("failed"):
+                    summary += f" · 失败 {res['failed']}"
+                _write_state(
+                    db, job,
+                    status=STATUS_SUCCESS,
+                    progress=1.0,
+                    message=summary,
+                    log_line=summary,
+                    result=res,
+                )
+            else:
+                _write_state(
+                    db, job,
+                    status=STATUS_SUCCESS,
+                    progress=1.0,
+                    message=f"{'[Mock] ' if mock else ''}训练完成：{output_dir}",
+                    log_line=f"训练完成：{output_dir}",
+                )
+        except JobCancelled:
+            msg = "已取消"
+            if job.job_type == INFER_JOB_TYPE:
+                res = _load_result(job)
+                msg = (
+                    f"已取消（已处理 {res.get('processed', 0)}/"
+                    f"{res.get('total', 0)}）"
+                )
+            _write_state(
+                db, job,
+                status=STATUS_CANCELLED,
+                message=msg,
+                log_line="检测到取消请求，任务已停止",
+            )
         except Exception as exc:  # noqa: BLE001
-            job.status = "failed"
-            job.message = str(exc) or traceback.format_exc(limit=2)
-        job.updated_at = _now()
-        db.commit()
+            err = str(exc) or exc.__class__.__name__
+            tb = traceback.format_exc(limit=4)
+            _write_state(
+                db, job,
+                status=STATUS_FAILED,
+                message=err,
+                log_line=f"任务失败：{err}",
+            )
+            _append_log(job, tb)
+            job.updated_at = _now()
+            db.commit()
     finally:
         db.close()
 
 
 class JobWorker:
-    """进程内单线程任务队列。"""
+    """进程内单线程任务队列（带运行中取消事件）。"""
 
     def __init__(self) -> None:
         self._q: "queue.Queue[Optional[int]]" = queue.Queue()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._cancel_events: Dict[int, threading.Event] = {}
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -166,6 +570,9 @@ class JobWorker:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._lock:
+            for event in self._cancel_events.values():
+                event.set()
         self._q.put(None)
         if self._thread is not None:
             self._thread.join(timeout=3.0)
@@ -174,15 +581,42 @@ class JobWorker:
     def submit(self, job_id: int) -> None:
         self._q.put(int(job_id))
 
+    def begin_job(self, job_id: int) -> threading.Event:
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._cancel_events[job_id] = event
+            return event
+
+    def finish_job(self, job_id: int) -> None:
+        with self._lock:
+            self._cancel_events.pop(job_id, None)
+
+    def request_cancel(self, job_id: int) -> bool:
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._cancel_events[job_id] = event
+            event.set()
+            return True
+
+    def is_cancel_requested(self, job_id: int) -> bool:
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            return bool(event and event.is_set())
+
     def _requeue_pending(self) -> None:
         db = SessionLocal()
         try:
-            jobs = db.query(JobModel).filter(JobModel.status.in_(["pending", "running"])).all()
+            jobs = db.query(JobModel).filter(JobModel.status.in_([STATUS_PENDING, STATUS_RUNNING])).all()
             for job in jobs:
-                if job.status == "running":
-                    job.status = "pending"
+                if normalize_status(job.status) == STATUS_RUNNING:
+                    job.status = STATUS_PENDING
                     job.progress = 0.0
                     job.message = "重新排队"
+                    _append_log(job, "服务重启，任务重新排队")
                     job.updated_at = _now()
                 self.submit(job.id)
             db.commit()
@@ -197,23 +631,77 @@ class JobWorker:
                 continue
             if job_id is None:
                 break
+            event = self.begin_job(job_id)
             try:
-                _process_job(job_id)
+                _process_job(job_id, event)
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
+            finally:
+                self.finish_job(job_id)
 
 
 worker = JobWorker()
 
 
-def list_jobs(db: Session, project_id: int) -> List[Dict[str, Any]]:
-    jobs = (
-        db.query(JobModel)
-        .filter(JobModel.project_id == project_id)
-        .order_by(JobModel.id.desc())
-        .all()
+def list_jobs(
+    db: Session,
+    project_id: int,
+    *,
+    job_types: Optional[set] = None,
+    limit: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    q = db.query(JobModel).filter(JobModel.project_id == project_id)
+    if job_types:
+        q = q.filter(JobModel.job_type.in_(list(job_types)))
+    q = q.order_by(JobModel.id.desc())
+    if limit is not None:
+        q = q.limit(int(limit))
+    return [job_to_dict(j) for j in q.all()]
+
+
+def get_job(db: Session, job_id: int) -> Dict[str, Any]:
+    job = db.query(JobModel).filter(JobModel.id == job_id).first()
+    if not job:
+        raise KeyError("任务不存在")
+    return job_to_dict(job)
+
+
+def create_inference_job(
+    db: Session,
+    project_id: int,
+    params: Dict[str, Any],
+    name: str = "",
+) -> Dict[str, Any]:
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise ValueError("项目不存在")
+    count = db.query(JobModel).filter(
+        JobModel.project_id == project_id,
+        JobModel.job_type == INFER_JOB_TYPE,
+    ).count()
+    now = _now()
+    payload = dict(params or {})
+    payload.setdefault("engine", MOCK_ENGINE)
+    payload.setdefault("mock", True)
+    job = JobModel(
+        project_id=project_id,
+        name=(name or "").strip() or f"推理任务#{count + 1}",
+        job_type=INFER_JOB_TYPE,
+        dataset_path="",
+        params_json=json.dumps(payload, ensure_ascii=False),
+        status=STATUS_PENDING,
+        progress=0.0,
+        message="已加入推理队列",
+        log_json=json.dumps(["已加入推理队列"], ensure_ascii=False),
+        result_json="{}",
+        created_at=now,
+        updated_at=now,
     )
-    return [job_to_dict(j) for j in jobs]
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    worker.submit(job.id)
+    return job_to_dict(job)
 
 
 def create_job(db: Session, project_id: int, body: JobCreate) -> Dict[str, Any]:
@@ -230,15 +718,17 @@ def create_job(db: Session, project_id: int, body: JobCreate) -> Dict[str, Any]:
 
     count = db.query(JobModel).filter(JobModel.project_id == project_id).count()
     now = _now()
+    params = dict(body.params or {})
     job = JobModel(
         project_id=project_id,
         name=(body.name or "").strip() or f"{body.job_type}_{count + 1}",
         job_type=body.job_type,
         dataset_path=os.path.abspath(dataset_path),
-        params_json=json.dumps(body.params or {}, ensure_ascii=False),
-        status="pending",
+        params_json=json.dumps(params, ensure_ascii=False),
+        status=STATUS_PENDING,
         progress=0.0,
         message="已加入训练池",
+        log_json=json.dumps(["已加入训练池"], ensure_ascii=False),
         created_at=now,
         updated_at=now,
     )
@@ -253,13 +743,23 @@ def cancel_job(db: Session, job_id: int) -> Dict[str, Any]:
     job = db.query(JobModel).filter(JobModel.id == job_id).first()
     if not job:
         raise KeyError("任务不存在")
-    if job.status == "pending":
-        job.status = "cancelled"
-        job.message = "已取消"
+    status = normalize_status(job.status)
+    if status == STATUS_PENDING:
+        job.status = STATUS_CANCELLED
+        job.message = "已取消（未开始）"
+        _append_log(job, "任务在排队阶段被取消")
         job.updated_at = _now()
         db.commit()
         db.refresh(job)
         return job_to_dict(job)
-    if job.status == "running":
-        raise RuntimeError("任务正在运行，无法取消")
+    if status == STATUS_RUNNING:
+        worker.request_cancel(job.id)
+        job.message = "已请求取消，正在停止…"
+        _append_log(job, "收到取消请求，等待任务在检查点停止")
+        job.updated_at = _now()
+        db.commit()
+        db.refresh(job)
+        data = job_to_dict(job)
+        data["cancel_requested"] = True
+        return data
     return job_to_dict(job)
