@@ -105,13 +105,6 @@ class AnnotatePage(AnnotationWorkbench):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(self.title)
-        self.branch_label = QLabel("分支：默认分支")
-        self.branch_label.setStyleSheet(
-            "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
-            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 2px 8px;"
-        )
-        self.branch_label.setToolTip("标注按分支隔离：当前只显示并保存该分支的标注集")
-        bar.addWidget(self.branch_label)
         bar.addStretch()
 
         self.btn_prev = QPushButton("上一张")
@@ -142,7 +135,7 @@ class AnnotatePage(AnnotationWorkbench):
         self.preview_pre = QCheckBox("预处理图预览")
         self.preview_pre.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
         self.preview_pre.setToolTip(
-            "按当前分支预处理链生成派生图并叠加映射后的标注（只读预览，"
+            "按当前节点上游预处理链生成派生图并叠加映射后的标注（只读预览，"
             "标注坐标真值仍为原图坐标）"
         )
         bar.addWidget(self.preview_pre)
@@ -372,19 +365,10 @@ class AnnotatePage(AnnotationWorkbench):
         ))
 
     # ------------------------------------------------------------------ #
-    # 分支与预处理图预览
+    # 预处理图预览
     # ------------------------------------------------------------------ #
-    def _branch_id(self) -> str:
-        return str(getattr(self.session, "active_branch", "default") or "default")
-
-    def _branch_name(self) -> str:
-        fn = getattr(self.session, "branch_name", None)
-        if callable(fn):
-            try:
-                return str(fn())
-            except Exception:  # noqa: BLE001
-                pass
-        return "默认分支" if self._branch_id() == "default" else self._branch_id()
+    def _current_node_id(self) -> str:
+        return str(getattr(self, "_node_id", "") or "")
 
     def _preview_info_for(self, sample, force: bool = False) -> Optional[dict]:
         if sample is None or not getattr(sample, "db_id", 0):
@@ -392,12 +376,12 @@ class AnnotatePage(AnnotationWorkbench):
         project_id = getattr(self.session, "project_id", None)
         if not project_id:
             return None
-        key = (int(sample.db_id), self._branch_id())
+        key = (int(sample.db_id), self._current_node_id())
         if not force and key in self._preview_cache:
             return self._preview_cache[key]
         try:
-            report = get_api_client().preprocess_branch(
-                project_id, branch_id=self._branch_id(),
+            report = get_api_client().preprocess_node(
+                project_id, node_id=self._current_node_id(),
                 sample_ids=[sample.db_id], use_cache=True,
             )
         except Exception:  # noqa: BLE001
@@ -419,7 +403,7 @@ class AnnotatePage(AnnotationWorkbench):
         if checked:
             sample = self._current()
             if sample is not None and self._preview_info_for(sample, force=True) is None:
-                self.ws.message("当前分支未配置预处理节点或预览生成失败，已保持原图显示", 3000)
+                self.ws.message("当前节点上游未配置预处理节点或预览生成失败，已保持原图显示", 3000)
                 self._preview_active = False
                 self.preview_pre.blockSignals(True)
                 self.preview_pre.setChecked(False)
@@ -765,7 +749,6 @@ class AnnotatePage(AnnotationWorkbench):
     def refresh(self) -> None:
         self._sync_label_combo()
         super().refresh()  # 底部样本条与标签管理
-        self.branch_label.setText(f"分支：{self._branch_name()}")
         sample = self._current()
         if sample is None:
             self.canvas.set_readonly(False)

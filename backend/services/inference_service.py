@@ -1,7 +1,7 @@
 """模型推理服务 —— 同步接口与后台任务共用。
 
 引擎执行统一委托给 `inference_engines`（Mock / YOLO / PaddleOCR）；
-本模块负责请求规范化、图像/分支预处理源选择、结果坐标映射回原图与标注入库。
+本模块负责请求规范化、图像/预处理链源选择、结果坐标映射回原图与标注入库。
 """
 from __future__ import annotations
 
@@ -19,10 +19,10 @@ from backend.services.inference_engines import (
     get_engine,
     resolve_engine,
 )
+from backend.services.pipeline_service import upstream_preprocess_ops
 from backend.services.preprocess_service import (
     apply_affine_point,
-    branch_preprocess_ops,
-    ensure_branch_derived,
+    ensure_derived,
     invert_affine,
 )
 from backend.tools_registry import INFERENCE_TASKS, inference_default_model
@@ -89,7 +89,7 @@ def normalize_request(
     model: str,
     tool_id: str,
     node_id: str,
-    branch_id: str,
+    annotation_set_id: str = "default",
     engine: str = "mock",
 ) -> Dict[str, str]:
     task_key = (task or "detect").strip() or "detect"
@@ -98,7 +98,7 @@ def normalize_request(
     model_name = (model or "").strip() or inference_default_model(task_key)
     tool = (tool_id or "model_infer").strip() or "model_infer"
     node = (node_id or "").strip() or "default"
-    branch = str(branch_id or "default").strip() or "default"
+    ann_set = str(annotation_set_id or "default").strip() or "default"
     requested_engine = _normalize_engine(engine)
     resolved_engine = resolve_engine(requested_engine, task_key)
     return {
@@ -106,7 +106,7 @@ def normalize_request(
         "model": model_name,
         "tool_id": tool,
         "node_id": node,
-        "branch_id": branch,
+        "annotation_set_id": ann_set,
         "requested_engine": requested_engine,
         "resolved_engine": resolved_engine,
         "auto_prefix": f"auto:{tool}:{node}",
@@ -124,7 +124,7 @@ def run_inference_sample(
     model: str = "",
     conf: float = 0.45,
     iou: float = 0.5,
-    branch_id: str = "default",
+    annotation_set_id: str = "default",
     image_source: str = "original",
     engine: str = "mock",
     delete_existing: bool = True,
@@ -132,7 +132,7 @@ def run_inference_sample(
     strict: bool = False,
     info: Optional[Dict[str, Any]] = None,
 ) -> List[DetectionResult]:
-    """对单个样本执行推理（真实引擎优先或 Mock）并写入分支级 auto 标注。
+    """对单个样本执行推理（真实引擎优先或 Mock）并写入标注集级 auto 标注。
 
     engine=mock 强制 Mock；engine=auto 真实引擎不可用时回退 Mock 并在 info/标注 meta
     记录 fallback_reason；显式 yolo/paddleocr 不可用时抛出 EngineUnavailable。
@@ -140,12 +140,12 @@ def run_inference_sample(
     """
     meta = normalize_request(
         task=task, model=model, tool_id=tool_id, node_id=node_id,
-        branch_id=branch_id, engine=engine,
+        annotation_set_id=annotation_set_id, engine=engine,
     )
     task_key = meta["task"]
     model_name = meta["model"]
     auto_prefix = meta["auto_prefix"]
-    branch = meta["branch_id"]
+    ann_set = meta["annotation_set_id"]
     requested_engine = meta["requested_engine"]
     target_engine = meta["resolved_engine"]
 
@@ -170,11 +170,17 @@ def run_inference_sample(
     inv = None
     processed_img = None
     if str(image_source or "original") == "preprocessed" and project is not None:
-        ops = branch_preprocess_ops(project, branch)
+        pipeline = {}
+        if getattr(project, "pipeline_json", ""):
+            try:
+                pipeline = json.loads(project.pipeline_json) or {}
+            except (ValueError, TypeError):
+                pipeline = {}
+        ops = upstream_preprocess_ops(pipeline, meta["node_id"])
         if ops:
             try:
-                derived = ensure_branch_derived(
-                    project, sample, branch, ops, use_cache=True, save_file=True
+                derived = ensure_derived(
+                    project, sample, ops, use_cache=True, save_file=True
                 )
                 gen_w, gen_h = int(derived["width"]), int(derived["height"])
                 inv = invert_affine(derived["affine"])
@@ -257,7 +263,7 @@ def run_inference_sample(
     if delete_existing:
         db.query(AnnotationModel).filter(
             AnnotationModel.sample_id == sample.id,
-            AnnotationModel.branch_id == branch,
+            AnnotationModel.annotation_set_id == ann_set,
             AnnotationModel.producer.startswith(f"{auto_prefix}:"),
         ).delete(synchronize_session=False)
 
@@ -282,8 +288,8 @@ def run_inference_sample(
             confidence=d.confidence,
             locked=True,
             meta_json=json.dumps(ann_meta, ensure_ascii=False),
-            branch_id=branch,
-            annotation_set_id=branch,
+            annotation_set_id=ann_set,
+            source_node_id=meta["node_id"],
             sample_id=sample.id,
         )
         db.add(ann)

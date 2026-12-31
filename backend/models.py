@@ -83,6 +83,17 @@ class SampleModel(Base):
     )
 
 
+class AnnotationSetModel(Base):
+    __tablename__ = "annotation_sets"
+
+    id: Mapped[str] = Column(String(100), primary_key=True)
+    project_id: Mapped[int] = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    name: Mapped[str] = Column(String(255), default="")
+    labels_json: Mapped[str] = Column(Text, default="[]")
+    created_at: Mapped[str] = Column(String(30), default="")
+    updated_at: Mapped[str] = Column(String(30), default="")
+
+
 class AnnotationModel(Base):
     __tablename__ = "annotations"
 
@@ -96,8 +107,8 @@ class AnnotationModel(Base):
     confidence: Mapped[Optional[float]] = Column(Float, nullable=True)
     locked: Mapped[bool] = Column(Integer, default=False)
     meta_json: Mapped[str] = Column(Text, default="{}")
-    branch_id: Mapped[str] = Column(String(100), default="default", index=True)
     annotation_set_id: Mapped[str] = Column(String(100), default="default", index=True)
+    source_node_id: Mapped[str] = Column(String(100), default="")
     sample_id: Mapped[int] = Column(Integer, ForeignKey("samples.id"), nullable=False, index=True)
 
     sample: Mapped[SampleModel] = relationship("SampleModel", back_populates="annotations")

@@ -622,9 +622,9 @@ def main() -> int:
         session = RuntimeSession()
         session.api = api
         session.sync_queue._api = api
-        session.bind_project(pid, branches=[
+        session.bind_project(pid, annotation_sets=[
             {"id": "default", "name": "默认分支", "labels": []},
-        ], active_branch="default")
+        ], active_annotation_set_id="default")
 
         class FakeWs:
             def __init__(self, sess):

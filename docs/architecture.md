@@ -4,7 +4,7 @@
 
 ## 1. 项目概述
 
-AiLabeling 是一个**前后端分离**的通用图片标注、预处理与训练数据准备工具，覆盖 YOLO 检测/实例分割与 PaddleOCR 标注，可导出标准 YOLO / COCO / PaddleOCR 数据集。项目支持多分支（同一份共享样本池，各分支拥有独立的预处理链、标注集、标签体系与导出产物）。
+AiLabeling 是一个**前后端分离**的通用图片标注、预处理与训练数据准备工具，覆盖 YOLO 检测/实例分割与 PaddleOCR 标注，可导出标准 YOLO / COCO / PaddleOCR 数据集。流程为**单流程有向图**：同一份共享样本池通过节点级 `annotation_set_id` 隔离不同标注工具的标注，节点间用显式 `links` 表达数据流并通过输入/输出端口类型校验链路；导出节点可汇聚多个上游标注工具（分开或合并导出）。
 
 - **后端**：FastAPI REST API + SQLAlchemy + SQLite（`backend/data/ailabeling.db`，启动时自动创建/迁移，不纳入 Git）
 - **前端**：PyQt6 桌面客户端
@@ -21,11 +21,11 @@ AiLabeling/
 ├── backend/                              # FastAPI 后端
 │   ├── main.py                           # 入口：创建 app、路由、JobWorker 生命周期、argparse 启动
 │   ├── database.py                       # SQLAlchemy 引擎 + SessionLocal + 字段/索引轻量迁移
-│   ├── models.py                         # ORM 模型（6 张表）与 ann_id 生成
+│   ├── models.py                         # ORM 模型（7 张表，含 annotation_sets）与 ann_id 生成
 │   ├── schemas.py                        # Pydantic 请求/响应模型
 │   ├── tools_registry.py                 # ★ 节点/工具定义 —— 单一数据源
 │   ├── routers/
-│   │   ├── projects.py                   # 项目 CRUD、标签与统计、pipeline、多分支管理/标注复用、项目目录删除、模板创建
+│   │   ├── projects.py                   # 项目 CRUD、标签与统计、pipeline、标注集管理、项目目录删除、模板创建
 │   │   ├── samples.py                    # 轻量样本索引/批量详情、标注增删与幂等批量同步
 │   │   ├── preprocess.py                 # 传统预处理执行
 │   │   ├── detection.py                  # 统一模型推理（model_infer，Mock 按任务输出对应类型）
@@ -38,9 +38,9 @@ AiLabeling/
 │   │   └── tools.py                      # 工具注册表与模板 API
 │   ├── services/
 │   │   ├── project_service.py            # 项目目录骨架、根目录解析与安全目录删除
-│   │   ├── pipeline_service.py           # pipeline_json 校验、默认参数补齐与分支配置规范化
+│   │   ├── pipeline_service.py           # pipeline_json v3 校验、默认参数/标注集补齐、上游来源解析
 │   │   ├── templates.py                  # ★ 项目与流程模板（空白/YOLO/OCR）
-│   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链、分支链缓存与坐标逆映射
+│   │   ├── preprocess_service.py         # 预处理操作、派生图、仿射变换链、链哈希缓存与坐标逆映射
 │   │   ├── dataset_export.py             # ★ YOLO/COCO 导出、划分、预处理坐标映射、校验报告
 │   │   ├── dataset_merge.py              # ★ 同类型多数据集合并（YOLO/COCO/PaddleOCR，类别并集/严格、重名/划分策略）
 │   │   ├── dataset_import.py             # ★ 标准标注格式导入、标签映射、去重
@@ -68,7 +68,7 @@ AiLabeling/
 │   │   ├── store.py                      # 轻量响应式 Store
 │   │   ├── sync.py                       # SyncQueue + AnnotationSyncQueue 防抖同步队列
 │   │   ├── undo.py                       # 按样本快照撤销/重做栈
-│   │   └── flow_plan.py                  # 流程串行执行计划（排序/执行模式选择/下游与分支节点计算）
+│   │   └── flow_plan.py                  # 流程串行执行计划（排序/执行模式选择/下游节点计算）
 │   └── ui/
 │       ├── main/
 │       │   ├── main_window.py            # ★ 主窗口：项目切换、流程面板、同步队列
@@ -90,8 +90,8 @@ AiLabeling/
 │           ├── annotate_page.py          # 统一人工标注页（画布工具条切换各类标注）
 │           ├── ocr_annotate_page.py      # OCR 四点框 + 文本标注页
 │           ├── detect_page.py            # 统一模型推理页（任务/模型/引擎下拉，模型可输入本地权重；非阻塞后台任务、进度/失败统计/停止、实际引擎与回退提示）
-│           ├── preprocess_page.py        # 预处理参数与派生图预览（整批分支链后台任务/进度/取消）
-│           ├── export_page.py            # 数据集导出页（异步预览统计、后台导出任务、进度/停止/日志与产物树、分支合并勾选）
+│           ├── preprocess_page.py        # 预处理参数与派生图预览（节点预处理链预览、整批链任务进度/取消）
+│           ├── export_page.py            # 数据集导出页（异步预览统计、上游来源选择、后台导出任务、进度/停止/日志与产物树、合并上游来源勾选）
 │           ├── merge_page.py             # 数据集合并页（多目录列表、合并策略、后台任务进度/停止/结果日志）
 │           └── train_page.py             # 训练池页面（Mock 开关、状态/进度、取消反馈、任务日志面板）
 │
@@ -104,16 +104,16 @@ AiLabeling/
 │
 ├── tests/
 │   ├── test_e2e.py                       # 端到端 API 测试（101 条）
-│   ├── test_new_features.py              # 新功能测试（59 条）
+│   ├── test_new_features.py              # 新功能测试（60 条）
 │   ├── test_p0_features.py               # P0 轻量索引/批量同步/生命周期测试（34 条）
 │   ├── test_p0_frontend.py               # P0 前端会话/撤销/同步回滚/编辑/AI 微调测试（49 条）
 │   ├── test_p1_import.py                 # P1 标准格式导入与格式转换测试（25 条）
 │   ├── test_p1_complete.py               # P1 OBB/Pose/Cls、校验报告、OCR 透视裁剪与配置测试（41 条）
 │   ├── test_p1_canvas.py                 # P1 画布 OBB/关键点/分类/多边形编辑/复制/AI 微调/SAM 辅助/标签选择链路与底部对齐测试（26 条）
-│   ├── test_p1_branches.py               # P1-7 多分支隔离/预处理链缓存/标注复用/分支与合并导出/前端切换测试（59 条）
+│   ├── test_p1_annotation_sets.py        # 单流程 + 标注集隔离/端口类型校验/链哈希预处理缓存/导出上游来源分别与合并/前端活动标注集测试（35 条）
 │   ├── test_p1_tasks.py                  # 训练池任务闭环：Mock 长任务/进度日志/运行中取消/训练页日志面板与统一训练工具测试（22 条）
 │   ├── test_p1_infer_tasks.py            # 8.2 推理页非阻塞：后台推理任务/进度失败统计/取消/推理页交互测试（25 条）
-│   ├── test_p1_flow_status.py            # 8.3 流程节点状态/串行执行/单节点与执行到当前/失败定位/过期/统一工具/节点关系连线与刷新界面测试（54 条）
+│   ├── test_p1_flow_status.py            # 流程节点状态/串行执行/单节点与执行到当前/失败定位/过期/统一工具/节点关系连线与刷新界面测试（32 条）
 │   ├── test_p1_export_tasks.py           # 8.4 预览 image_source/后台导出与预处理任务/取消/统一导出页与预处理页测试（39 条）
 │   ├── test_p1_sample_tool_ux.py         # 8.5 样本条状态筛选/缩略图占位重试/工具面板最近使用与系统工具规则测试（29 条）
 │   ├── test_p2_engines.py                # P2-8 推理引擎：状态接口/Mock与auto回退/显式提示/YOLO/PaddleOCR/SAM适配与推理页测试（39 条）
@@ -138,9 +138,10 @@ AiLabeling/
 ```
 projects ──1:n── tools            流程工具（旧版兼容）
 projects ──1:n── labels           项目标签
+projects ──1:n── annotation_sets  节点级标注集元数据（轻量隔离单位）
 projects ──1:n── samples          样本图片（width/height/status/meta_json）
 projects ──1:n── jobs             训练池任务
-samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
+samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等，按 annotation_set_id 隔离）
 ```
 
 ### 3.2 关键字段
@@ -149,18 +150,18 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 |---------|------|
 | `projects.root_dir` | 项目工作目录（images/derived/datasets/runs/models） |
 | `projects.task_type` | 项目任务类型（默认 `yolo_detect`） |
-| `projects.pipeline_json` | 实例级流程图：`{schema_version:2, branches:[{id,name,labels}], nodes:[{id,tool_id,params,level,order,branch_id}], links?:[{from,to}]}`；`links` 为显式节点关系连线（前端按分支保存、后端校验同分支有效边），旧流程缺失时按相邻层级兼容生成；旧流程自动归入 `default` 默认分支 |
-| `projects.labels` | 标签关系表，持久化类别（共享标签池；分支可通过 `labels` 绑定独立子集） |
+| `projects.pipeline_json` | 实例级单流程有向图：`{schema_version:3, nodes:[{id,tool_id,params,level,order}], links:[{from,to}]}`；标注产出节点（`manual_label/ocr_label/model_infer`）在 `params.annotation_set_id` 绑定独立标注集，规范化时缺省自动生成 `set_<12hex>`；`links` 经输入/输出端口类型校验（`ports_compatible`），非法连线保存时报错 |
+| `projects.labels` | 标签关系表，持久化项目共享标签池 |
 | `samples.width/height` | 按需读取并缓存；未读取前可为 0，后端导出/推理会懒加载 |
-| `samples.meta_json` | 扩展元数据（如预处理派生图路径、`branch_derived[branch_id]` 分支链缓存信息） |
+| `samples.meta_json` | 扩展元数据；`derived[chain_hash]` 记录预处理链缓存信息（路径、宽高、仿射、步骤、chain_hash） |
 | `annotations.type` | `rect` / `poly` / `ocr_quad` / `obb` / `keypoint` / `cls` 等 |
 | `annotations.coords_json` | 坐标：矩形 `[x1,y1,x2,y2]`；多边形/四点框/OBB `[[x,y],...]`；关键点 `[[x,y],...]`；分类 `[]` |
 | `annotations.label` | 类别标签；OCR 标注固定为 `text`（类型标记，不进入项目标签库） |
 | `annotations.text` | OCR 识别文本；对文本标注而言文本即标注内容 |
-| `annotations.meta_json` | 关键点 `bbox/visibility`、OCR `difficult`、复制来源 `copied_from_branch` 等扩展字段 |
+| `annotations.meta_json` | 关键点 `bbox/visibility`、OCR `difficult` 等扩展字段 |
 | `annotations.producer` | `manual` 或 `auto:<tool_id>...` |
 | `annotations.locked` | AI 标注默认锁定，避免人工误删 |
-| `annotations.branch_id / annotation_set_id` | 标注所属分支/标注集（默认 `default`）；各分支标注互相隔离，坐标真值统一为原图坐标 |
+| `annotations.annotation_set_id / source_node_id` | 标注所属标注集（必填隔离单位，默认 `default`）；`source_node_id` 仅作来源节点溯源，可选 |
 | `jobs.*` | `job_type/dataset_path/params_json/status/progress/message/log_json/result_json/output_dir`；训练任务 `train_yolo/train_paddleocr`（由统一工具 `model_train` 按 framework 映射），推理 `infer`，导出 `export_dataset/export_paddleocr`（由统一工具 `export_dataset` 按 format 路由），预处理 `preprocess`，数据集合并 `merge_dataset`；状态约定 `pending/running/success/failed/cancelled` |
 
 ### 3.3 索引与迁移
@@ -170,7 +171,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | `samples.project_id`（`ix_samples_project_id`） | 项目样本列表/过滤/分页 |
 | `annotations.sample_id`（`ix_annotations_sample_id`） | 标注计数与样本详情加载 |
 | `annotations.ann_id`（`ix_annotations_ann_id`，UNIQUE） | 幂等批量同步与按 ann_id 删除 |
-| `annotations.branch_id` / `(sample_id, branch_id)` | 多分支标注过滤、计数与分支级同步 |
+| `annotations.annotation_set_id` / `(sample_id, annotation_set_id)` | 标注集隔离、按标注集计数/状态计算与同步 |
 
 - 启动时 `init_db()` 依次执行 `create_all → _migrate_columns → _migrate_indexes`：旧库自动补齐缺失字段与索引；若旧库存在重复 `ann_id`，先去重再建立唯一索引。
 - `backend/data/*.db` 及其 journal/wal/shm 文件均为本地运行数据，已加入 `.gitignore` 并不纳入 Git；首次启动会自动创建，删除后重启即初始化空库。
@@ -212,40 +213,39 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | GET | `/api/projects` | 项目列表 |
 | POST | `/api/projects` | 创建项目（支持自定义 `root_dir` 并创建目录骨架；可传 `template` 带出任务类型、标签与流程节点） |
 | GET/PUT/DELETE | `/api/projects/{id}` | 项目详情/更新/删除；DELETE 支持 `delete_files=false`（默认，保留本地目录）/`true`（经安全校验后删除 `root_dir`） |
-| GET/PUT | `/api/projects/{id}/pipeline` | 读取/保存规范化流程（含 `branches` 与节点 `branch_id`） |
-| GET/POST | `/api/projects/{id}/branches` | 分支列表（含节点数/标注数）/新建分支（可绑定 `labels` 标签子集） |
-| PUT/DELETE | `/api/projects/{id}/branches/{branch_id}` | 重命名/更新标签体系；删除分支（默认分支不可删，清理该分支标注并移回节点） |
-| POST | `/api/projects/{id}/branches/{branch_id}/copy-annotations` | 从源分支复制人工标注到目标分支（支持 `overwrite`，坐标真值仍为原图） |
-| GET/POST | `/api/projects/{id}/labels` | 标签列表（支持 `branch_id` 返回分支独立标签体系）/新增 |
-| GET | `/api/projects/{id}/label-stats` | 各标签标注数量统计（支持 `branch_id` 按分支统计） |
-| DELETE | `/api/projects/{id}/labels/{name}?purge=true` | 删除标签并可选清理关联标注（可按 `branch_id` 限定分支） |
-| DELETE | `/api/projects/{id}/annotations/clear?producer=&branch_id=` | 按 producer 前缀/分支清理项目级 AI 标注 |
+| GET/PUT | `/api/projects/{id}/pipeline` | 读取/保存规范化流程（v3：`nodes` + `links`，校验端口兼容并补齐标注集 ID） |
+| GET/POST | `/api/projects/{id}/annotation-sets` | 标注集列表/新建（`id/name/labels`；流程规范化和标注写入时也会自动补建） |
+| PUT/DELETE | `/api/projects/{id}/annotation-sets/{set_id}` | 更新标注集名称/标签体系；删除标注集并清理其标注 |
+| GET/POST | `/api/projects/{id}/labels` | 标签列表/新增（项目共享标签池） |
+| GET | `/api/projects/{id}/label-stats` | 各标签标注数量统计（支持 `annotation_set_id` 按标注集统计） |
+| DELETE | `/api/projects/{id}/labels/{name}?purge=true` | 删除标签并可选清理关联标注（可按 `annotation_set_id` 限定） |
+| DELETE | `/api/projects/{id}/annotations/clear?producer=&annotation_set_id=` | 按 producer 前缀/标注集清理项目级 AI 标注 |
 
 ### 5.3 样本 / 标注
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| GET | `/api/projects/{id}/samples` | 轻量样本列表（不含标注正文），支持 `offset/limit/status/label/branch_id`（默认 `default`，`*` 全部） |
+| GET | `/api/projects/{id}/samples` | 轻量样本列表（不含标注正文），支持 `offset/limit/status/label/annotation_set_id`（默认 `default`，`*` 全部） |
 | POST | `/api/projects/{id}/samples/scan` | 扫描文件夹入库（返回轻量列表） |
 | POST | `/api/projects/{id}/samples/batch` | 批量添加样本（返回轻量列表） |
-| POST | `/api/samples/details` | 按样本 ID 批量获取详情（含 `branch_id` 分支标注），供当前页详情缓存 |
-| GET/PUT/DELETE | `/api/samples/{id}` | 单个样本详情读写/删除（GET 支持 `branch_id`） |
-| GET/POST | `/api/samples/{id}/annotations` | 标注列表（支持 `producer/branch_id/offset/limit`）/创建（携带 `branch_id`，后端同步刷新样本状态） |
-| POST | `/api/samples/{id}/annotations/batch` | 幂等增量同步：按 `ann_id` 在 `branch_id` 作用域内 upsert/delete，返回该分支最新标注 |
+| POST | `/api/samples/details` | 按样本 ID 批量获取详情（按 `annotation_set_id` 返回标注集标注），供当前页详情缓存 |
+| GET/PUT/DELETE | `/api/samples/{id}` | 单个样本详情读写/删除（GET 支持 `annotation_set_id`） |
+| GET/POST | `/api/samples/{id}/annotations` | 标注列表（支持 `producer/annotation_set_id/offset/limit`）/创建（携带 `annotation_set_id`，后端同步刷新样本状态） |
+| POST | `/api/samples/{id}/annotations/batch` | 幂等增量同步：按 `ann_id` 在 `annotation_set_id` 作用域内 upsert/delete，返回该标注集最新标注 |
 | DELETE | `/api/annotations/{ann_id}` | 删除标注 |
-| DELETE | `/api/samples/{id}/annotations/clear` | 清空样本标注（按 `producer/branch_id`） |
+| DELETE | `/api/samples/{id}/annotations/clear` | 清空样本标注（按 `producer/annotation_set_id`） |
 
 ### 5.4 预处理 / 推理
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| POST | `/api/preprocess/run` | 单节点预处理，生成派生图并返回变换参数（支持 `branch_id`） |
-| POST | `/api/preprocess/branch` | 按分支完整预处理链生成/复用派生图（同步单张预览/兼容）：按 `(sample_id, chain_hash)` 缓存到 `derived/branches/<branch>/`，返回 `affine/steps/cached` |
-| POST | `/api/preprocess/tasks` | 创建后台分支预处理任务（整批派生图，进度/日志/取消，结果含 `processed/total/cached/generated/chain_hash/ops`） |
+| POST | `/api/preprocess/run` | 单节点预处理，生成派生图并返回变换参数（支持 `node_id` 上游链） |
+| POST | `/api/preprocess/node` | 按节点上游完整预处理链生成/复用派生图（同步单张/整批）：按 `(sample_id, chain_hash)` 缓存到 `derived/chains/<chain_hash>/`，返回 `affine/steps/cached/chain_hash` |
+| POST | `/api/preprocess/tasks` | 创建后台预处理链任务（整批派生图，进度/日志/取消，结果含 `processed/total/cached/generated/chain_hash/ops`） |
 | GET/POST | `/api/preprocess/tasks/{job_id}` / `cancel` | 查询/取消预处理任务；`GET /api/preprocess/projects/{id}/preprocess-tasks` 列表 |
 | GET | `/api/detection/engines` | 推理引擎可用性状态（Mock/YOLO/PaddleOCR 的 `available` 与安装/权重提示，未安装不阻塞启动） |
-| POST | `/api/detection/run` | 同步推理（保留兼容）：`tool_id/node_id/task/model/conf/iou/branch_id/image_source/engine`；`engine=mock` 强制 Mock，`auto` 真实引擎优先、缺失回退 Mock 并返回 `fallback_reason`，显式 `yolo/paddleocr` 缺失返回 400；结果按 `auto:<tool_id>:<node_id>:<task>:<actual_engine>` 归属并写入指定分支；`image_source=preprocessed` 使用分支预处理链并把坐标映射回原图 |
-| POST | `/api/detection/tasks` | 创建后台推理任务（非阻塞）：返回任务 `{id,status,progress,result,logs,mock,...}`；支持 `sample_ids/project_id/branch_id/image_source/name/mock_interval/engine`；结果 `result` 含 `engine/requested_engine/fallback_reason` |
+| POST | `/api/detection/run` | 同步推理（保留兼容）：`project_id/tool_id/node_id/task/model/conf/iou/annotation_set_id/image_source/engine`；`engine=mock` 强制 Mock，`auto` 真实引擎优先、缺失回退 Mock 并返回 `fallback_reason`，显式 `yolo/paddleocr` 缺失返回 400；结果按 `auto:<tool_id>:<node_id>:<task>:<actual_engine>` 归属并写入指定标注集与 `source_node_id`；`image_source=preprocessed` 使用节点上游预处理链并把坐标映射回原图 |
+| POST | `/api/detection/tasks` | 创建后台推理任务（非阻塞）：返回任务 `{id,status,progress,result,logs,mock,...}`；支持 `sample_ids/project_id/annotation_set_id/node_id/image_source/name/mock_interval/engine`；结果 `result` 含 `engine/requested_engine/fallback_reason` |
 | GET | `/api/detection/tasks/{job_id}` | 推理任务状态/进度/结果（`result.total/processed/failed/total_results/failed_samples`） |
 | POST | `/api/detection/tasks/{job_id}/cancel` | 取消推理任务（运行中协作式停止，已完成样本结果保留） |
 | GET | `/api/detection/projects/{id}/inference-tasks` | 项目最近推理任务列表 |
@@ -261,7 +261,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 
 | 方法 | 路由 | 说明 |
 |------|------|------|
-| GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`、`branch_id`、`image_source`、`merge_branches`；返回有效图片源/分支预处理链/回退提示/缓存派生图数量；PaddleOCR 含 `texts` 统计） |
+| GET | `/api/export/preview/{project_id}` | 导出统计预览（支持 `format`、`include_auto`、`node_id`、`source_set_ids`、`merge_sources`、`image_source`；按上游来源逐个返回统计/预处理链/回退提示/缓存派生图数量；PaddleOCR 含 `texts` 统计） |
 | POST | `/api/export/dataset` | 同步导出 YOLO/COCO 数据集（`/api/export/yolo` 兼容别名，保留兼容） |
 | POST | `/api/export/dataset/tasks` | 创建后台导出数据集任务（阶段进度/日志/取消，结果 `result` 为完整导出报告） |
 | POST | `/api/export/paddleocr/tasks` | 创建后台 PaddleOCR 导出任务；`GET /api/export/tasks/{job_id}`、`POST .../cancel`、`GET /api/export/projects/{id}/export-tasks` |
@@ -269,11 +269,9 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 | GET | `/api/export/datasets/{project_id}` | 扫描项目 datasets 下的数据集与 manifest |
 | POST | `/api/import/dataset` | 导入标准数据集（VOC/YOLO(det/seg/OBB/Pose/Classify)/COCO/PaddleOCR rec，支持自动识别、标签映射、跳过重复/覆盖导入） |
 
-`/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|yolo_obb|yolo_pose|yolo_cls|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed, generate_configs, branch_id, merge_branches`。单分支项目输出到 `<输出目录>/<格式>/`；多分支项目输出到 `<输出目录>/<格式>/<branch_id>/`，且只读取该分支标注与该分支预处理链。PaddleOCR 导出同样支持 `branch_id/image_source/merge_branches`。
+`/api/export/dataset` 请求字段：`project_id, output_dir, format(yolo_det|yolo_seg|yolo_obb|yolo_pose|yolo_cls|coco_det|coco_seg), image_source(original|preprocessed), include_auto, copy_images, val_ratio, test_ratio, seed, generate_configs, node_id, source_set_ids, merge_sources`。导出节点沿 `node_id` 的 `links` 向上游解析标注来源（显式 `source_set_ids` 优先），每个来源携带各自的节点级预处理链；单来源直接输出到 `<输出目录>/<格式>/`；多来源分别导出到 `<输出目录>/<格式>/<set_folder>/`（`set_folder` 为标注集 ID 的安全目录名），勾选 `merge_sources` 时合并到 `<输出目录>/<格式>/` 单个数据集。合并导出且 `image_source=preprocessed` 时要求各来源预处理链哈希一致，否则返回 400。manifest 记录 `source_set_ids` 与 `merge_sources`。
 
-导出页提供「合并所有分支为单个数据集」勾选（`merge_branches`）：勾选后预览与导出忽略分支过滤而汇总全部分支标注，输出到 `<输出目录>/<格式>/` 单数据集目录，manifest 记录 `merge_branches=true / branch_id=merged`；取消勾选保持原分支/分支子目录行为。
-
-工具层已合并为统一 `export_dataset` 节点：`format` 额外支持 `paddleocr_det|paddleocr_rec`；前端与流程执行按 `format` 路由到 PaddleOCR 导出任务，旧流程中的 `export_yolo/export_paddleocr` 节点在规范化时自动迁移到 `export_dataset`（`mode` 转换为 `format=paddleocr_{mode}`）。
+导出页提供「合并上游来源为单个数据集」勾选（`merge_sources`）：预览与导出可分别在各自子目录产出，或合并为单个数据集目录；同时 `export_dataset` 统一节点按 `format` 路由到 YOLO/COCO 或 PaddleOCR 导出任务（`paddleocr_det|paddleocr_rec`）。旧流程中的 `export_yolo/export_paddleocr` 节点在规范化时自动迁移到 `export_dataset`。
 
 ### 5.6 数据集合并
 
@@ -320,7 +318,7 @@ samples  ──1:n── annotations      标注（rect/poly/ocr_quad 等）
 └── paddleocr_rec/
 ```
 
-默认输出根目录为 `项目目录/datasets/`。多分支项目在格式目录下追加分支目录：`<输出目录>/<格式>/<branch_id>/`；单分支项目保持原结构。manifest 记录 `branch_id` 与 `multi_branch`。
+默认输出根目录为 `项目目录/datasets/`。单来源或合并导出输出到 `<输出目录>/<格式>/`；多来源分别导出时在格式目录下按来源追加子目录 `<输出目录>/<格式>/<set_folder>/`。manifest 记录 `source_set_ids` 与 `merge_sources`。
 
 ### 6.2 YOLO 结构
 
@@ -364,7 +362,7 @@ coco_det|coco_seg/
 
 - 按 `seed + 样本路径` 哈希稳定排序后切分，重复导出结果一致；
 - `manifest.json` 记录 `splits.counts`、`splits.files`、`val_ratio/test_ratio/seed`；
-- `image_source=preprocessed` 时按流程顺序提取预处理节点，对原图执行链式处理并生成结果图，同时把标注坐标经组合仿射变换映射到结果图坐标系。当前支持 `resize / rotate / gray / denoise / brightness` 的组合。
+- `image_source=preprocessed` 时按节点 `links` 解析各标注来源的上游预处理节点链，对原图执行链式处理并生成结果图，同时把标注坐标经组合仿射变换映射到结果图坐标系。缓存按稳定身份 `(sample_id, chain_hash)` 落在 `derived/chains/<chain_hash>/<sample_id>_<stem>.png`，元数据写入 `sample.meta_json["derived"][chain_hash]`，同一预处理链跨节点/来源复用。当前支持 `resize / rotate / gray / denoise / brightness` 的组合。
 
 ---
 
@@ -375,8 +373,8 @@ coco_det|coco_seg/
 - 启动首页（内嵌主窗口，不再使用独立对话框）：上下 3:7 布局，上层展示软件信息；下层左右 3:7，左侧为已有项目列表（双击进入工作区）与底部「＋ 新建项目 / 删除项目」左右按钮，右侧为「环境准备」面板（各环境依赖就绪状态、重新检查、勾选后一键安装缺失依赖，CUDA 默认不勾选；「模型下载」打开模型下载中心对话框，可从魔搭 ModelScope / HuggingFace / 镜像 / 官方直链一键下载模型到 `backend/model_zoo/`，显示列表/状态/进度并支持取消/删除）；无项目时提示点击「＋ 新建项目」创建，创建后在列表中双击跳转；删除项目前二次确认并可选择保留或同时删除本地目录；
 - 新建项目对话框：输入项目名称并选择项目/流程模板（空白、YOLO 检测/分割/OBB/姿态/分类、OCR），创建时由后端带出任务类型、标签与流程节点；
 - 菜单栏最前面的「主页」可随时保存待同步数据并返回启动首页；菜单栏不再单独提供「项目管理」菜单；
-- 打开项目后切换为工作区，左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、分支下拉与「＋ 新建分支 / 删除分支」、流程节点视图（按当前分支分组显示，只编辑该分支节点）；新建分支时可选择从当前分支复制人工标注（分支间标注互不污染）；启动首页时隐藏该 Dock；
-- 流程串行语义与节点状态：执行固定按 `(level, order)` 串行（层级从上到下、同层从左到右，同层仅并列展示）；节点关系连线可配置：右键节点提供「上一个节点：…」「后一个节点：…」子菜单，可勾选/取消或「清除已选」重选前后节点，重选后画布箭头立即刷新并随 pipeline 的 `links` 持久化（分支间隔离）；旧流程无 `links` 时按相邻层级兼容生成关系，拖拽节点/并列添加后默认不再自动连接后续节点；空白处右键提供「刷新界面」，按显式连接关系做串并层级布局（串行纵向、分叉并列同层横向居中）并同步层级/顺序、重绘连线、清除选中与适应视图；节点卡片显示状态（`pending/running/success/failed/stale`，对应边框/状态圆点与 tooltip 详情）；右键节点支持「执行此节点」「执行到此节点（串行至此）」「清除节点状态」，失败时定位到节点名称/ID 与错误上下文并停止后续节点；节点参数变更使其及同分支下游过期，分支结构变更使该分支已执行节点过期，单节点重跑使未包含在本次执行内的下游过期；推理节点执行走后台推理任务并轮询进度；
+- 打开项目后切换为工作区，左侧 `QDockWidget`：项目切换、`▶ 执行`、`＋ 添加工具`、流程节点视图（单流程节点，拖拽/连线/右键编辑前后关系）；启动首页时隐藏该 Dock；
+- 流程串行语义与节点状态：执行按 `(level, order)` 串行（层级从上到下、同层从左到右）；节点关系连线可配置：右键节点提供「上一个节点：…」「后一个节点：…」子菜单（候选按 `ports_compatible` 过滤，保证输入/输出类型兼容），可勾选/取消或「清除已选」重选前后节点，重选后画布箭头立即刷新并随 pipeline v3 `links` 持久化；空白处右键提供「刷新界面」，按显式连接关系做串并层级布局（串行纵向、分叉并列同层横向居中）并同步层级/顺序、重绘连线、清除选中与适应视图；节点卡片显示状态（`pending/running/success/failed/stale`，对应边框/状态圆点与 tooltip 详情）；右键节点支持「执行此节点」「执行到此节点（串行至此）」「清除节点状态」，失败时定位到节点名称/ID 与错误上下文并停止后续节点；节点参数变更使该节点及串行下游过期，流程结构变更使已执行节点过期，单节点重跑使未包含在本次执行内的下游过期；推理节点执行走后台推理任务并轮询进度；点击/激活标注或推理节点时自动切换 `RuntimeSession` 的活动 `annotation_set_id`；
 - 右侧 `FlowWorkspace`：按节点 `kind/page` 路由到对应工具页；
 - 底部状态栏：流程/标注操作消息、标注保存状态（保存中/已保存时间/保存失败已回滚）。
 
@@ -392,7 +390,7 @@ coco_det|coco_seg/
 - **AI 预标注微调**：人工标注页与 OCR 标注页中 AI 标注（`auto:*`）解锁为可直接编辑：选择模式拖动/缩放/拖顶点/Alt 删顶点/双击边插点、OCR 标签内联改文本、橡皮擦或双击/Delete 删除、Ctrl+D 复制；首次修改（或删除）即转为人工标注（保留 `ann_id`，`producer=manual`、`locked=false`，进入撤销栈与批量同步，撤销可恢复 auto）；另提供「采纳本张 AI / 采纳全部 AI」按钮把未改动的 AI 标注批量转为人工；模型推理页仍只读展示 AI 结果；
 - **SAM 交互式辅助**：人工标注页工具条新增「智能分割（SAM）」工具（`wand-sparkles` 图标，快捷键 `S`），画布左键点选正样本 / Ctrl 或 Shift 点为负样本 / 拖框提示，右键或 Esc 清除提示（显示绿正点、红负点与提示框）；右侧新增「AI 辅助」Tab，含模型下拉（SAM 2.1 Tiny / Small / Base+ / Large）、提示状态、「生成多边形」「清除提示」「用 SAM 精修选中」及「下载模型…」（打开模型下载中心）；生成结果写入人工多边形（走撤销/同步），精修可把选中矩形/多边形等替换为贴合轮廓的 manual 多边形；模型权重统一放 `backend/model_zoo/sam/`，未安装时使用 Mock；
 - **画布行为**：面板折叠/展开、窗口缩放时图片保持居中；自动适应状态重新适配，手动缩放状态保持倍率居中；同路径刷新不重解码并保留缩放；
-- **多分支与预处理预览**：人工标注 / OCR 标注页显示当前分支并提供「预处理图预览」只读开关（调用 `/api/preprocess/branch` 显示分支派生图，按返回仿射映射叠加层，标注坐标真值仍为原图坐标）；推理页支持「使用分支预处理图」；预处理页可一键生成当前分支完整预处理链图（显示缓存命中）；导出页与各工具页均标注当前分支；执行流程按分支合并预处理链并按节点分支归属执行推理/导出。
+- **标注集与预处理预览**：人工标注 / OCR 标注页按当前活动节点标注集读写标注，并提供「预处理图预览」只读开关（调用 `/api/preprocess/node` 显示节点上游预处理链派生图，按返回仿射映射叠加层，标注坐标真值仍为原图坐标）；推理页支持「使用预处理图」并按节点标注集写入 AI 标注；预处理页可一键生成当前节点上游完整预处理链图（显示缓存命中）与整批链任务；导出页按导出节点上游 `links` 选择标注来源并支持合并上游来源。
 
 ### 7.3 图片切换与绘制性能
 
@@ -408,7 +406,7 @@ coco_det|coco_seg/
 
 ## 8. 工具注册表
 
-节点描述符字段：`id/name/group/category/kind/page/env/description/dependencies/params/produces/consumes`。
+节点描述符字段：`id/name/group/category/kind/page/env/description/dependencies/params/inputs/outputs/produces/consumes`。`inputs/outputs` 声明端口类型集合（`samples/annotations/dataset/model`），用于链路类型校验：`image_loader` 输出 `samples`；预处理 `samples → samples`；标注/推理输出 `annotations`（并绑定 `annotation_set_id`）；导出 `annotations → dataset`；数据集合并 `dataset → dataset`；模型训练 `dataset → model`（无工具消费 `model`，训练节点天然无后继）。
 
 | kind | 说明 | 典型工具 |
 |------|------|---------|
@@ -464,7 +462,7 @@ python -m frontend.main
 - SQLite 数据库文件为 `backend/data/ailabeling.db`（本地运行数据，不纳入 Git；`backend/data/*.db*` 已忽略）。
 - 后端启动时自动执行 `init_db()`：建表、补充旧库缺失字段、建立/修正索引，无需手工脚本。
 - 如需重置本地数据，停止后端后删除 `backend/data/ailabeling.db` 再启动即可自动重建。
-- 旧版本数据库可直接启动迁移；若历史数据存在重复 `ann_id`，迁移会自动去重后建立唯一索引。
+- 旧版本数据库可直接启动迁移；分支字段已移除，新流程使用 schema v3；若历史数据存在重复 `ann_id`，迁移会自动去重后建立唯一索引。
 
 ### 9.5 运行测试
 
@@ -476,7 +474,7 @@ python tests\test_p0_frontend.py
 python tests\test_p1_import.py
 python tests\test_p1_complete.py
 python tests\test_p1_canvas.py
-python tests\test_p1_branches.py
+python tests\test_p1_annotation_sets.py
 python tests\test_p1_tasks.py
 python tests\test_p1_infer_tasks.py
 python tests\test_p1_flow_status.py

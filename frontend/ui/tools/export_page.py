@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.api_client import get_api_client
+from frontend.tools_registry import annotation_output_tool, get_tool
 from frontend.ui.common.fa_icons import fa_icon, icon_pixmap
 
 _FRONTEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -126,13 +127,6 @@ class ExportPage(QWidget):
         subtitle.setStyleSheet("font-size: 12px; color: #64748B;")
         title_box.addWidget(subtitle)
         head.addLayout(title_box, 1)
-        self.branch_label = QLabel("分支：默认分支")
-        self.branch_label.setStyleSheet(
-            "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
-            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 3px 9px;"
-        )
-        self.branch_label.setToolTip("只导出当前分支的标注入与预处理链图片")
-        head.addWidget(self.branch_label)
         root.addLayout(head)
 
         # 选项卡片
@@ -153,15 +147,15 @@ class ExportPage(QWidget):
         self.chk_configs = QCheckBox("生成训练框架配置(COCO)")
         self.chk_configs.setStyleSheet("font-size: 12px; color: #475569;")
         self.chk_configs.setVisible(False)
-        self.chk_merge_branches = QCheckBox("合并所有分支为单个数据集")
-        self.chk_merge_branches.setStyleSheet("font-size: 12px; color: #475569;")
-        self.chk_merge_branches.setToolTip(
-            "勾选后合并项目全部分支标注导出为一个数据集；取消则仅导出当前分支"
+        self.chk_merge_sources = QCheckBox("合并上游来源为单个数据集")
+        self.chk_merge_sources.setStyleSheet("font-size: 12px; color: #475569;")
+        self.chk_merge_sources.setToolTip(
+            "勾选后把导出节点上游各标注集合并为一个数据集；取消则按来源分别导出"
         )
         opt.addWidget(self.chk_auto)
         opt.addWidget(self.chk_copy)
         opt.addWidget(self.chk_configs)
-        opt.addWidget(self.chk_merge_branches)
+        opt.addWidget(self.chk_merge_sources)
         self.btn_preview = QPushButton("刷新统计")
         self.btn_preview.setStyleSheet(_BTN)
         self.btn_preview.setIcon(fa_icon("refresh-cw", size=14))
@@ -320,7 +314,7 @@ class ExportPage(QWidget):
         self.chk_auto.toggled.connect(self._on_option_changed)
         self.chk_copy.toggled.connect(self._on_option_changed)
         self.chk_configs.toggled.connect(self._on_option_changed)
-        self.chk_merge_branches.toggled.connect(self._on_option_changed)
+        self.chk_merge_sources.toggled.connect(self._on_option_changed)
         self.format_combo.currentIndexChanged.connect(self._on_option_changed)
         self.source_combo.currentIndexChanged.connect(self._on_option_changed)
         self.val_spin.valueChanged.connect(self._on_option_changed)
@@ -386,30 +380,61 @@ class ExportPage(QWidget):
         text = self.dir_edit.text().strip()
         return text or self._default_dir()
 
-    def _branch_id(self) -> str:
-        return str(getattr(self.session, "active_branch", "default") or "default")
-
-    def _branch_name(self) -> str:
-        fn = getattr(self.session, "branch_name", None)
-        if callable(fn):
-            try:
-                return str(fn())
-            except Exception:  # noqa: BLE001
-                pass
-        return "默认分支" if self._branch_id() == "default" else self._branch_id()
-
-    def _multi_branch(self) -> bool:
-        return len(getattr(self.session, "branches", []) or []) > 1
-
-    def _merge_branches(self) -> bool:
-        chk = getattr(self, "chk_merge_branches", None)
+    def _merge_sources(self) -> bool:
+        chk = getattr(self, "chk_merge_sources", None)
         return bool(chk is not None and chk.isChecked())
 
+    def _source_set_ids(self) -> list:
+        """从前端流程 links 解析当前导出节点可达的上游标注集。"""
+        ctrl = getattr(self.ws, "_pipeline_ctrl", None)
+        if ctrl is None or not self._node_id or not hasattr(ctrl, "pipeline"):
+            return []
+        try:
+            pipeline = ctrl.pipeline() or {}
+        except Exception:  # noqa: BLE001
+            return []
+        nodes = {
+            str(n.get("id") or ""): n
+            for n in (pipeline.get("nodes") or [])
+            if isinstance(n, dict)
+        }
+        order = {
+            str(n.get("id") or ""): i
+            for i, n in enumerate(pipeline.get("nodes") or [])
+            if isinstance(n, dict)
+        }
+        rev: dict = {}
+        for link in pipeline.get("links") or []:
+            if not isinstance(link, dict):
+                continue
+            src = str(link.get("from") or "")
+            dst = str(link.get("to") or "")
+            if src and dst:
+                rev.setdefault(dst, []).append(src)
+        found = []
+        stack = list(rev.get(self._node_id, []))
+        visited = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited or cur not in nodes:
+                continue
+            visited.add(cur)
+            node = nodes[cur]
+            tool_id = str(node.get("tool_id") or "")
+            if annotation_output_tool(tool_id):
+                sid = str((node.get("params") or {}).get("annotation_set_id") or "").strip()
+                if sid and sid not in found:
+                    found.append(sid)
+            stack.extend(rev.get(cur, []))
+        found.sort(key=lambda sid: min(
+            (order.get(nid, 9999) for nid, node in nodes.items()
+             if str((node.get("params") or {}).get("annotation_set_id") or "") == sid),
+            default=9999,
+        ))
+        return found
+
     def _target_dir(self) -> str:
-        fmt_dir = os.path.join(self._current_dir(), self._format_folder())
-        if self._multi_branch() and not self._merge_branches():
-            return os.path.join(fmt_dir, self._branch_id())
-        return fmt_dir
+        return os.path.join(self._current_dir(), self._format_folder())
 
     def set_node(self, node_id: str, tool_id: str, meta: dict, params: dict) -> None:
         self._node_id = node_id
@@ -436,8 +461,8 @@ class ExportPage(QWidget):
             self.chk_auto.setChecked(bool(params.get("include_auto", False)))
             self.chk_copy.setChecked(bool(params.get("copy_images", True)))
             self.chk_configs.setChecked(bool(params.get("generate_configs", False)))
-            self.chk_merge_branches.setChecked(
-                bool(params.get("merge_branches", False))
+            self.chk_merge_sources.setChecked(
+                bool(params.get("merge_sources", False))
             )
             out = str(params.get("output_dir") or "").strip()
             self._manual_dir = bool(out)
@@ -467,7 +492,9 @@ class ExportPage(QWidget):
             "test_ratio": float(self.test_spin.value()),
             "seed": int(self.seed_spin.value()),
             "generate_configs": self.chk_configs.isChecked(),
-            "merge_branches": self.chk_merge_branches.isChecked(),
+            "node_id": self._node_id,
+            "source_set_ids": self._source_set_ids(),
+            "merge_sources": self.chk_merge_sources.isChecked(),
             "include_auto": self.chk_auto.isChecked(),
             "copy_images": self.chk_copy.isChecked(),
             "output_dir": self._current_dir() if self._manual_dir else "",
@@ -507,17 +534,6 @@ class ExportPage(QWidget):
 
     def refresh(self) -> None:
         self._update_dir_display()
-        if hasattr(self, "branch_label"):
-            if self._merge_branches():
-                self.branch_label.setText("导出范围：全部分支合并")
-                self.branch_label.setToolTip(
-                    "已勾选合并所有分支为单个数据集，预处理链采用当前分支配置"
-                )
-            else:
-                self.branch_label.setText(f"分支：{self._branch_name()}")
-                self.branch_label.setToolTip(
-                    "只导出当前分支的标注入与预处理链图片"
-                )
         s = self.session
         if not s.samples or not s.project_id:
             self._preview_gen += 1
@@ -538,9 +554,9 @@ class ExportPage(QWidget):
             "mode": self._mode(),
             "format": fmt,
             "fmt": fmt,
-            "branch_id": self._branch_id(),
-            "branch_name": self._branch_name(),
-            "merge_branches": self._merge_branches(),
+            "node_id": self._node_id,
+            "source_set_ids": self._source_set_ids(),
+            "merge_sources": self._merge_sources(),
             "requested_source": self._image_source(),
             "sample_count": len(s.samples),
             "no_manual": sum(1 for sm in s.samples if s.has_manual(sm)),
@@ -553,9 +569,7 @@ class ExportPage(QWidget):
         token = self._preview_gen + 1
         self._preview_gen = token
         self._preview_ctx = ctx
-        self.preview_label.setText(
-            f"正在统计导出效果（分支：{ctx['branch_name']}）…"
-        )
+        self.preview_label.setText("正在统计导出效果…")
         threading.Thread(
             target=self._fetch_preview, args=(token, ctx), daemon=True
         ).start()
@@ -567,9 +581,10 @@ class ExportPage(QWidget):
                 ctx["project_id"],
                 include_auto=ctx["include_auto"],
                 format=ctx["fmt"],
-                branch_id=ctx["branch_id"],
                 image_source=ctx["requested_source"],
-                merge_branches=bool(ctx.get("merge_branches", False)),
+                node_id=ctx.get("node_id", ""),
+                source_set_ids=list(ctx.get("source_set_ids") or []),
+                merge_sources=bool(ctx.get("merge_sources", False)),
             )
             self.preview_ready.emit(int(token), st)
         except Exception as exc:  # noqa: BLE001
@@ -592,12 +607,17 @@ class ExportPage(QWidget):
                     f"流程预处理后（链：{chain_text}；已缓存派生图 {cached} 张）"
                 )
             else:
-                img_note = f"原图（回退：{fallback or '分支未配置预处理节点'}）"
+                img_note = f"原图（回退：{fallback or '上游未配置预处理节点'}）"
         else:
             img_note = "原图"
         src = "人工 + AI" if ctx.get("include_auto") else "仅人工真值"
-        merge_scope = "全部分支合并" if ctx.get("merge_branches") else (
-            f"分支：{ctx.get('branch_name')}"
+        sources = data.get("sources") or []
+        source_names = " / ".join(
+            str(src.get("annotation_set_id") or "") for src in sources if isinstance(src, dict)
+        ) or "未连接上游标注集"
+        merge_scope = (
+            "合并上游来源" if ctx.get("merge_sources") and len(sources) > 1
+            else f"上游来源：{source_names}"
         )
         if ctx.get("is_paddle"):
             mode = ctx.get("mode") or "det"
@@ -644,8 +664,10 @@ class ExportPage(QWidget):
         self.ws.update_active_node_params(self._collect_params())
         self.session.flush_pending()
         api = get_api_client()
-        branch = self._branch_id()
         is_ocr = self._is_ocr()
+        source_ids = self._source_set_ids()
+        node_id = self._node_id
+        merge_sources = self.chk_merge_sources.isChecked()
         try:
             if is_ocr:
                 job = api.start_export_paddleocr_task(
@@ -654,9 +676,10 @@ class ExportPage(QWidget):
                     mode=self._mode(),
                     include_auto=self.chk_auto.isChecked(),
                     copy_images=self.chk_copy.isChecked(),
-                    branch_id=branch,
                     image_source=self._image_source(),
-                    merge_branches=self.chk_merge_branches.isChecked(),
+                    node_id=node_id,
+                    source_set_ids=source_ids,
+                    merge_sources=merge_sources,
                 )
             else:
                 job = api.start_export_dataset_task(
@@ -670,8 +693,9 @@ class ExportPage(QWidget):
                     test_ratio=float(self.test_spin.value()),
                     seed=int(self.seed_spin.value()),
                     generate_configs=self.chk_configs.isChecked(),
-                    branch_id=branch,
-                    merge_branches=self.chk_merge_branches.isChecked(),
+                    node_id=node_id,
+                    source_set_ids=source_ids,
+                    merge_sources=merge_sources,
                 )
         except Exception as exc:  # noqa: BLE001
             self.log.appendPlainText(f"[错误] 启动导出任务失败：{exc}")
@@ -782,14 +806,27 @@ class ExportPage(QWidget):
         self._last_output_dir = report_dir
         is_ocr = bool(getattr(self, "_task_is_ocr", self._is_ocr()))
         mode = str(getattr(self, "_task_mode", self._mode()))
+        exports = report.get("exports") or []
         lines = [
             report.get("summary", ""),
             "",
             "生成产物：",
-            f"  {report_dir}",
-            "  ├─ validation.json · export_log.txt",
-            "  ├─ manifest.json",
         ]
+        if exports:
+            for exp in exports:
+                if not isinstance(exp, dict):
+                    continue
+                lines.append(
+                    f"  - {exp.get('output_dir', '')}："
+                    f"{exp.get('exported_images', 0)} 图 / {exp.get('total_boxes', 0)} 标注"
+                )
+            lines += ["", f"  {report_dir}", "  └─ 各来源独立数据集目录"]
+        else:
+            lines += [
+                f"  {report_dir}",
+                "  ├─ validation.json · export_log.txt",
+                "  ├─ manifest.json",
+            ]
         if is_ocr:
             label_file = "label.txt" if mode == "det" else "rec_gt.txt"
             lines.append(f"  ├─ {label_file}")

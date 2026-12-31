@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import uuid
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
@@ -38,7 +39,11 @@ from PyQt6.QtWidgets import (
     QStyle,
 )
 
-from frontend.tools_registry import get_tool
+from frontend.tools_registry import (
+    annotation_output_tool,
+    get_tool,
+    ports_compatible,
+)
 from frontend.ui.common.fa_icons import fa_icon, icon_pixmap, tool_icon_name
 from frontend.ui.common.tool_panel import ToolPanel
 from frontend.ui.theme import PRIMARY, tool_color
@@ -488,7 +493,7 @@ class ToolFlowView(QGraphicsView):
     node_removed = pyqtSignal(str)
     # 节点参数变化（用于下游节点过期提示）instance_id
     node_params_changed = pyqtSignal(str)
-    # 分支内流程结构变化（新增/移除节点）branch_id
+    # 流程结构变化（新增/移除节点）
     structure_changed = pyqtSignal(str)
     # 右键菜单请求执行：mode("single"|"to_node"), instance_id
     execute_requested = pyqtSignal(str, str)
@@ -503,15 +508,8 @@ class ToolFlowView(QGraphicsView):
         self._group_node: Dict[str, FlowNodeItem] = {}
         # 工具节点按“层级”组织：外层为先后顺序，内层为并行工具
         self._level_nodes: List[List[FlowNodeItem]] = []
-        # 当前分支显式关系连线（有向边 src→dst）；不再按层级自动全连接
+        # 单流程显式关系连线（有向边 src→dst）
         self._links: set[tuple[str, str]] = set()
-        self._branch_links: Dict[str, List[tuple[str, str]]] = {"default": []}
-        # 多分支：分支配置 + 各分支完整节点数据（后端 pipeline 结构）
-        self._branches: List[dict] = [
-            {"id": "default", "name": "默认分支", "labels": []}
-        ]
-        self._branch_nodes: Dict[str, List[dict]] = {"default": []}
-        self._active_branch: str = "default"
         # 节点执行状态（运行时状态，不持久化）：instance_id -> {status, detail}
         self._node_status: Dict[str, Dict[str, str]] = {}
         self._hint_item: Optional[QGraphicsItem] = None
@@ -663,10 +661,6 @@ class ToolFlowView(QGraphicsView):
         self._group_node = {}
         self._level_nodes = []
         self._links = set()
-        self._branch_links = {"default": []}
-        self._branches = [{"id": "default", "name": "默认分支", "labels": []}]
-        self._branch_nodes = {"default": []}
-        self._active_branch = "default"
         self._node_status = {}
         self._hint_item = None
         self._fitted = False
@@ -680,37 +674,6 @@ class ToolFlowView(QGraphicsView):
         self._level_nodes = []
         self._links = set()
         self._hint_item = None
-
-    # ------------------------------------------------------------------ #
-    # 多分支：分支配置与当前分支切换
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def _normalize_branches(branches) -> List[dict]:
-        out = [{"id": "default", "name": "默认分支", "labels": []}]
-        seen = {"default"}
-        if isinstance(branches, list):
-            for raw in branches:
-                if not isinstance(raw, dict):
-                    continue
-                bid = str(raw.get("id") or "").strip()
-                if not bid or bid in seen:
-                    continue
-                seen.add(bid)
-                out.append({
-                    "id": bid,
-                    "name": str(raw.get("name") or bid),
-                    "labels": [
-                        str(lb).strip() for lb in (raw.get("labels") or [])
-                        if str(lb).strip()
-                    ],
-                })
-        return out
-
-    def branches(self) -> List[dict]:
-        return [dict(b, labels=list(b.get("labels") or [])) for b in self._branches]
-
-    def active_branch(self) -> str:
-        return self._active_branch
 
     # ------------------------------------------------------------------ #
     # 节点关系连线（上一个节点 / 后一个节点）
@@ -757,7 +720,7 @@ class ToolFlowView(QGraphicsView):
         return -1
 
     def links(self) -> List[tuple[str, str]]:
-        """当前分支的显式有向关系边列表（src_id, dst_id）。"""
+        """当前流程的显式有向关系边列表（src_id, dst_id）。"""
         return sorted(self._links)
 
     def predecessors_of(self, node_id: str) -> List[str]:
@@ -912,190 +875,14 @@ class ToolFlowView(QGraphicsView):
             node.set_status("")
             self._refresh_node_tooltip(node)
 
-    def branch_name(self, branch_id: Optional[str] = None) -> str:
-        target = branch_id or self._active_branch
-        for b in self._branches:
-            if b["id"] == target:
-                return str(b.get("name") or target)
-        return "默认分支" if target == "default" else target
-
-    def _serialize_active_branch(self) -> None:
-        """把当前画布上的节点（含参数/层级/顺序）写回当前分支缓存。"""
-        nodes: List[dict] = []
-        level_index = 0
-        for level in self._level_nodes:
-            if not level:
-                continue
-            for order, node in enumerate(level):
-                if node.node_type != "tool" or not node.tool_id:
-                    continue
-                nodes.append({
-                    "id": node.node_id,
-                    "tool_id": node.tool_id,
-                    "params": dict(self._node_params.get(node.node_id, {})),
-                    "level": level_index,
-                    "order": order,
-                    "branch_id": self._active_branch,
-                })
-            level_index += 1
-        self._branch_nodes[self._active_branch] = nodes
-        valid_ids = {str(n.get("id") or "") for n in nodes}
-        self._branch_links[self._active_branch] = sorted({
-            (str(src), str(dst))
-            for src, dst in self._links
-            if str(src) in valid_ids and str(dst) in valid_ids and src != dst
-        })
-
-    def _load_branch_nodes(self, branch_id: str) -> None:
-        """按分支缓存重建画布（只显示当前分支节点）。"""
-        self._clear_scene_only()
-        self._active_branch = branch_id
-        raw_nodes = list(self._branch_nodes.get(branch_id, []))
-        if not raw_nodes:
-            self._links = set()
-            self._branch_links[branch_id] = []
-            self._build_graph()
-            return
-        gnode = self._ensure_group_node()
-        gnode.subtitle = f"分支「{self.branch_name(branch_id)}」· 从上到下串行执行"
-        gnode.setToolTip(
-            f"<b>{self.branch_name(branch_id)}</b><br>"
-            "该分支拥有独立的预处理链、标注集与导出配置；"
-            "节点按层级从上到下、同层从左到右串行执行"
-        )
-        gnode.update()
-        sorted_nodes = sorted(
-            raw_nodes,
-            key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
-        )
-        level_values: List[int] = []
-        by_level: Dict[int, list] = {}
-        for raw in sorted_nodes:
-            tool_id = str(raw.get("tool_id") or "")
-            try:
-                meta = get_tool(tool_id)
-            except KeyError:
-                continue
-            inst_id = str(raw.get("id") or "")
-            if not inst_id or inst_id in self._nodes:
-                continue
-            node = self._create_node(
-                inst_id, meta["name"], meta.get("category", ""),
-                node_type="tool", accent=DEFAULT_ACCENT, tool_id=tool_id,
-            )
-            node.setToolTip(
-                f"<b>{meta.get('name', tool_id)}</b>　{meta.get('category', '')}"
-                f" · 分支「{self.branch_name(branch_id)}」<br>"
-                f"{meta.get('description', '')}"
-            )
-            params = self._default_params(tool_id)
-            if isinstance(raw.get("params"), dict):
-                params.update(raw["params"])
-            self._node_params[inst_id] = params
-            lv = int(raw.get("level", 0) or 0)
-            if lv not in by_level:
-                level_values.append(lv)
-            by_level.setdefault(lv, []).append(node)
-        self._level_nodes = [by_level[lv] for lv in sorted(level_values)]
-        max_seq = 0
-        for bid_nodes in self._branch_nodes.values():
-            for raw in bid_nodes:
-                inst_id = str(raw.get("id") or "")
-                suffix = "".join(ch for ch in inst_id if ch.isdigit())
-                if suffix:
-                    max_seq = max(max_seq, int(suffix))
-        for inst_id in self._nodes:
-            suffix = "".join(ch for ch in inst_id if ch.isdigit())
-            if suffix:
-                max_seq = max(max_seq, int(suffix))
-        self._next_seq = max_seq + 1
-        raw_links = self._branch_links.get(branch_id)
-        if raw_links is None:
-            raw_links = self._default_links_for_nodes(raw_nodes)
-        valid_ids = set(self._nodes.keys())
-        self._links = {
-            (str(src), str(dst))
-            for src, dst in raw_links
-            if str(src) in valid_ids
-            and str(dst) in valid_ids
-            and str(src) != str(dst)
-        }
-        self._branch_links[branch_id] = sorted(self._links)
-        self._relayout(emit=False)
-
-    def set_active_branch(self, branch_id: str, emit: bool = True) -> bool:
-        target = str(branch_id or "default").strip() or "default"
-        if target not in {b["id"] for b in self._branches}:
-            return False
-        if target == self._active_branch and target in self._branch_nodes:
-            return False
-        self._serialize_active_branch()
-        self._load_branch_nodes(target)
-        if emit:
-            self.pipeline_changed.emit()
-        return True
-
-    def add_branch(self, name: str, labels: Optional[List[str]] = None) -> dict:
-        name = str(name or "").strip()
-        if not name:
-            return {}
-        existing_ids = {b["id"] for b in self._branches}
-        idx = len(self._branches)
-        while f"branch_{idx}" in existing_ids:
-            idx += 1
-        branch = {
-            "id": f"branch_{idx}",
-            "name": name,
-            "labels": [str(lb).strip() for lb in (labels or []) if str(lb).strip()],
-        }
-        self._branches.append(branch)
-        self._branch_nodes[branch["id"]] = []
-        self._branch_links[branch["id"]] = []
-        self.pipeline_changed.emit()
-        return dict(branch)
-
-    def rename_branch(
-        self, branch_id: str, name: str, labels: Optional[List[str]] = None
-    ) -> bool:
-        name = str(name or "").strip()
-        target = next((b for b in self._branches if b["id"] == branch_id), None)
-        if target is None or not name:
-            return False
-        target["name"] = name
-        if labels is not None:
-            target["labels"] = [
-                str(lb).strip() for lb in labels if str(lb).strip()
-            ]
-        self.pipeline_changed.emit()
-        return True
-
-    def remove_branch(self, branch_id: str) -> bool:
-        if branch_id == "default" or branch_id not in {b["id"] for b in self._branches}:
-            return False
-        self._serialize_active_branch()
-        self._branches = [b for b in self._branches if b["id"] != branch_id]
-        self._branch_nodes.pop(branch_id, None)
-        self._branch_links.pop(branch_id, None)
-        if self._active_branch == branch_id:
-            self._load_branch_nodes("default")
-        self.pipeline_changed.emit()
-        return True
-
-    def set_branches_state(
-        self,
-        branches: List[dict],
-        nodes: List[dict],
-        active: str = "default",
-        links: Optional[List] = None,
-    ) -> None:
+    def _load_flow_state(self, raw_nodes: List[dict], raw_links: Optional[List]) -> None:
+        """按单流程结构重建画布（节点 + 显式 links）。"""
         self.blockSignals(True)
         try:
             self.reset_flow()
-            self._branches = self._normalize_branches(branches)
-            ids = [b["id"] for b in self._branches]
-            self._branch_nodes = {bid: [] for bid in ids}
+            prepared: List[dict] = []
             max_seq = 0
-            for raw in nodes or []:
+            for raw in raw_nodes or []:
                 if not isinstance(raw, dict):
                     continue
                 tool_id = str(raw.get("tool_id", "") or "")
@@ -1103,60 +890,91 @@ class ToolFlowView(QGraphicsView):
                     get_tool(tool_id)
                 except KeyError:
                     continue
-                inst_id = str(raw.get("id") or f"n{len(raw) + 1}")
+                inst_id = str(raw.get("id") or f"n{len(prepared) + 1}")
                 suffix = "".join(ch for ch in inst_id if ch.isdigit())
                 if suffix:
                     max_seq = max(max_seq, int(suffix))
-                bid = str(raw.get("branch_id") or "default")
-                if bid not in self._branch_nodes:
-                    self._branches.append({"id": bid, "name": bid, "labels": []})
-                    self._branch_nodes[bid] = []
                 params = self._default_params(tool_id)
                 if isinstance(raw.get("params"), dict):
                     params.update(raw["params"])
-                self._branch_nodes[bid].append({
+                if annotation_output_tool(tool_id):
+                    sid = str(params.get("annotation_set_id") or "").strip()
+                    params["annotation_set_id"] = sid or f"set_{uuid.uuid4().hex[:12]}"
+                prepared.append({
                     "id": inst_id,
                     "tool_id": tool_id,
                     "params": params,
                     "level": int(raw.get("level", 0) or 0),
                     "order": int(raw.get("order", 0) or 0),
-                    "branch_id": bid,
                 })
-            raw_links = links if isinstance(links, list) else None
-            node_branch = {
-                str(raw["id"]): bid
-                for bid, raws in self._branch_nodes.items()
-                for raw in raws
-            }
-            links_by_branch: Dict[str, set] = {
-                bid: set() for bid in self._branch_nodes
-            }
-            if raw_links is not None:
-                for item in raw_links:
-                    if isinstance(item, dict):
-                        src = item.get("from", item.get("src", ""))
-                        dst = item.get("to", item.get("dst", ""))
-                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                        src, dst = item[0], item[1]
-                    else:
-                        continue
-                    src = str(src or "").strip()
-                    dst = str(dst or "").strip()
-                    if not src or not dst or src == dst:
-                        continue
-                    bid = node_branch.get(src)
-                    if bid is None or node_branch.get(dst) != bid:
-                        continue
-                    links_by_branch.setdefault(bid, set()).add((src, dst))
-            self._branch_links = {}
-            for bid, raws in self._branch_nodes.items():
-                if raw_links is None:
-                    self._branch_links[bid] = self._default_links_for_nodes(raws)
-                else:
-                    self._branch_links[bid] = sorted(links_by_branch.get(bid, set()))
-            self._active_branch = active if active in self._branch_nodes else "default"
+            if not prepared:
+                self._next_seq = max_seq + 1
+                self._links = set()
+                self._build_graph()
+                return
+            gnode = self._ensure_group_node()
+            gnode.subtitle = "单流程 · 从上到下串行执行"
+            gnode.setToolTip(
+                "<b>流程</b><br>节点通过显式关系连线确定数据流；"
+                "执行按层级从上到下、同层从左到右串行"
+            )
+            gnode.update()
+            sorted_nodes = sorted(
+                prepared,
+                key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
+            )
+            level_values: List[int] = []
+            by_level: Dict[int, list] = {}
+            for raw in sorted_nodes:
+                tool_id = str(raw.get("tool_id") or "")
+                try:
+                    meta = get_tool(tool_id)
+                except KeyError:
+                    continue
+                inst_id = str(raw.get("id") or "")
+                if not inst_id or inst_id in self._nodes:
+                    continue
+                node = self._create_node(
+                    inst_id, meta["name"], meta.get("category", ""),
+                    node_type="tool", accent=DEFAULT_ACCENT, tool_id=tool_id,
+                )
+                node.setToolTip(
+                    f"<b>{meta.get('name', tool_id)}</b>　{meta.get('category', '')}<br>"
+                    f"{meta.get('description', '')}"
+                )
+                self._node_params[inst_id] = dict(raw.get("params") or {})
+                lv = int(raw.get("level", 0) or 0)
+                if lv not in by_level:
+                    level_values.append(lv)
+                by_level.setdefault(lv, []).append(node)
+            self._level_nodes = [by_level[lv] for lv in sorted(level_values)]
+            for inst_id in self._nodes:
+                suffix = "".join(ch for ch in inst_id if ch.isdigit())
+                if suffix:
+                    max_seq = max(max_seq, int(suffix))
             self._next_seq = max_seq + 1
-            self._load_branch_nodes(self._active_branch)
+            raw_links_list = raw_links if isinstance(raw_links, list) else None
+            if raw_links_list is None:
+                raw_links_list = [
+                    {"from": a, "to": b}
+                    for a, b in self._default_links_for_nodes(prepared)
+                ]
+            valid_ids = set(self._nodes.keys())
+            links: set[tuple[str, str]] = set()
+            for item in raw_links_list:
+                if isinstance(item, dict):
+                    src = item.get("from", item.get("src", ""))
+                    dst = item.get("to", item.get("dst", ""))
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    src, dst = item[0], item[1]
+                else:
+                    continue
+                src = str(src or "").strip()
+                dst = str(dst or "").strip()
+                if (src in valid_ids and dst in valid_ids and src != dst):
+                    links.add((src, dst))
+            self._links = links
+            self._relayout(emit=False)
         finally:
             self.blockSignals(False)
 
@@ -1172,62 +990,56 @@ class ToolFlowView(QGraphicsView):
         return {p["key"]: p.get("default") for p in meta.get("params", [])}
 
     def set_pipeline(self, pipeline: dict) -> None:
-        """从后端的 pipeline 结构加载分支配置与各分支节点参数。"""
-        branches: List[dict] = []
+        """从后端的单流程结构加载节点与 links。"""
         nodes: List[dict] = []
         links = None
         if isinstance(pipeline, dict):
-            branches = list(pipeline.get("branches") or [])
             nodes = list(pipeline.get("nodes") or [])
             if isinstance(pipeline.get("links"), list):
                 links = list(pipeline.get("links") or [])
-        # 兼容旧版仅 tool_ids 或节点列表的情况
         if nodes and isinstance(nodes[0], str):
-            nodes = [{"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
-                     for i, tid in enumerate(nodes)]
-        active = self._active_branch or "default"
-        self.set_branches_state(branches, nodes, active=active, links=links)
+            nodes = [
+                {"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
+                for i, tid in enumerate(nodes)
+            ]
+        self._load_flow_state(nodes, links)
 
     def set_tool_ids(self, tool_ids: List[str]) -> None:
         """兼容旧调用：按 tool_ids 顺序建立流程。"""
-        nodes = [{"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
-                 for i, tid in enumerate(tool_ids)]
-        self.set_pipeline({"schema_version": 2, "nodes": nodes})
+        nodes = [
+            {"id": f"n{i + 1}", "tool_id": tid, "params": {}, "level": i, "order": 0}
+            for i, tid in enumerate(tool_ids)
+        ]
+        self.set_pipeline({"schema_version": 3, "nodes": nodes})
 
     def pipeline(self) -> dict:
-        """导出当前流程为后端可保存的 pipeline 结构（含全部分支节点）。"""
-        self._serialize_active_branch()
+        """导出当前流程为后端可保存的单流程结构。"""
         nodes: List[dict] = []
-        for branch in self._branches:
-            bid = branch["id"]
-            for raw in sorted(
-                self._branch_nodes.get(bid, []),
-                key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
-            ):
+        level_index = 0
+        for level in self._level_nodes:
+            if not level:
+                continue
+            for order, node in enumerate(level):
+                if node.node_type != "tool" or not node.tool_id:
+                    continue
                 nodes.append({
-                    "id": raw["id"],
-                    "tool_id": raw["tool_id"],
-                    "params": dict(raw.get("params") or {}),
-                    "level": int(raw.get("level", 0) or 0),
-                    "order": int(raw.get("order", 0) or 0),
-                    "branch_id": bid,
+                    "id": node.node_id,
+                    "tool_id": node.tool_id,
+                    "params": dict(self._node_params.get(node.node_id, {})),
+                    "level": level_index,
+                    "order": order,
                 })
+            level_index += 1
+        valid_ids = {str(n["id"]) for n in nodes}
+        links = [
+            {"from": src, "to": dst}
+            for src, dst in sorted(self._links)
+            if src in valid_ids and dst in valid_ids and src != dst
+        ]
         return {
-            "schema_version": 2,
-            "branches": [
-                {
-                    "id": b["id"],
-                    "name": b["name"],
-                    "labels": list(b.get("labels") or []),
-                }
-                for b in self._branches
-            ],
+            "schema_version": 3,
             "nodes": nodes,
-            "links": [
-                {"from": src, "to": dst}
-                for branch in self._branches
-                for src, dst in sorted(self._branch_links.get(branch["id"], []))
-            ],
+            "links": links,
         }
 
     def pipeline_nodes(self) -> List[dict]:
@@ -1302,8 +1114,11 @@ class ToolFlowView(QGraphicsView):
         merged = self._default_params(tool_id)
         if isinstance(params, dict):
             merged.update(params)
+        if annotation_output_tool(tool_id):
+            sid = str(merged.get("annotation_set_id") or "").strip()
+            merged["annotation_set_id"] = sid or f"set_{uuid.uuid4().hex[:12]}"
         self._node_params[inst_id] = merged
-        self.structure_changed.emit(self._active_branch)
+        self.structure_changed.emit("")
         return node
 
     def add_tool_to_flow(
@@ -1374,7 +1189,6 @@ class ToolFlowView(QGraphicsView):
 
     def _remove_tool_node(self, node: FlowNodeItem) -> None:
         """删除指定工具节点及其关系连线，其余节点按层级重新布局。"""
-        branch_id = self._active_branch
         for level in self._level_nodes:
             if node in level:
                 level.remove(node)
@@ -1395,7 +1209,7 @@ class ToolFlowView(QGraphicsView):
         self._scene.removeItem(node)
         self._relayout(emit=False)
         self.node_removed.emit(node.node_id)
-        self.structure_changed.emit(branch_id)
+        self.structure_changed.emit("")
         self.pipeline_changed.emit()
 
     # ------------------------------------------------------------------ #
@@ -1743,12 +1557,19 @@ class ToolFlowView(QGraphicsView):
                 self._clear_relation(nid, rel)
             )
         submenu.addSeparator()
-        others = [
-            n for n in self._ordered_tool_nodes()
-            if n.node_id != node.node_id
-        ]
+        others = []
+        for n in self._ordered_tool_nodes():
+            if n.node_id == node.node_id:
+                continue
+            src_tid, dst_tid = str(n.tool_id or ""), str(node.tool_id or "")
+            if relation == "prev":
+                compatible = ports_compatible(src_tid, dst_tid)
+            else:
+                compatible = ports_compatible(dst_tid, src_tid)
+            if compatible:
+                others.append(n)
         if not others:
-            empty = submenu.addAction("没有其他节点")
+            empty = submenu.addAction("没有类型兼容的节点")
             empty.setEnabled(False)
             return
         for other in others:

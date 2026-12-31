@@ -1,13 +1,7 @@
-"""流程执行计划辅助（纯函数，便于测试与前后端语义一致）。
-
-执行语义：**串行**——按 (level, order) 排序依次执行；
-同层节点仅表示并列展示，仍按从左到右顺序串行执行。
-"""
+"""流程执行计划辅助（单流程，执行语义为按 (level, order) 串行）。"""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
-
-DEFAULT_BRANCH = "default"
+from typing import Any, Dict, List
 
 
 def node_order_key(node: Dict[str, Any]) -> tuple:
@@ -50,23 +44,10 @@ def select_execution_nodes(
     return ordered
 
 
-def branch_of(node: Dict[str, Any]) -> str:
-    return str(node.get("branch_id") or DEFAULT_BRANCH)
-
-
-def branch_node_ids(nodes: List[Dict[str, Any]], branch_id: str) -> List[str]:
-    target = str(branch_id or DEFAULT_BRANCH)
-    return [
-        str(n.get("id") or "")
-        for n in sort_nodes(nodes)
-        if str(n.get("id") or "") and branch_of(n) == target
-    ]
-
-
 def downstream_node_ids(
     nodes: List[Dict[str, Any]], changed_node_id: str
 ) -> List[str]:
-    """返回同一分支中位于该节点之后（层级/顺序更大）的下游节点 id。"""
+    """返回串行顺序中位于该节点之后的节点 id。"""
     ordered = sort_nodes(nodes)
     changed_id = str(changed_node_id or "")
     target = next(
@@ -74,25 +55,9 @@ def downstream_node_ids(
     )
     if target is None:
         return []
-    target_branch = branch_of(target)
     target_pos = node_order_key(target)
     return [
         str(n.get("id") or "")
         for n in ordered
-        if branch_of(n) == target_branch
-        and node_order_key(n) > target_pos
-        and str(n.get("id") or "")
+        if node_order_key(n) > target_pos and str(n.get("id") or "")
     ]
-
-
-def preprocess_nodes_of_branches(
-    nodes: List[Dict[str, Any]],
-) -> Dict[str, List[Dict[str, Any]]]:
-    """按分支归组预处理节点（保持串行顺序）。"""
-    out: Dict[str, List[Dict[str, Any]]] = {}
-    for node in sort_nodes(nodes):
-        tool_id = str(node.get("tool_id") or "")
-        if not tool_id.startswith("preprocess_"):
-            continue
-        out.setdefault(branch_of(node), []).append(node)
-    return out

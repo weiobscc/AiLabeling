@@ -66,6 +66,7 @@ def init_from_api() -> None:
         TOOL_GROUPS = api.list_tool_groups()
         TOOL_REGISTRY = api.list_tool_registry()
         if TOOL_GROUPS and TOOL_REGISTRY:
+            hydrate_tool_ports(TOOL_REGISTRY)
             _inited = True
         else:
             _load_defaults()
@@ -149,7 +150,7 @@ def _load_defaults() -> None:
                 {"key": "format", "label": "导出格式", "type": "combo", "default": "yolo_det",
                  "options": ["yolo_det", "yolo_seg", "yolo_obb", "yolo_pose", "yolo_cls",
                              "coco_det", "coco_seg", "paddleocr_det", "paddleocr_rec"]},
-                {"key": "merge_branches", "label": "合并分支为单个数据集", "type": "bool", "default": False},
+                {"key": "merge_sources", "label": "合并上游来源为单个数据集", "type": "bool", "default": False},
                 {"key": "image_source", "label": "图片来源", "type": "combo", "default": "original",
                  "options": ["original", "preprocessed"]},
                 {"key": "val_ratio", "label": "验证集比例", "type": "float", "default": 0.2, "min": 0.0, "max": 0.9},
@@ -239,6 +240,7 @@ def _load_defaults() -> None:
             "description": "YOLO 推理引擎", "params": [],
         },
     }
+    hydrate_tool_ports(TOOL_REGISTRY)
 
 
 def get_tool(tool_id: str) -> Dict[str, Any]:
@@ -287,3 +289,51 @@ def kind_of(meta: Dict[str, Any]) -> str:
     ) in ("检测", "分割", "分类", "关键点", "OCR"):
         return KIND_INFER
     return KIND_ANNOTATE
+
+
+_TOOL_PORT_SPECS: Dict[str, tuple] = {
+    "image_loader": ((), ("samples",)),
+    "manual_label": (("samples",), ("annotations",)),
+    "ocr_label": (("samples",), ("annotations",)),
+    "model_infer": (("samples", "model"), ("annotations",)),
+    "export_dataset": (("annotations",), ("dataset",)),
+    "merge_dataset": (("dataset",), ("dataset",)),
+    "model_train": (("dataset",), ("model",)),
+}
+
+
+def hydrate_tool_ports(registry: Dict[str, Dict[str, Any]]) -> None:
+    for tid, meta in registry.items():
+        if not isinstance(meta, dict):
+            continue
+        if tid.startswith("preprocess_"):
+            inputs, outputs = ("samples",), ("samples",)
+        else:
+            inputs, outputs = _TOOL_PORT_SPECS.get(tid, ((), ()))
+        meta["inputs"] = list(inputs)
+        meta["outputs"] = list(outputs)
+
+
+def tool_ports(tool_id: str) -> tuple:
+    meta = TOOL_REGISTRY.get(str(tool_id or ""))
+    if not meta:
+        return (), ()
+    inputs = meta.get("inputs")
+    outputs = meta.get("outputs")
+    if inputs is None or outputs is None:
+        if str(tool_id).startswith("preprocess_"):
+            inputs, outputs = ("samples",), ("samples",)
+        else:
+            inputs, outputs = _TOOL_PORT_SPECS.get(tool_id, ((), ()))
+    return tuple(inputs or ()), tuple(outputs or ())
+
+
+def annotation_output_tool(tool_id: str) -> bool:
+    _inputs, outputs = tool_ports(tool_id)
+    return "annotations" in outputs
+
+
+def ports_compatible(src_tool_id: str, dst_tool_id: str) -> bool:
+    _si, src_outputs = tool_ports(src_tool_id)
+    dst_inputs, _do = tool_ports(dst_tool_id)
+    return bool(set(src_outputs) & set(dst_inputs))

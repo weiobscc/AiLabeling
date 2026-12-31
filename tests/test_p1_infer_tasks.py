@@ -109,7 +109,7 @@ def main() -> int:
             "model": "yolov8n",
             "conf": 0.0,
             "sample_ids": [valid_ids[0], invalid_sid, 99999999],
-            "branch_id": "default",
+            "annotation_set_id": "default",
             "image_source": "original",
             "mock_interval": 0.1,
             "name": "异步检测",
@@ -167,13 +167,13 @@ def main() -> int:
               and any("[Mock]" in line for line in (final.get("logs") or [])),
               str(final.get("logs"))[-300:])
         rr = client.get(f"/api/samples/{valid_ids[0]}/annotations", params={
-            "branch_id": "default",
+            "annotation_set_id": "default",
             "producer": "auto:model_infer:n_async:",
         })
         auto_anns = rr.json()
-        check("异步推理结果写入节点与分支隔离前缀",
+        check("异步推理结果写入节点与标注集前缀",
               len(auto_anns) == int(result.get("total_results") or -1)
-              and all(a["branch_id"] == "default" for a in auto_anns)
+              and all(a["annotation_set_id"] == "default" for a in auto_anns)
               and all(a["producer"] == "auto:model_infer:n_async:detect:mock"
                       for a in auto_anns),
               f"{len(auto_anns)} / {result.get('total_results')}")
@@ -204,7 +204,7 @@ def main() -> int:
             "model": "yolov8n-seg",
             "conf": 0.1,
             "sample_ids": [valid_ids[0]] * 8,
-            "branch_id": "default",
+            "annotation_set_id": "default",
             "mock_interval": 0.06,
         })
         cancel_id = rr.json()["id"]
@@ -267,9 +267,9 @@ def main() -> int:
         session = RuntimeSession()
         session.api = api
         session.sync_queue._api = api
-        session.bind_project(pid, branches=[
+        session.bind_project(pid, annotation_sets=[
             {"id": "default", "name": "默认分支", "labels": []},
-        ], active_branch="default")
+        ], active_annotation_set_id="default")
 
         class FakeWs:
             def __init__(self, sess):

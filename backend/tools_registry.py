@@ -223,13 +223,13 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "page": "export",
         "env": "common",
         "consumes": ["rect", "poly", "ocr_quad", "obb", "keypoint", "cls"],
-        "description": "把已标注样本导出为标准数据集：YOLO / COCO（检测、分割、OBB、姿态、分类）与 PaddleOCR（det/rec），支持训练/验证划分、分支与预处理图导出。",
+        "description": "把已标注样本导出为标准数据集：YOLO / COCO（检测、分割、OBB、姿态、分类）与 PaddleOCR（det/rec），支持训练/验证划分、上游标注来源合并与预处理图导出。",
         "dependencies": ["tool_base"],
         "params": [
             {"key": "format", "label": "导出格式", "type": "combo", "default": "yolo_det",
              "options": ["yolo_det", "yolo_seg", "yolo_obb", "yolo_pose", "yolo_cls",
                          "coco_det", "coco_seg", "paddleocr_det", "paddleocr_rec"]},
-            {"key": "merge_branches", "label": "合并分支为单个数据集", "type": "bool", "default": False},
+            {"key": "merge_sources", "label": "合并上游来源为单个数据集", "type": "bool", "default": False},
             {"key": "image_source", "label": "图片来源", "type": "combo", "default": "original",
              "options": ["original", "preprocessed"]},
             {"key": "val_ratio", "label": "验证集比例", "type": "float", "default": 0.2, "min": 0.0, "max": 0.9},
@@ -373,3 +373,40 @@ def default_params(tool_id: str) -> Dict[str, Any]:
     if not meta:
         return {}
     return {p["key"]: p.get("default") for p in meta.get("params", [])}
+
+
+_TOOL_PORT_SPECS: Dict[str, tuple] = {
+    "image_loader": ((), ("samples",)),
+    "manual_label": (("samples",), ("annotations",)),
+    "ocr_label": (("samples",), ("annotations",)),
+    "model_infer": (("samples", "model"), ("annotations",)),
+    "export_dataset": (("annotations",), ("dataset",)),
+    "merge_dataset": (("dataset",), ("dataset",)),
+    "model_train": (("dataset",), ("model",)),
+}
+
+for _tid, _meta in TOOL_REGISTRY.items():
+    if _tid.startswith("preprocess_"):
+        _inputs, _outputs = ("samples",), ("samples",)
+    else:
+        _inputs, _outputs = _TOOL_PORT_SPECS.get(_tid, ((), ()))
+    _meta["inputs"] = list(_inputs)
+    _meta["outputs"] = list(_outputs)
+
+
+def tool_ports(tool_id: str) -> tuple:
+    meta = TOOL_REGISTRY.get(str(tool_id or ""))
+    if not meta:
+        return (), ()
+    return tuple(meta.get("inputs") or ()), tuple(meta.get("outputs") or ())
+
+
+def annotation_output_tool(tool_id: str) -> bool:
+    _inputs, outputs = tool_ports(tool_id)
+    return "annotations" in outputs
+
+
+def ports_compatible(src_tool_id: str, dst_tool_id: str) -> bool:
+    _si, src_outputs = tool_ports(src_tool_id)
+    dst_inputs, _do = tool_ports(dst_tool_id)
+    return bool(set(src_outputs) & set(dst_inputs))

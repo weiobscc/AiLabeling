@@ -740,9 +740,9 @@ def import_dataset(
     label_map: Optional[Dict[str, str]] = None,
     replace_existing: bool = False,
     producer: str = "manual",
-    branch_id: str = "default",
+    annotation_set_id: str = "default",
 ) -> Dict[str, Any]:
-    branch = str(branch_id or "default").strip() or "default"
+    ann_set = str(annotation_set_id or "default").strip() or "default"
     entries, real_fmt, warnings = parse_dataset(source_path, fmt)
     label_map = dict(label_map or {})
     warnings = list(warnings)
@@ -787,12 +787,12 @@ def import_dataset(
 
         existing_anns = db.query(AnnotationModel).filter(
             AnnotationModel.sample_id == sample.id,
-            AnnotationModel.branch_id == branch,
+            AnnotationModel.annotation_set_id == ann_set,
         ).all()
         if replace_existing and existing_anns:
             db.query(AnnotationModel).filter(
                 AnnotationModel.sample_id == sample.id,
-                AnnotationModel.branch_id == branch,
+                AnnotationModel.annotation_set_id == ann_set,
             ).delete(synchronize_session=False)
             db.flush()
             existing_anns = []
@@ -825,8 +825,7 @@ def import_dataset(
                 producer=producer,
                 locked=False,
                 meta_json=json.dumps(meta, ensure_ascii=False),
-                branch_id=branch,
-                annotation_set_id=branch,
+                annotation_set_id=ann_set,
                 sample_id=sample.id,
             )
             db.add(ann)

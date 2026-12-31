@@ -179,40 +179,30 @@ def run_preprocess(
     if not meta or meta.get("kind") != "preprocess" or tool_id not in PREPROCESS_TOOLS:
         raise ValueError(f"不是有效的预处理节点: {tool_id}")
 
-    root = resolve_project_root(project)
-    out_dir = os.path.join(root, "derived", tool_id)
-    os.makedirs(out_dir, exist_ok=True)
-
     q = db.query(SampleModel).filter(SampleModel.project_id == project_id)
     if sample_ids:
         q = q.filter(SampleModel.id.in_(sample_ids))
     samples = q.order_by(SampleModel.path).all()
 
-    digest = _params_hash(tool_id, params)
+    ops = [(tool_id, dict(params or {}))]
     results: List[Dict[str, Any]] = []
     for sample in samples:
         if not sample.path or not os.path.isfile(sample.path):
             continue
         try:
-            with Image.open(sample.path) as img:
-                out_img, transform = _apply(img.convert("RGB"), tool_id, params)
+            info = ensure_derived(
+                project, sample, ops, use_cache=False, save_file=True
+            )
         except Exception:  # noqa: BLE001 - 单张损坏不影响批处理
             continue
-        stem = os.path.splitext(os.path.basename(sample.path))[0]
-        filename = f"{stem}_{digest}.png"
-        derived_path = os.path.join(out_dir, filename)
-        out_img.save(derived_path, format="PNG")
-        sample.meta_json = json.dumps(
-            {**(json.loads(sample.meta_json) if sample.meta_json else {}),
-             "derived": {tool_id: derived_path}},
-            ensure_ascii=False,
-        )
+        steps = info.get("steps") or []
+        transform = steps[0].get("transform", {}) if steps else {}
         results.append({
             "sample_id": sample.id,
             "source_path": sample.path,
-            "derived_path": derived_path,
-            "width": out_img.width,
-            "height": out_img.height,
+            "derived_path": info["path"],
+            "width": info["width"],
+            "height": info["height"],
             "transform": transform,
         })
 
@@ -221,7 +211,7 @@ def run_preprocess(
 
 
 # ---------------------------------------------------------------------- #
-# 分支级预处理链与派生图缓存
+# 预处理链与稳定缓存（按 chain_hash + sample 缓存）
 # ---------------------------------------------------------------------- #
 def _load_json(text: str, default):
     if not text:
@@ -232,96 +222,58 @@ def _load_json(text: str, default):
         return default
 
 
-def branch_preprocess_ops(
-    project: ProjectModel, branch_id: str = "default"
-) -> List[Tuple[str, Dict[str, Any]]]:
-    """按流程顺序提取指定分支的预处理节点链。"""
-    from backend.services.pipeline_service import DEFAULT_BRANCH_ID
-
-    target = str(branch_id or DEFAULT_BRANCH_ID)
-    pipeline = _load_json(project.pipeline_json, {}) or {}
-    nodes = pipeline.get("nodes", []) if isinstance(pipeline, dict) else []
-    ordered = sorted(
-        [n for n in nodes if isinstance(n, dict)],
-        key=lambda n: (int(n.get("level", 0) or 0), int(n.get("order", 0) or 0)),
-    )
-    ops: List[Tuple[str, Dict[str, Any]]] = []
-    for node in ordered:
-        node_branch = str(node.get("branch_id") or DEFAULT_BRANCH_ID)
-        if node_branch != target:
-            continue
-        tool_id = str(node.get("tool_id") or "")
-        if tool_id not in PREPROCESS_TOOLS or tool_id not in TOOL_REGISTRY:
-            continue
-        params = default_params(tool_id)
-        if isinstance(node.get("params"), dict):
-            params.update(node["params"])
-        ops.append((tool_id, params))
-    return ops
-
-
-def branch_chain_hash(ops: List[Tuple[str, Dict[str, Any]]]) -> str:
+def chain_hash(ops: List[Tuple[str, Dict[str, Any]]]) -> str:
+    """由预处理节点序列与参数生成稳定链身份。"""
     raw = json.dumps(
-        [{"tool": tool_id, "params": params} for tool_id, params in ops],
+        [{"tool": tool_id, "params": params} for tool_id, params in (ops or [])],
         sort_keys=True,
         ensure_ascii=False,
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def _safe_branch_dir(branch_id: str) -> str:
-    safe = "".join(
-        ch if ch.isalnum() or ch in ("-", "_", ".") else "_"
-        for ch in str(branch_id or "default")
-    )
-    return safe or "default"
-
-
-def _ensure_branch_meta(sample: SampleModel, branch_id: str, info: Dict[str, Any]) -> None:
+def _ensure_derived_meta(sample: SampleModel, chain: str, info: Dict[str, Any]) -> None:
     meta = _load_json(sample.meta_json, {}) if sample.meta_json else {}
     if not isinstance(meta, dict):
         meta = {}
-    branch_derived = meta.get("branch_derived")
-    if not isinstance(branch_derived, dict):
-        branch_derived = {}
-    branch_derived[branch_id] = info
-    meta["branch_derived"] = branch_derived
+    derived = meta.get("derived")
+    if not isinstance(derived, dict):
+        derived = {}
+    derived[str(chain)] = info
+    meta["derived"] = derived
     sample.meta_json = json.dumps(meta, ensure_ascii=False)
 
 
-def branch_derived_meta(sample: SampleModel, branch_id: str) -> Dict[str, Any]:
+def derived_meta(sample: SampleModel, chain: str) -> Dict[str, Any]:
     meta = _load_json(sample.meta_json, {}) if sample.meta_json else {}
     if not isinstance(meta, dict):
         return {}
-    branch_derived = meta.get("branch_derived")
-    if not isinstance(branch_derived, dict):
+    derived = meta.get("derived")
+    if not isinstance(derived, dict):
         return {}
-    info = branch_derived.get(str(branch_id or "default"))
+    info = derived.get(str(chain))
     return info if isinstance(info, dict) else {}
 
 
-def ensure_branch_derived(
+def ensure_derived(
     project: ProjectModel,
     sample: SampleModel,
-    branch_id: str = "default",
-    ops: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+    ops: List[Tuple[str, Dict[str, Any]]],
     *,
     use_cache: bool = True,
     save_file: bool = True,
 ) -> Dict[str, Any]:
-    """生成/复用分支预处理派生图。
+    """按预处理链生成/复用派生图。
 
     返回 {image, affine, steps, path, width, height, chain_hash, cached}；
-    缓存在 sample.meta_json.branch_derived[branch_id]，按 (sample, chain_hash) 复用。
+    缓存键为 (sample_id, chain_hash)，元数据写入 sample.meta_json.derived[chain_hash]。
     """
-    if ops is None:
-        ops = branch_preprocess_ops(project, branch_id)
-    chain_hash = branch_chain_hash(ops)
-    branch_key = str(branch_id or "default")
-    cached_info = branch_derived_meta(sample, branch_key) if use_cache else {}
+    ops = list(ops or [])
+    chain = chain_hash(ops)
+    cached_info = derived_meta(sample, chain) if use_cache else {}
     if (
         use_cache
-        and cached_info.get("chain_hash") == chain_hash
+        and cached_info.get("chain_hash") == chain
         and cached_info.get("path")
         and os.path.isfile(str(cached_info["path"]))
     ):
@@ -329,7 +281,10 @@ def ensure_branch_derived(
             with Image.open(cached_info["path"]) as im:
                 img = im.convert("RGB").copy()
             affine_raw = cached_info.get("affine") or list(_IDENTITY)
-            affine = tuple(float(v) for v in affine_raw) if len(affine_raw) == 6 else _IDENTITY
+            affine = (
+                tuple(float(v) for v in affine_raw)
+                if len(affine_raw) == 6 else _IDENTITY
+            )
             return {
                 "image": img,
                 "affine": affine,
@@ -337,10 +292,10 @@ def ensure_branch_derived(
                 "path": str(cached_info["path"]),
                 "width": img.width,
                 "height": img.height,
-                "chain_hash": chain_hash,
+                "chain_hash": chain,
                 "cached": True,
             }
-        except Exception:  # noqa: BLE001 - 缓存文件损坏时重新生成
+        except Exception:  # noqa: BLE001
             cached_info = {}
 
     if not sample.path or not os.path.isfile(sample.path):
@@ -349,7 +304,7 @@ def ensure_branch_derived(
         src = im.convert("RGB")
     if not ops:
         info = {
-            "chain_hash": chain_hash,
+            "chain_hash": chain,
             "path": sample.path,
             "width": int(src.width),
             "height": int(src.height),
@@ -358,7 +313,7 @@ def ensure_branch_derived(
             "ops": [],
         }
         if use_cache:
-            _ensure_branch_meta(sample, branch_key, info)
+            _ensure_derived_meta(sample, chain, info)
         return {
             "image": src.copy(),
             "affine": _IDENTITY,
@@ -366,7 +321,7 @@ def ensure_branch_derived(
             "path": sample.path,
             "width": int(src.width),
             "height": int(src.height),
-            "chain_hash": chain_hash,
+            "chain_hash": chain,
             "cached": False,
         }
 
@@ -374,16 +329,19 @@ def ensure_branch_derived(
     derived_path = ""
     if save_file:
         root = resolve_project_root(project)
-        out_dir = os.path.join(
-            root, "derived", "branches", _safe_branch_dir(branch_key)
-        )
+        out_dir = os.path.join(root, "derived", "chains", chain)
         os.makedirs(out_dir, exist_ok=True)
         stem = os.path.splitext(os.path.basename(sample.path))[0]
-        derived_path = os.path.join(out_dir, f"{stem}_{chain_hash}.png")
+        safe_stem = "".join(
+            ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in stem
+        ) or "image"
+        derived_path = os.path.join(
+            out_dir, f"{int(getattr(sample, 'id', 0) or 0)}_{safe_stem}.png"
+        )
         out_img.save(derived_path, format="PNG")
     if use_cache and derived_path:
-        _ensure_branch_meta(sample, branch_key, {
-            "chain_hash": chain_hash,
+        _ensure_derived_meta(sample, chain, {
+            "chain_hash": chain,
             "path": derived_path,
             "width": int(out_img.width),
             "height": int(out_img.height),
@@ -398,28 +356,27 @@ def ensure_branch_derived(
         "path": derived_path or sample.path,
         "width": int(out_img.width),
         "height": int(out_img.height),
-        "chain_hash": chain_hash,
+        "chain_hash": chain,
         "cached": False,
     }
 
 
-def run_branch_preprocess(
+def run_chain_preprocess(
     db: Session,
     project_id: int,
-    branch_id: str = "default",
+    ops: List[Tuple[str, Dict[str, Any]]],
     sample_ids: Optional[List[int]] = None,
     *,
     use_cache: bool = True,
     on_progress: Optional[Callable[..., None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """批量生成/复用指定分支的预处理链派生图（支持进度回调与取消检查）。"""
+    """批量生成/复用指定预处理链的派生图（支持进度回调与取消检查）。"""
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise ValueError("项目不存在")
-    target = str(branch_id or "default")
-    ops = branch_preprocess_ops(project, target)
-    chain_hash = branch_chain_hash(ops)
+    ops = list(ops or [])
+    chain = chain_hash(ops)
     q = db.query(SampleModel).filter(SampleModel.project_id == project_id)
     if sample_ids:
         q = q.filter(SampleModel.id.in_(sample_ids))
@@ -434,10 +391,10 @@ def run_branch_preprocess(
                 on_progress(idx + 1, total, sample, None, "原图不存在")
             continue
         try:
-            info = ensure_branch_derived(
-                project, sample, target, ops, use_cache=use_cache, save_file=True
+            info = ensure_derived(
+                project, sample, ops, use_cache=use_cache, save_file=True
             )
-        except Exception as exc:  # noqa: BLE001 - 单张失败不影响批处理
+        except Exception as exc:  # noqa: BLE001
             if on_progress is not None:
                 on_progress(idx + 1, total, sample, None, str(exc))
             continue
@@ -447,19 +404,46 @@ def run_branch_preprocess(
             "derived_path": info["path"],
             "width": info["width"],
             "height": info["height"],
-            "branch_id": target,
             "chain_hash": info["chain_hash"],
             "cached": info["cached"],
             "affine": [float(v) for v in info["affine"]],
             "steps": info["steps"],
+            "ops": [tool_id for tool_id, _ in ops],
         }
         results.append(item)
         if on_progress is not None:
             on_progress(idx + 1, total, sample, info, "")
     db.commit()
     return {
-        "branch_id": target,
-        "chain_hash": chain_hash,
+        "chain_hash": chain,
         "ops": [tool_id for tool_id, _ in ops],
         "results": results,
     }
+
+
+def run_node_preprocess(
+    db: Session,
+    project_id: int,
+    node_id: str,
+    sample_ids: Optional[List[int]] = None,
+    *,
+    include_self: bool = True,
+    use_cache: bool = True,
+    on_progress: Optional[Callable[..., None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """按流程节点上游预处理链生成派生图。"""
+    from backend.services.pipeline_service import upstream_preprocess_ops
+
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise ValueError("项目不存在")
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    ops = upstream_preprocess_ops(
+        pipeline, str(node_id or ""), include_self=include_self
+    )
+    report = run_chain_preprocess(
+        db, project_id, ops, sample_ids,
+        use_cache=use_cache, on_progress=on_progress, cancel_check=cancel_check,
+    )
+    return {"node_id": str(node_id or ""), **report}

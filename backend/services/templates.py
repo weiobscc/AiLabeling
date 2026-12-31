@@ -106,4 +106,12 @@ def build_template_pipeline(template: Dict[str, Any]) -> Dict[str, Any]:
             "level": idx,
             "order": 0,
         })
-    return normalize_pipeline({"schema_version": 1, "nodes": nodes})
+    links = [
+        {"from": f"n{idx + 1}", "to": f"n{idx + 2}"}
+        for idx in range(len(nodes) - 1)
+    ]
+    return normalize_pipeline({
+        "schema_version": 3,
+        "nodes": nodes,
+        "links": links,
+    })

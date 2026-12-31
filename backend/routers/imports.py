@@ -26,7 +26,7 @@ def import_dataset_route(body: DatasetImportRequest, db: Session = Depends(get_d
             label_map=body.label_map,
             replace_existing=body.replace_existing,
             producer=body.producer or "manual",
-            branch_id=body.branch_id,
+            annotation_set_id=body.annotation_set_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

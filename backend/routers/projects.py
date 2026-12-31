@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,16 +13,16 @@ from sqlalchemy.orm import Session
 from backend.database import get_db
 from backend.models import (
     AnnotationModel,
+    AnnotationSetModel,
     LabelModel,
     ProjectModel,
     SampleModel,
     ToolModel,
-    new_ann_id,
 )
 from backend.schemas import (
-    BranchCopyAnnotationsRequest,
-    BranchCreate,
-    BranchUpdate,
+    AnnotationSetCreate,
+    AnnotationSetResponse,
+    AnnotationSetUpdate,
     LabelCreate,
     LabelDeleteResponse,
     MessageResponse,
@@ -30,13 +31,11 @@ from backend.schemas import (
     ProjectUpdate,
 )
 from backend.services.pipeline_service import (
-    DEFAULT_BRANCH_ID,
     EMPTY_PIPELINE,
     normalize_pipeline,
-    pipeline_branches,
+    pipeline_annotation_sets,
     pipeline_from_tools,
     pipeline_tool_ids,
-    new_branch_id,
 )
 from backend.services.project_service import (
     default_project_root,
@@ -69,6 +68,31 @@ def _project_pipeline(project: ProjectModel) -> dict:
         return normalize_pipeline(pipeline)
     except ValueError:
         return pipeline
+
+
+def _sync_annotation_sets(db: Session, project_id: int, pipeline: dict) -> None:
+    """将流程节点绑定的标注集登记到 annotation_sets 元数据表。"""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    for item in pipeline_annotation_sets(pipeline):
+        sid = str(item.get("id") or "")
+        if not sid:
+            continue
+        row = db.query(AnnotationSetModel).filter(
+            AnnotationSetModel.id == sid,
+            AnnotationSetModel.project_id == project_id,
+        ).first()
+        if row is None:
+            db.add(AnnotationSetModel(
+                id=sid,
+                project_id=project_id,
+                name=str(item.get("name") or sid),
+                labels_json="[]",
+                created_at=now,
+                updated_at=now,
+            ))
+        elif not row.name:
+            row.name = str(item.get("name") or sid)
+            row.updated_at = now
 
 
 def _project_to_response(p: ProjectModel) -> ProjectResponse:
@@ -142,6 +166,7 @@ def create_project(body: ProjectCreate, db: Session = Depends(get_db)):
     db.flush()
     for lb in labels:
         db.add(LabelModel(name=lb, project_id=project.id))
+    _sync_annotation_sets(db, project.id, pipeline)
     db.commit()
     db.refresh(project)
     return _project_to_response(project)
@@ -189,6 +214,7 @@ def update_project(project_id: int, body: ProjectUpdate, db: Session = Depends(g
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         project.pipeline_json = json.dumps(pipeline, ensure_ascii=False)
+        _sync_annotation_sets(db, project_id, pipeline)
 
     if body.pipeline is not None:
         try:
@@ -196,6 +222,7 @@ def update_project(project_id: int, body: ProjectUpdate, db: Session = Depends(g
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         project.pipeline_json = json.dumps(pipeline, ensure_ascii=False)
+        _sync_annotation_sets(db, project_id, pipeline)
 
     project.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
     db.commit()
@@ -222,6 +249,7 @@ def update_pipeline(project_id: int, body: dict, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     project.pipeline_json = json.dumps(pipeline, ensure_ascii=False)
     project.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    _sync_annotation_sets(db, project_id, pipeline)
     db.commit()
     return pipeline
 
@@ -237,6 +265,9 @@ def delete_project(
         raise HTTPException(status_code=404, detail="项目不存在")
     name = project.name
     root_dir = project.root_dir or default_project_root(project.name)
+    db.query(AnnotationSetModel).filter(
+        AnnotationSetModel.project_id == project_id
+    ).delete(synchronize_session=False)
     db.delete(project)
     db.commit()
     removed_dir = False
@@ -252,22 +283,12 @@ def delete_project(
 @router.get("/{project_id}/labels", response_model=List[str])
 def get_labels(
     project_id: int,
-    branch_id: Optional[str] = Query(None),
+    annotation_set_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    raw = str(branch_id).strip() if branch_id is not None else ""
-    pipeline = _project_pipeline(project)
-    target_branch = None
-    if raw and raw not in ("*", "all"):
-        target_branch = next(
-            (b for b in pipeline_branches(pipeline) if b["id"] == raw), None
-        )
-    if target_branch is not None and target_branch.get("labels"):
-        return sorted({str(lb) for lb in target_branch["labels"] if lb})
-
     collected = {lb.name for lb in project.labels if lb.name}
     rows_q = (
         db.query(AnnotationModel.label)
@@ -278,8 +299,9 @@ def get_labels(
             AnnotationModel.type != "ocr_quad",
         )
     )
+    raw = str(annotation_set_id).strip() if annotation_set_id is not None else ""
     if raw and raw not in ("*", "all"):
-        rows_q = rows_q.filter(AnnotationModel.branch_id == (raw or DEFAULT_BRANCH_ID))
+        rows_q = rows_q.filter(AnnotationModel.annotation_set_id == raw)
     rows = rows_q.distinct().all()
     collected.update(r[0] for r in rows if r[0])
     return sorted(collected)
@@ -288,7 +310,7 @@ def get_labels(
 @router.get("/{project_id}/label-stats")
 def get_label_stats(
     project_id: int,
-    branch_id: Optional[str] = Query("default"),
+    annotation_set_id: Optional[str] = Query("default"),
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
@@ -302,9 +324,9 @@ def get_label_stats(
             AnnotationModel.type != "ocr_quad",
         )
     )
-    raw = str(branch_id).strip() if branch_id is not None else "default"
+    raw = str(annotation_set_id).strip() if annotation_set_id is not None else "default"
     if raw not in ("*", "all"):
-        q = q.filter(AnnotationModel.branch_id == (raw or DEFAULT_BRANCH_ID))
+        q = q.filter(AnnotationModel.annotation_set_id == (raw or "default"))
     rows = q.group_by(AnnotationModel.label).all()
     return {str(lb): int(cnt) for lb, cnt in rows if lb}
 
@@ -329,7 +351,7 @@ def delete_label(
     project_id: int,
     name: str,
     purge: bool = Query(True),
-    branch_id: Optional[str] = Query(None),
+    annotation_set_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
@@ -348,9 +370,9 @@ def delete_label(
             AnnotationModel.label == name,
             AnnotationModel.type != "ocr_quad",
         )
-        raw = str(branch_id).strip() if branch_id is not None else ""
+        raw = str(annotation_set_id).strip() if annotation_set_id is not None else ""
         if raw and raw not in ("*", "all"):
-            q = q.filter(AnnotationModel.branch_id == (raw or DEFAULT_BRANCH_ID))
+            q = q.filter(AnnotationModel.annotation_set_id == raw)
         removed = q.delete(synchronize_session=False)
         manual_exists = select(AnnotationModel.id).where(
             AnnotationModel.sample_id == SampleModel.id,
@@ -371,251 +393,152 @@ def delete_label(
 
 
 # ---------------------------------------------------------------------- #
-# 多分支管理（共享样本池，分支独立预处理链 / 标注集 / 标签体系）
+# 标注集元数据（轻量隔离单位）
 # ---------------------------------------------------------------------- #
-def _save_pipeline(project: ProjectModel, pipeline: dict) -> None:
-    project.pipeline_json = json.dumps(normalize_pipeline(pipeline), ensure_ascii=False)
-    project.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+def _node_set_ids(pipeline: dict) -> dict:
+    counts: dict = {}
+    for node in (pipeline.get("nodes") or []) if isinstance(pipeline, dict) else []:
+        if not isinstance(node, dict):
+            continue
+        sid = str((node.get("params") or {}).get("annotation_set_id") or "")
+        if sid:
+            counts[sid] = counts.get(sid, 0) + 1
+    return counts
 
 
-@router.get("/{project_id}/branches")
-def list_branches(project_id: int, db: Session = Depends(get_db)):
+def _set_response(
+    row: AnnotationSetModel, node_count: int, annotation_count: int
+) -> AnnotationSetResponse:
+    return AnnotationSetResponse(
+        id=row.id,
+        project_id=row.project_id,
+        name=row.name or row.id,
+        labels=_load_json(row.labels_json, []) or [],
+        annotation_count=int(annotation_count or 0),
+        node_count=int(node_count or 0),
+        orphan=int(node_count or 0) == 0,
+        created_at=row.created_at or "",
+        updated_at=row.updated_at or "",
+    )
+
+
+@router.get("/{project_id}/annotation-sets", response_model=List[AnnotationSetResponse])
+def list_annotation_sets(project_id: int, db: Session = Depends(get_db)):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
     pipeline = _project_pipeline(project)
-    branches = pipeline_branches(pipeline)
-    nodes = pipeline.get("nodes", []) if isinstance(pipeline, dict) else []
+    _sync_annotation_sets(db, project_id, pipeline)
+    db.commit()
+    node_counts = _node_set_ids(pipeline)
+    rows = db.query(AnnotationSetModel).filter(
+        AnnotationSetModel.project_id == project_id
+    ).order_by(AnnotationSetModel.created_at, AnnotationSetModel.id).all()
     out = []
-    for branch in branches:
-        bid = branch["id"]
+    for row in rows:
         ann_cnt = (
             db.query(func.count(AnnotationModel.id))
             .join(SampleModel, AnnotationModel.sample_id == SampleModel.id)
             .filter(
                 SampleModel.project_id == project_id,
-                AnnotationModel.branch_id == bid,
+                AnnotationModel.annotation_set_id == row.id,
             )
             .scalar()
             or 0
         )
-        out.append({
-            "id": bid,
-            "name": branch["name"],
-            "labels": list(branch.get("labels") or []),
-            "node_count": sum(
-                1 for n in nodes
-                if isinstance(n, dict)
-                and str(n.get("branch_id") or DEFAULT_BRANCH_ID) == bid
-            ),
-            "annotation_count": int(ann_cnt),
-        })
-    return {"branches": out}
+        out.append(_set_response(row, node_counts.get(row.id, 0), int(ann_cnt)))
+    return out
 
 
-@router.post("/{project_id}/branches", status_code=201)
-def create_branch(
-    project_id: int,
-    body: BranchCreate,
-    db: Session = Depends(get_db),
+@router.post("/{project_id}/annotation-sets", response_model=AnnotationSetResponse, status_code=201)
+def create_annotation_set(
+    project_id: int, body: AnnotationSetCreate, db: Session = Depends(get_db)
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    pipeline = _project_pipeline(project)
-    branches = list(pipeline.get("branches") or pipeline_branches(pipeline))
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="分支名称不能为空")
-    bid = body.id.strip() if body.id else new_branch_id(branches, name)
-    if any(b["id"] == bid for b in branches):
-        raise HTTPException(status_code=400, detail=f"分支 id 已存在：{bid}")
-    if any(b["name"] == name for b in branches):
-        raise HTTPException(status_code=400, detail=f"分支名称已存在：{name}")
-    labels = []
-    for lb in body.labels or []:
-        text = str(lb or "").strip()
-        if text and text not in labels:
-            labels.append(text)
-    branches.append({"id": bid, "name": name, "labels": labels})
-    pipeline["branches"] = branches
-    _save_pipeline(project, pipeline)
-    existing_labels = {lb.name for lb in project.labels}
-    for lb in labels:
-        if lb not in existing_labels:
-            db.add(LabelModel(name=lb, project_id=project.id))
-            existing_labels.add(lb)
+    sid = f"set_{uuid.uuid4().hex[:12]}"
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    labels = [str(lb).strip() for lb in (body.labels or []) if str(lb).strip()]
+    row = AnnotationSetModel(
+        id=sid,
+        project_id=project_id,
+        name=str(body.name or "").strip() or sid,
+        labels_json=json.dumps(labels, ensure_ascii=False),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(row)
     db.commit()
-    return {"id": bid, "name": name, "labels": labels}
+    db.refresh(row)
+    return _set_response(row, 0, 0)
 
 
-@router.put("/{project_id}/branches/{branch_id}")
-def update_branch(
+@router.put("/{project_id}/annotation-sets/{set_id}", response_model=AnnotationSetResponse)
+def update_annotation_set(
     project_id: int,
-    branch_id: str,
-    body: BranchUpdate,
+    set_id: str,
+    body: AnnotationSetUpdate,
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    pipeline = _project_pipeline(project)
-    branches = pipeline_branches(pipeline)
-    target = next((b for b in branches if b["id"] == branch_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="分支不存在")
+    row = db.query(AnnotationSetModel).filter(
+        AnnotationSetModel.id == set_id,
+        AnnotationSetModel.project_id == project_id,
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="标注集不存在")
     if body.name is not None:
-        name = body.name.strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="分支名称不能为空")
-        if any(b["name"] == name and b["id"] != branch_id for b in branches):
-            raise HTTPException(status_code=400, detail=f"分支名称已存在：{name}")
-        target["name"] = name
+        row.name = body.name.strip() or set_id
     if body.labels is not None:
-        labels = []
-        for lb in body.labels:
-            text = str(lb or "").strip()
-            if text and text not in labels:
-                labels.append(text)
-        target["labels"] = labels
-        existing_labels = {lb.name for lb in project.labels}
-        for lb in labels:
-            if lb not in existing_labels:
-                db.add(LabelModel(name=lb, project_id=project.id))
-                existing_labels.add(lb)
-    pipeline["branches"] = branches
-    _save_pipeline(project, pipeline)
+        labels = [str(lb).strip() for lb in body.labels if str(lb).strip()]
+        row.labels_json = json.dumps(labels, ensure_ascii=False)
+    row.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
     db.commit()
-    return {"id": target["id"], "name": target["name"], "labels": target["labels"]}
+    db.refresh(row)
+    pipeline = _project_pipeline(project)
+    node_count = _node_set_ids(pipeline).get(set_id, 0)
+    ann_cnt = (
+        db.query(func.count(AnnotationModel.id))
+        .join(SampleModel, AnnotationModel.sample_id == SampleModel.id)
+        .filter(
+            SampleModel.project_id == project_id,
+            AnnotationModel.annotation_set_id == set_id,
+        )
+        .scalar()
+        or 0
+    )
+    return _set_response(row, node_count, int(ann_cnt))
 
 
-@router.delete("/{project_id}/branches/{branch_id}")
-def delete_branch(project_id: int, branch_id: str, db: Session = Depends(get_db)):
+@router.delete("/{project_id}/annotation-sets/{set_id}")
+def delete_annotation_set(project_id: int, set_id: str, db: Session = Depends(get_db)):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    if branch_id == DEFAULT_BRANCH_ID:
-        raise HTTPException(status_code=400, detail="默认分支不可删除")
     pipeline = _project_pipeline(project)
-    branches = [b for b in pipeline_branches(pipeline) if b["id"] != branch_id]
-    if len(branches) == len(pipeline_branches(pipeline)):
-        raise HTTPException(status_code=404, detail="分支不存在")
-    nodes = pipeline.get("nodes", []) if isinstance(pipeline, dict) else []
-    for node in nodes:
-        if isinstance(node, dict) and str(node.get("branch_id") or DEFAULT_BRANCH_ID) == branch_id:
-            node["branch_id"] = DEFAULT_BRANCH_ID
+    if set_id in _node_set_ids(pipeline):
+        raise HTTPException(status_code=400, detail="标注集仍被流程节点使用，无法删除")
+    row = db.query(AnnotationSetModel).filter(
+        AnnotationSetModel.id == set_id,
+        AnnotationSetModel.project_id == project_id,
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="标注集不存在")
     sample_ids = select(SampleModel.id).where(SampleModel.project_id == project_id)
     removed = (
         db.query(AnnotationModel)
         .filter(
             AnnotationModel.sample_id.in_(sample_ids),
-            AnnotationModel.branch_id == branch_id,
+            AnnotationModel.annotation_set_id == set_id,
         )
         .delete(synchronize_session=False)
     )
-    pipeline["branches"] = branches
-    pipeline["nodes"] = nodes
-    _save_pipeline(project, pipeline)
+    db.delete(row)
     db.commit()
     return {
-        "message": f"分支「{branch_id}」已删除",
+        "message": f"标注集「{set_id}」已删除",
         "removed_annotations": int(removed or 0),
-        "pipeline": normalize_pipeline(pipeline),
-    }
-
-
-@router.post("/{project_id}/branches/{branch_id}/copy-annotations")
-def copy_branch_annotations(
-    project_id: int,
-    branch_id: str,
-    body: BranchCopyAnnotationsRequest,
-    db: Session = Depends(get_db),
-):
-    """把源分支标注复制到目标分支（复用标注；坐标仍为原图真值）。"""
-    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
-    pipeline = _project_pipeline(project)
-    branches = {b["id"] for b in pipeline_branches(pipeline)}
-    if branch_id not in branches:
-        raise HTTPException(status_code=404, detail="目标分支不存在")
-    source = str(body.source_branch_id or DEFAULT_BRANCH_ID)
-    if source == branch_id:
-        raise HTTPException(status_code=400, detail="源分支与目标分支不能相同")
-    sample_ids = list(
-        db.query(SampleModel.id).filter(SampleModel.project_id == project_id).all()
-    )
-    sample_ids = [row[0] for row in sample_ids]
-    if body.overwrite:
-        db.query(AnnotationModel).filter(
-            AnnotationModel.sample_id.in_(sample_ids),
-            AnnotationModel.branch_id == branch_id,
-        ).delete(synchronize_session=False)
-        db.flush()
-    existing_target = {
-        row[0]
-        for row in db.query(AnnotationModel.sample_id)
-        .filter(AnnotationModel.branch_id == branch_id)
-        .distinct()
-        .all()
-    }
-    copied = 0
-    skipped_samples = 0
-    source_rows = (
-        db.query(AnnotationModel)
-        .filter(AnnotationModel.sample_id.in_(sample_ids))
-        .filter(AnnotationModel.branch_id == source)
-        .order_by(AnnotationModel.id)
-        .all()
-    )
-    if not body.include_auto:
-        source_rows = [a for a in source_rows if a.producer == "manual"]
-    for ann in source_rows:
-        if ann.sample_id in existing_target:
-            skipped_samples += 1
-            continue
-        meta = _load_json(ann.meta_json, {}) if ann.meta_json else {}
-        if not isinstance(meta, dict):
-            meta = {}
-        meta["copied_from_branch"] = source
-        db.add(AnnotationModel(
-            ann_id=new_ann_id(),
-            type=ann.type,
-            label=ann.label,
-            coords_json=ann.coords_json,
-            text=ann.text,
-            producer=ann.producer,
-            confidence=ann.confidence,
-            locked=ann.locked,
-            meta_json=json.dumps(meta, ensure_ascii=False),
-            branch_id=branch_id,
-            annotation_set_id=branch_id,
-            sample_id=ann.sample_id,
-        ))
-        copied += 1
-        existing_target.add(ann.sample_id)
-    if copied:
-        manual_samples = {
-            row[0]
-            for row in db.query(AnnotationModel.sample_id)
-            .filter(
-                AnnotationModel.sample_id.in_(sample_ids),
-                AnnotationModel.branch_id == branch_id,
-                AnnotationModel.producer == "manual",
-            )
-            .distinct()
-            .all()
-        }
-        if manual_samples:
-            db.query(SampleModel).filter(
-                SampleModel.id.in_(manual_samples),
-                SampleModel.status == "pending",
-            ).update({SampleModel.status: "labeled"}, synchronize_session=False)
-    db.commit()
-    return {
-        "branch_id": branch_id,
-        "source_branch_id": source,
-        "copied": copied,
-        "skipped_samples": skipped_samples,
-        "message": f"已从分支「{source}」复制 {copied} 条标注到「{branch_id}」",
     }

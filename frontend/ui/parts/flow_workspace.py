@@ -19,9 +19,7 @@ from PyQt6.QtWidgets import (
 
 from frontend.api_client import get_api_client
 from frontend.core.flow_plan import (
-    branch_node_ids,
     downstream_node_ids,
-    preprocess_nodes_of_branches,
     select_execution_nodes,
     sort_nodes,
 )
@@ -183,7 +181,7 @@ class FlowWorkspace(QWidget):
         if hasattr(controller, "node_params_changed"):
             controller.node_params_changed.connect(self.mark_nodes_stale)
         if hasattr(controller, "structure_changed"):
-            controller.structure_changed.connect(self.mark_branch_stale)
+            controller.structure_changed.connect(self.mark_structure_stale)
         if hasattr(controller, "execute_requested"):
             controller.execute_requested.connect(self._on_execute_requested)
 
@@ -192,37 +190,23 @@ class FlowWorkspace(QWidget):
         project_id: int,
         source_folder: str = "",
         root_dir: str = "",
-        branches=None,
-        active_branch: str = "default",
+        annotation_sets=None,
+        active_annotation_set_id: str = "default",
     ) -> None:
         self.session.bind_project(
             project_id,
             source_folder=source_folder,
             root_dir=root_dir,
-            branches=branches,
-            active_branch=active_branch,
+            annotation_sets=annotation_sets,
+            active_annotation_set_id=active_annotation_set_id,
         )
         self.store.set("project.id", project_id)
         self.store.set("project.root_dir", root_dir or "")
-        self.store.set("project.branch", self.session.active_branch)
         self._active_node_id = ""
         self._active_tool_id = ""
         self._active_kind = ""
         self.pages.setCurrentWidget(self.source_page)
         self.refresh_all()
-
-    def set_branches(self, branches) -> None:
-        self.session.set_branches(branches, reload_on_change=True)
-
-    def set_active_branch(self, branch_id: str) -> bool:
-        changed = self.session.switch_branch(branch_id)
-        self.store.set("project.branch", self.session.active_branch)
-        if changed:
-            self.message(
-                f"已切换到分支「{self.session.branch_name()}」（仅显示该分支标注）", 3000
-            )
-        self.refresh_all()
-        return changed
 
     def reset(self) -> None:
         self.session.reset()
@@ -273,7 +257,7 @@ class FlowWorkspace(QWidget):
         return []
 
     def mark_nodes_stale(self, changed_node_id: str = "") -> None:
-        """节点参数变更：该节点及其同分支下游节点标记为过期。"""
+        """节点参数变更：该节点及串行顺序中的下游节点标记为过期。"""
         nodes = self._all_nodes()
         changed = str(changed_node_id or "")
         if not changed:
@@ -281,13 +265,11 @@ class FlowWorkspace(QWidget):
         ids = [changed] + downstream_node_ids(nodes, changed)
         self._mark_stale(ids, "节点参数已变更，需重新执行")
 
-    def mark_branch_stale(self, branch_id: str = "") -> None:
-        """分支内新增/移除节点：该分支已执行节点标记为过期。"""
-        if not branch_id:
-            return
+    def mark_structure_stale(self, _signal_arg: str = "") -> None:
+        """流程新增/移除节点：已执行节点标记为过期。"""
         nodes = self._all_nodes()
         self._mark_stale(
-            branch_node_ids(nodes, branch_id), "流程节点已变更，需重新执行"
+            [str(n.get("id") or "") for n in nodes], "流程节点已变更，需重新执行"
         )
 
     def _mark_downstream_stale(
@@ -456,6 +438,10 @@ class FlowWorkspace(QWidget):
         kind = kind_of(meta)
         self._active_kind = kind
         params = self._node_params(instance_id, tool_id)
+        self.session.active_node_id = self._active_node_id
+        set_id = str(params.get("annotation_set_id") or "").strip()
+        if set_id:
+            self.session.set_active_annotation_set(set_id)
         self.store.set("active.node_id", self._active_node_id)
         self.store.set("active.tool_id", tool_id)
         self.store.set("active.params", params)
@@ -572,7 +558,6 @@ class FlowWorkspace(QWidget):
                     "params": default_params(tid),
                     "level": i,
                     "order": 0,
-                    "branch_id": self.session.active_branch or "default",
                 }
                 for i, tid in enumerate(nodes)
             ]
@@ -618,7 +603,6 @@ class FlowWorkspace(QWidget):
         parts: List[str] = []
         executed_ids: set = set()
         failed = False
-        branch_pre = preprocess_nodes_of_branches(ordered)
         try:
             for node in selected:
                 node_id = str(node.get("id") or "")
@@ -626,9 +610,6 @@ class FlowWorkspace(QWidget):
                     continue
                 tool_id = str(node.get("tool_id") or "")
                 params = node.get("params") or {}
-                node_branch = str(
-                    node.get("branch_id") or self.session.active_branch or "default"
-                )
                 try:
                     meta = get_tool(tool_id)
                 except KeyError:
@@ -643,82 +624,35 @@ class FlowWorkspace(QWidget):
 
                 try:
                     if kind == "preprocess":
-                        all_branch_pp = branch_pre.get(node_branch, [])
-                        all_pp_ids = [str(n.get("id") or "") for n in all_branch_pp]
-                        group_nodes = [
-                            n for n in all_branch_pp
-                            if str(n.get("id") or "") in selected_ids
-                        ]
-                        can_chain = (
-                            bool(group_nodes)
-                            and len(group_nodes) == len(all_branch_pp)
-                            and {str(n.get("id") or "") for n in group_nodes}
-                            == set(all_pp_ids)
+                        pre_job = api.start_preprocess_task(
+                            self.session.project_id,
+                            node_id=node_id,
+                            sample_ids=sample_ids,
+                            use_cache=True,
                         )
-                        if can_chain:
-                            group_ids = [str(gn.get("id") or "") for gn in group_nodes]
-                            for gn in group_nodes:
-                                gid = str(gn.get("id") or "")
-                                self._set_node_status(
-                                    gid, "running",
-                                    f"按分支预处理链执行（分支 {node_branch}）",
-                                )
-                            pre_job = api.start_preprocess_task(
-                                self.session.project_id,
-                                branch_id=node_branch,
-                                sample_ids=sample_ids,
-                                use_cache=True,
+                        final_pre = self._wait_task_job(
+                            api.get_preprocess_task,
+                            int((pre_job or {}).get("id") or 0),
+                            node_id,
+                            name,
+                        )
+                        pre_status = str(final_pre.get("status") or "")
+                        if pre_status == "cancelled":
+                            raise RuntimeError("预处理任务已取消")
+                        if pre_status != "success":
+                            raise RuntimeError(
+                                str(final_pre.get("message") or "预处理任务失败")
                             )
-                            final_pre = self._wait_task_job(
-                                api.get_preprocess_task,
-                                int((pre_job or {}).get("id") or 0),
-                                group_ids,
-                                name,
-                            )
-                            pre_status = str(final_pre.get("status") or "")
-                            if pre_status == "cancelled":
-                                raise RuntimeError("预处理任务已取消")
-                            if pre_status != "success":
-                                raise RuntimeError(
-                                    str(final_pre.get("message") or "预处理任务失败")
-                                )
-                            pre_res = final_pre.get("result") or {}
-                            pre_detail = (
-                                f"分支预处理链完成（分支 {node_branch} · "
-                                f"已处理 {pre_res.get('processed', 0)}/"
-                                f"{pre_res.get('total', 0)}）"
-                            )
-                            for gn in group_nodes:
-                                gid = str(gn.get("id") or "")
-                                try:
-                                    gn_name = get_tool(
-                                        str(gn.get("tool_id") or "")
-                                    ).get("name", gn.get("tool_id"))
-                                except KeyError:
-                                    gn_name = str(gn.get("tool_id") or "")
-                                executed_ids.add(gid)
-                                self._set_node_status(gid, "success", pre_detail)
-                                self._mark_downstream_stale(
-                                    gid, selected_ids, ordered
-                                )
-                                parts.append(f"{gn_name}（分支 {node_branch}）")
-                        else:
-                            api.preprocess_run(
-                                self.session.project_id,
-                                tool_id,
-                                params,
-                                sample_ids,
-                                branch_id=node_branch,
-                            )
-                            executed_ids.add(node_id)
-                            self._set_node_status(
-                                node_id, "success",
-                                f"单节点预处理完成（分支 {node_branch}）",
-                            )
-                            self._mark_downstream_stale(
-                                node_id, selected_ids, ordered
-                            )
-                            parts.append(f"{name}（分支 {node_branch}）")
+                        pre_res = final_pre.get("result") or {}
+                        pre_detail = (
+                            f"预处理链完成（节点 {node_id} · "
+                            f"已处理 {pre_res.get('processed', 0)}/"
+                            f"{pre_res.get('total', 0)}）"
+                        )
+                        executed_ids.add(node_id)
+                        self._set_node_status(node_id, "success", pre_detail)
+                        self._mark_downstream_stale(node_id, selected_ids, ordered)
+                        parts.append(f"{name}（{pre_detail}）")
                     elif kind == "infer":
                         job = api.start_inference_task(
                             project_id=self.session.project_id,
@@ -729,7 +663,11 @@ class FlowWorkspace(QWidget):
                             conf=float(params.get("conf") or 0.45),
                             iou=float(params.get("iou") or 0.5),
                             sample_ids=sample_ids,
-                            branch_id=node_branch,
+                            annotation_set_id=str(
+                                params.get("annotation_set_id")
+                                or self.session.active_annotation_set_id
+                                or "default"
+                            ),
                             image_source=str(
                                 params.get("image_source") or "original"
                             ),
@@ -754,7 +692,7 @@ class FlowWorkspace(QWidget):
                             self._mark_downstream_stale(
                                 node_id, selected_ids, ordered
                             )
-                            parts.append(f"{name}（分支 {node_branch}，{detail}）")
+                            parts.append(f"{name}（{detail}）")
                         elif status == "cancelled":
                             raise RuntimeError("推理任务已取消")
                         else:
@@ -763,7 +701,8 @@ class FlowWorkspace(QWidget):
                             )
                     elif kind == "export":
                         fmt = str(params.get("format") or "yolo_det").strip() or "yolo_det"
-                        merge_branches = bool(params.get("merge_branches", False))
+                        merge_sources = bool(params.get("merge_sources", False))
+                        source_ids = list(params.get("source_set_ids") or [])
                         if fmt.startswith("paddleocr"):
                             mode = "rec" if fmt.endswith("_rec") else "det"
                             exp_job = api.start_export_paddleocr_task(
@@ -772,11 +711,12 @@ class FlowWorkspace(QWidget):
                                 mode=mode,
                                 include_auto=bool(params.get("include_auto", False)),
                                 copy_images=bool(params.get("copy_images", True)),
-                                branch_id=node_branch,
+                                node_id=node_id,
+                                source_set_ids=source_ids,
                                 image_source=str(
                                     params.get("image_source") or "original"
                                 ),
-                                merge_branches=merge_branches,
+                                merge_sources=merge_sources,
                             )
                         else:
                             exp_job = api.start_export_dataset_task(
@@ -794,8 +734,9 @@ class FlowWorkspace(QWidget):
                                 generate_configs=bool(
                                     params.get("generate_configs", False)
                                 ),
-                                branch_id=node_branch,
-                                merge_branches=merge_branches,
+                                node_id=node_id,
+                                source_set_ids=source_ids,
+                                merge_sources=merge_sources,
                             )
                         exp_job_id = int((exp_job or {}).get("id") or 0)
                         final_exp = self._wait_task_job(
@@ -810,14 +751,13 @@ class FlowWorkspace(QWidget):
                             )
                         exp_res = final_exp.get("result") or {}
                         exp_detail = (
-                            f"导出完成（分支 {node_branch} · "
-                            f"{exp_res.get('exported_images', 0)} 张图 · "
+                            f"导出完成（{exp_res.get('exported_images', 0)} 张图 · "
                             f"{exp_res.get('total_boxes', 0)} 标注）"
                         )
                         executed_ids.add(node_id)
                         self._set_node_status(node_id, "success", exp_detail)
                         self._mark_downstream_stale(node_id, selected_ids, ordered)
-                        parts.append(f"{name}（分支 {node_branch}）")
+                        parts.append(f"{name}）")
                     elif kind == "merge":
                         merge_paths = [
                             str(p).strip()

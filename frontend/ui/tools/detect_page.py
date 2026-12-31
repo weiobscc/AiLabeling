@@ -109,12 +109,6 @@ class DetectPage(AnnotationWorkbench):
             bar = QHBoxLayout()
             bar.setSpacing(8)
             bar.addWidget(self.title)
-            self.branch_label = QLabel("分支：默认分支")
-            self.branch_label.setStyleSheet(
-                "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
-                " border: 1px solid #BFDBFE; border-radius: 8px; padding: 2px 8px;"
-            )
-            bar.addWidget(self.branch_label)
             bar.addStretch()
             _lbl = "font-size: 12px; color: #475569;"
 
@@ -190,10 +184,10 @@ class DetectPage(AnnotationWorkbench):
             self.show_manual.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
             actions.addWidget(self.show_manual)
 
-            self.chk_pre = QCheckBox("使用分支预处理图")
+            self.chk_pre = QCheckBox("使用预处理图")
             self.chk_pre.setStyleSheet("font-size: 12px; color: #475569; padding: 2px;")
             self.chk_pre.setToolTip(
-                "勾选后按当前分支预处理链生成图片进行推理，并把结果坐标映射回原图坐标系"
+                "勾选后按当前节点上游预处理链生成图片进行推理，并把结果坐标映射回原图坐标系"
             )
             actions.addWidget(self.chk_pre)
             actions.addStretch()
@@ -339,17 +333,8 @@ class DetectPage(AnnotationWorkbench):
     def _image_source(self) -> str:
         return "preprocessed" if self.chk_pre.isChecked() else "original"
 
-    def _branch_id(self) -> str:
-        return str(getattr(self.session, "active_branch", "default") or "default")
-
-    def _branch_name(self) -> str:
-        fn = getattr(self.session, "branch_name", None)
-        if callable(fn):
-            try:
-                return str(fn())
-            except Exception:  # noqa: BLE001
-                pass
-        return "默认分支" if self._branch_id() == "default" else self._branch_id()
+    def _annotation_set_id(self) -> str:
+        return str(getattr(self.session, "active_annotation_set_id", "default") or "default")
 
     def _update_title(self) -> None:
         name = self._meta.get("name", "模型推理")
@@ -510,7 +495,7 @@ class DetectPage(AnnotationWorkbench):
                 conf=self._conf(),
                 iou=self._iou(),
                 sample_ids=list(sample_ids),
-                branch_id=self._branch_id(),
+                annotation_set_id=self._annotation_set_id(),
                 image_source=self._image_source(),
                 mock_interval=float(self._mock_interval or 0.0),
                 engine=requested_engine,
@@ -682,8 +667,6 @@ class DetectPage(AnnotationWorkbench):
 
     def refresh(self) -> None:
         super().refresh()  # 底部样本条
-        if hasattr(self, "branch_label"):
-            self.branch_label.setText(f"分支：{self._branch_name()}")
         sample = self._current()
         if sample is None:
             self.canvas.set_image_path("")

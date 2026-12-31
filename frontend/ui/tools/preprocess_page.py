@@ -75,30 +75,24 @@ class PreprocessPage(AnnotationWorkbench):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(self.title)
-        self.branch_label = QLabel("分支：默认分支")
-        self.branch_label.setStyleSheet(
-            "font-size: 11px; color: #1D4ED8; background: #EFF6FF;"
-            " border: 1px solid #BFDBFE; border-radius: 8px; padding: 2px 8px;"
-        )
-        bar.addWidget(self.branch_label)
         bar.addStretch()
-        self.btn_run_chain = QPushButton("生成分支预处理链图")
+        self.btn_run_chain = QPushButton("生成节点预处理链图")
         self.btn_run_chain.setIcon(fa_icon("layer-group", size=14))
         self.btn_run_chain.setStyleSheet(_BTN)
         self.btn_run_chain.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_chain.setToolTip(
-            "按当前分支流程中的全部预处理节点顺序生成链式派生图（按链哈希缓存复用）"
+            "按当前节点上游全部预处理节点顺序生成链式派生图（按链哈希缓存复用）"
         )
-        self.btn_run_chain.clicked.connect(self.run_branch_chain)
+        self.btn_run_chain.clicked.connect(self.run_chain_preview)
         bar.addWidget(self.btn_run_chain)
-        self.btn_run_batch = QPushButton("整批生成分支链")
+        self.btn_run_batch = QPushButton("整批生成预处理链")
         self.btn_run_batch.setIcon(fa_icon("layer-group", size=14))
         self.btn_run_batch.setStyleSheet(_BTN)
         self.btn_run_batch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_batch.setToolTip(
-            "在后台为项目全部样本生成当前分支预处理链派生图（支持进度/取消）"
+            "在后台为项目全部样本生成当前节点预处理链派生图（支持进度/取消）"
         )
-        self.btn_run_batch.clicked.connect(self.run_branch_batch)
+        self.btn_run_batch.clicked.connect(self.run_chain_batch)
         bar.addWidget(self.btn_run_batch)
         self.btn_stop_task = QPushButton("停止")
         self.btn_stop_task.setStyleSheet(_STOP_BTN)
@@ -217,20 +211,11 @@ class PreprocessPage(AnnotationWorkbench):
     def _current(self) -> Optional[Sample]:
         return self.session.current()
 
-    def _branch_id(self) -> str:
-        return str(getattr(self.session, "active_branch", "default") or "default")
-
-    def _branch_name(self) -> str:
-        fn = getattr(self.session, "branch_name", None)
-        if callable(fn):
-            try:
-                return str(fn())
-            except Exception:  # noqa: BLE001
-                pass
-        return "默认分支" if self._branch_id() == "default" else self._branch_id()
+    def _node_id_safe(self) -> str:
+        return str(getattr(self, "_node_id", "") or "")
 
     # ------------------------------------------------------------------ #
-    # 整批分支预处理任务（后台 + 进度 + 取消）
+    # 整批预处理链任务（后台 + 进度 + 取消）
     # ------------------------------------------------------------------ #
     def _set_task_running(self, running: bool) -> None:
         self.btn_run_batch.setEnabled(not running)
@@ -241,7 +226,7 @@ class PreprocessPage(AnnotationWorkbench):
         self.task_status_label.setStyleSheet(f"font-size: 12px; color: {color}; {weight}")
         self.task_status_label.setText(text)
 
-    def run_branch_batch(self) -> None:
+    def run_chain_batch(self) -> None:
         if self._task_id is not None:
             self.ws.message("已有预处理任务正在运行，请等待完成或先停止", 2500)
             return
@@ -251,7 +236,7 @@ class PreprocessPage(AnnotationWorkbench):
         try:
             job = get_api_client().start_preprocess_task(
                 int(self.session.project_id),
-                branch_id=self._branch_id(),
+                node_id=self._node_id_safe(),
                 sample_ids=None,
                 use_cache=True,
                 mock_interval=float(self._mock_interval or 0.0),
@@ -264,7 +249,7 @@ class PreprocessPage(AnnotationWorkbench):
         self.task_progress.setVisible(True)
         self._set_task_running(True)
         self._set_task_status(
-            f"已提交预处理任务 #{self._task_id}（分支 {self._branch_name()}）…",
+            f"已提交预处理任务 #{self._task_id}…",
             "#2563EB", True,
         )
         self._task_timer.start()
@@ -306,7 +291,7 @@ class PreprocessPage(AnnotationWorkbench):
             self.task_progress.setValue(100)
             text = (
                 f"预处理完成：{res.get('processed', 0)}/{res.get('total', 0)} 张"
-                f"（分支 {res.get('branch_id', self._branch_name())}，"
+                f"（节点 {res.get('node_id', self._node_id_safe())}，"
                 f"缓存命中 {res.get('cached', 0)}）"
             )
             self._set_task_status(text, "#059669", True)
@@ -354,7 +339,7 @@ class PreprocessPage(AnnotationWorkbench):
         self._task_timer.stop()
         super().hideEvent(event)
 
-    def run_branch_chain(self) -> None:
+    def run_chain_preview(self) -> None:
         sample = self._current()
         if sample is None or not sample.db_id:
             self.ws.message("请先在底部样本条中选择一张图片", 2500)
@@ -363,21 +348,21 @@ class PreprocessPage(AnnotationWorkbench):
             self.ws.message("未绑定项目", 2500)
             return
         try:
-            report = get_api_client().preprocess_branch(
+            report = get_api_client().preprocess_node(
                 self.session.project_id,
-                branch_id=self._branch_id(),
+                node_id=self._node_id_safe(),
                 sample_ids=[sample.db_id],
                 use_cache=True,
             )
         except Exception as exc:  # noqa: BLE001
-            self.ws.message(f"分支预处理失败：{exc}", 4000)
+            self.ws.message(f"预处理链失败：{exc}", 4000)
             self._set_result(f"失败：{exc}", ok=False)
             return
         results = report.get("results") or []
         ops = report.get("ops") or []
         if not ops:
-            self.ws.message("当前分支流程中未配置预处理节点", 3000)
-            self._set_result("当前分支没有预处理节点", ok=False)
+            self.ws.message("当前节点上游未配置预处理节点", 3000)
+            self._set_result("当前没有预处理节点", ok=False)
             return
         if not results:
             self.ws.message("预处理未产生结果（图片可能不存在）", 3000)
@@ -391,10 +376,10 @@ class PreprocessPage(AnnotationWorkbench):
             cached = "缓存命中" if r.get("cached") else "新生成"
             chain = " → ".join(str(o) for o in ops)
             self._set_result(
-                f"分支「{self._branch_name()}」预处理链（{cached} · {r.get('chain_hash', '')}）\n"
+                f"节点预处理链（{cached} · {r.get('chain_hash', '')}）\n"
                 f"{chain}\n结果图：{r.get('width')}×{r.get('height')}\n{derived}"
             )
-            self.ws.message(f"分支预处理完成：{os.path.basename(derived)}（{cached}）", 3000)
+            self.ws.message(f"预处理完成：{os.path.basename(derived)}（{cached}）", 3000)
         else:
             self.ws.message("预处理结果文件不存在", 3000)
 
@@ -411,7 +396,7 @@ class PreprocessPage(AnnotationWorkbench):
         try:
             report = get_api_client().preprocess_run(
                 self.session.project_id, self._tool_id, params, [sample.db_id],
-                branch_id=self._branch_id(),
+                node_id=self._node_id_safe(),
             )
         except Exception as exc:  # noqa: BLE001
             self.ws.message(f"预处理失败：{exc}", 4000)
@@ -436,8 +421,6 @@ class PreprocessPage(AnnotationWorkbench):
 
     def refresh(self) -> None:
         super().refresh()
-        if hasattr(self, "branch_label"):
-            self.branch_label.setText(f"分支：{self._branch_name()}")
         sample = self._current()
         if sample is None:
             self.canvas.set_image_path("")

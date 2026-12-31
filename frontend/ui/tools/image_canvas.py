@@ -207,7 +207,7 @@ class ImageCanvas(QWidget):
         self._label_provider = provider
 
     def set_readonly(self, readonly: bool) -> None:
-        """只读预览模式（如分支预处理图预览）：禁止绘制与编辑叠加层。"""
+        """只读预览模式（如预处理图预览）：禁止绘制与编辑叠加层。"""
         readonly = bool(readonly)
         if readonly == self._readonly:
             return

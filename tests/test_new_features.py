@@ -78,8 +78,10 @@ def main() -> int:
                 {"id": "n1", "tool_id": "image_loader", "params": {}, "level": 0},
                 {"id": "n2", "tool_id": "preprocess_resize",
                  "params": {"width": 320, "height": 320}, "level": 1},
-                {"id": "n3", "tool_id": "manual_label", "params": {"label": "cat"}, "level": 2},
-                {"id": "n4", "tool_id": "ocr_label", "params": {}, "level": 2},
+                {"id": "n3", "tool_id": "manual_label",
+                 "params": {"label": "cat", "annotation_set_id": "set_demo"}, "level": 2},
+                {"id": "n4", "tool_id": "ocr_label",
+                 "params": {"annotation_set_id": "set_demo"}, "level": 2},
                 {"id": "n5", "tool_id": "export_yolo", "params": {}, "level": 3},
                 {"id": "n6", "tool_id": "export_paddleocr", "params": {"mode": "det"}, "level": 3},
                 {"id": "n7", "tool_id": "train_yolo", "params": {"epochs": 3}, "level": 4},
@@ -87,8 +89,10 @@ def main() -> int:
             "links": [
                 {"from": "n1", "to": "n2"},
                 {"from": "n2", "to": "n3"},
-                {"from": "n2", "to": "missing"},
-                {"from": "n4", "to": "n4"},
+                {"from": "n2", "to": "n4"},
+                {"from": "n3", "to": "n5"},
+                {"from": "n4", "to": "n6"},
+                {"from": "n5", "to": "n7"},
             ],
         }
         r = client.put(f"/api/projects/{pid}/pipeline", json=pipeline)
@@ -114,8 +118,19 @@ def main() -> int:
               saved.get("links") == [
                   {"from": "n1", "to": "n2"},
                   {"from": "n2", "to": "n3"},
+                  {"from": "n2", "to": "n4"},
+                  {"from": "n3", "to": "n5"},
+                  {"from": "n4", "to": "n6"},
+                  {"from": "n5", "to": "n7"},
               ],
               str(saved.get("links")))
+        check("流程 schema v3 且标注节点绑定标注集",
+              saved.get("schema_version") == 3
+              and "branches" not in saved
+              and by_id["n3"]["params"].get("annotation_set_id") == "set_demo"
+              and by_id["n4"]["params"].get("annotation_set_id") == "set_demo"
+              and by_id["n1"]["params"].get("annotation_set_id") is None,
+              str(saved))
         r = client.get(f"/api/projects/{pid}")
         check("项目返回 pipeline 与 tool_ids",
               len(r.json().get("pipeline", {}).get("nodes", [])) == 7
@@ -140,13 +155,16 @@ def main() -> int:
         client.put(f"/api/samples/{sid}", json={"width": 640, "height": 480})
 
         r = client.post(f"/api/samples/{sid}/annotations", json={
-            "label": "cat", "coords": [10, 20, 110, 120], "ann_type": "rect", "producer": "manual",
+            "label": "cat", "coords": [10, 20, 110, 120], "ann_type": "rect",
+            "producer": "manual", "annotation_set_id": "set_demo",
+            "source_node_id": "n3",
         })
         check("创建人工矩形标注", r.status_code == 201)
 
         # 批量同步：新增 OCR 四点标注 + 更新已有矩形标注
         rect_id = r.json()["ann_id"]
         r = client.post(f"/api/samples/{sid}/annotations/batch", json={
+            "annotation_set_id": "set_demo",
             "delete": [],
             "upsert": [
                 {"ann_id": rect_id, "type": "rect", "label": "cat",
@@ -182,6 +200,7 @@ def main() -> int:
             "tool_id": "model_infer", "node_id": "ocr1",
             "task": "ocr", "model": "PP-OCRv5", "conf": 0.1,
             "sample_ids": [sid],
+            "annotation_set_id": "set_demo",
         })
         check("OCR 推理 200", r.status_code == 200)
         res = r.json()[0]["results"] if r.json() else []
@@ -190,7 +209,8 @@ def main() -> int:
 
         # 7. 导出 PaddleOCR 数据集到项目目录
         r = client.post("/api/export/paddleocr", json={
-            "project_id": pid, "mode": "det", "include_auto": False, "copy_images": True,
+            "project_id": pid, "mode": "det", "include_auto": False,
+            "copy_images": True, "node_id": "n6",
         })
         check("OCR 导出 200", r.status_code == 200, r.text)
         exp = r.json()
@@ -208,6 +228,7 @@ def main() -> int:
         # 8. YOLO 导出默认输出到项目目录（含 train/val 目录结构）
         r = client.post("/api/export/yolo", json={
             "project_id": pid, "include_auto": False, "copy_images": True,
+            "node_id": "n5",
         })
         check("YOLO 导出 200", r.status_code == 200, r.text)
         yolo_exp = r.json() if r.status_code == 200 else {}
@@ -231,6 +252,7 @@ def main() -> int:
             "label": "cat",
             "coords": [[30, 30], [100, 35], [90, 100], [25, 80]],
             "ann_type": "poly", "producer": "manual",
+            "annotation_set_id": "set_demo",
         })
         check("创建多边形标注", r.status_code == 201, r.text)
 
@@ -238,7 +260,7 @@ def main() -> int:
         seg_dir = os.path.join(seg_base, "yolo_seg")
         r = client.post("/api/export/dataset", json={
             "project_id": pid, "output_dir": seg_base, "format": "yolo_seg",
-            "include_auto": False, "copy_images": True,
+            "include_auto": False, "copy_images": True, "node_id": "n5",
         })
         check("YOLO-seg 导出 200", r.status_code == 200, r.text)
         check("输出目录追加格式层级",
@@ -259,7 +281,7 @@ def main() -> int:
         coco_dir = os.path.join(coco_base, "coco_seg")
         r = client.post("/api/export/dataset", json={
             "project_id": pid, "output_dir": coco_base, "format": "coco_seg",
-            "include_auto": False, "copy_images": True,
+            "include_auto": False, "copy_images": True, "node_id": "n5",
         })
         check("COCO-seg 导出 200", r.status_code == 200, r.text)
         coco_json = os.path.join(coco_dir, "annotations", "instances_train.json")
@@ -279,7 +301,7 @@ def main() -> int:
         r = client.post("/api/export/dataset", json={
             "project_id": pid, "output_dir": pp_base, "format": "yolo_det",
             "include_auto": False, "copy_images": True,
-            "image_source": "preprocessed", "seed": 7,
+            "image_source": "preprocessed", "seed": 7, "node_id": "n5",
         })
         check("预处理图导出 200", r.status_code == 200, r.text)
         pp_images = []

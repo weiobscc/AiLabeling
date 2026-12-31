@@ -22,8 +22,8 @@ class Annotation:
     confidence: Optional[float] = None
     locked: bool = False
     meta: Dict[str, Any] = field(default_factory=dict)
-    branch_id: str = "default"
     annotation_set_id: str = "default"
+    source_node_id: str = ""
 
     @staticmethod
     def new(
@@ -35,10 +35,10 @@ class Annotation:
         locked: bool = False,
         meta: Optional[Dict[str, Any]] = None,
         text: str = "",
-        branch_id: str = "default",
-        annotation_set_id: str = "",
+        annotation_set_id: str = "default",
+        source_node_id: str = "",
     ) -> "Annotation":
-        branch = str(branch_id or "default")
+        ann_set = str(annotation_set_id or "default")
         return Annotation(
             ann_id=f"{time.time_ns():x}{uuid.uuid4().hex[:6]}",
             type=ann_type,
@@ -49,8 +49,8 @@ class Annotation:
             confidence=confidence,
             locked=locked,
             meta=meta or {},
-            branch_id=branch,
-            annotation_set_id=str(annotation_set_id or branch),
+            annotation_set_id=ann_set,
+            source_node_id=str(source_node_id or ""),
         )
 
     @property
@@ -68,13 +68,12 @@ class Annotation:
             "confidence": self.confidence,
             "locked": self.locked,
             "meta": copy.deepcopy(self.meta),
-            "branch_id": self.branch_id,
             "annotation_set_id": self.annotation_set_id,
+            "source_node_id": self.source_node_id,
         }
 
     @staticmethod
     def from_dict(data: Dict[str, Any]) -> "Annotation":
-        branch = str(data.get("branch_id") or "default")
         return Annotation(
             ann_id=str(data.get("ann_id", "")),
             type=data.get("type", "rect"),
@@ -85,8 +84,8 @@ class Annotation:
             confidence=data.get("confidence"),
             locked=bool(data.get("locked", False)),
             meta=copy.deepcopy(data.get("meta", {}) or {}),
-            branch_id=branch,
-            annotation_set_id=str(data.get("annotation_set_id") or branch),
+            annotation_set_id=str(data.get("annotation_set_id") or "default"),
+            source_node_id=str(data.get("source_node_id") or ""),
         )
 
 

@@ -2,7 +2,7 @@
 
 - `POST /api/detection/run`：同步推理接口（保留兼容）；
 - `POST /api/detection/tasks`：后台推理任务（非阻塞，支持进度/失败统计/取消），
-  由统一任务队列执行，按 `auto:<tool_id>:<node_id>` 归属并写入指定分支；
+  由统一任务队列执行，按 `auto:<tool_id>:<node_id>` 归属并写入指定标注集；
 - `GET /api/detection/tasks/{job_id}` / `POST .../cancel` / 项目推理任务列表。
 """
 from __future__ import annotations
@@ -52,7 +52,7 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
             model=body.model,
             tool_id=body.tool_id,
             node_id=body.node_id,
-            branch_id=body.branch_id,
+            annotation_set_id=body.annotation_set_id,
             engine=body.engine,
         )
     except ValueError as exc:
@@ -82,7 +82,7 @@ def run_detection(body: DetectionRequest, db: Session = Depends(get_db)):
                 model=meta["model"],
                 conf=body.conf,
                 iou=body.iou,
-                branch_id=meta["branch_id"],
+                annotation_set_id=meta["annotation_set_id"],
                 image_source=body.image_source,
                 engine=meta["requested_engine"],
                 delete_existing=True,
@@ -115,7 +115,7 @@ def create_inference_task(body: DetectionRequest, db: Session = Depends(get_db))
             model=body.model,
             tool_id=body.tool_id,
             node_id=body.node_id,
-            branch_id=body.branch_id,
+            annotation_set_id=body.annotation_set_id,
             engine=body.engine,
         )
     except ValueError as exc:
@@ -142,7 +142,7 @@ def create_inference_task(body: DetectionRequest, db: Session = Depends(get_db))
         "model": meta["model"],
         "conf": float(body.conf),
         "iou": float(body.iou),
-        "branch_id": meta["branch_id"],
+        "annotation_set_id": meta["annotation_set_id"],
         "image_source": str(body.image_source or "original"),
         "mock_interval": max(0.0, float(body.mock_interval or 0.0)),
         "engine": meta["requested_engine"],
@@ -195,16 +195,16 @@ def list_inference_tasks(
 def clear_detection(
     sample_id: int,
     producer: str = "auto:model_infer:default:",
-    branch_id: str = "default",
+    annotation_set_id: str = "default",
     db: Session = Depends(get_db),
 ):
     s = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
     if not s:
         raise HTTPException(status_code=404, detail="样本不存在")
-    branch = str(branch_id or "default").strip() or "default"
+    ann_set = str(annotation_set_id or "default").strip() or "default"
     q = db.query(AnnotationModel).filter(
         AnnotationModel.sample_id == s.id,
-        AnnotationModel.branch_id == branch,
+        AnnotationModel.annotation_set_id == ann_set,
         (AnnotationModel.producer == producer)
         | AnnotationModel.producer.startswith(producer),
     )

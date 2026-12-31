@@ -214,10 +214,11 @@ def main() -> int:
             class FakeSession:
                 project_id = pid
                 root_dir = os.path.join(tmp, "proj")
-                active_branch = "default"
+                active_annotation_set_id = "default"
+                active_node_id = ""
 
-                def branch_name(self):
-                    return "默认分支"
+                def annotation_set_name(self, set_id=None):
+                    return "默认集合"
 
             class FakeWs:
                 def __init__(self):

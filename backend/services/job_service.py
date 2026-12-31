@@ -30,7 +30,7 @@ from backend.services.inference_service import (
     normalize_request,
     run_inference_sample,
 )
-from backend.services.preprocess_service import run_branch_preprocess
+from backend.services.preprocess_service import run_node_preprocess
 from backend.services.project_service import resolve_project_root
 from backend.services.task_status import (
     STATUS_CANCELLED,
@@ -338,12 +338,12 @@ def _run_infer_job(
         model=str(params.get("model") or ""),
         tool_id=str(params.get("tool_id") or "model_infer"),
         node_id=str(params.get("node_id") or ""),
-        branch_id=str(params.get("branch_id") or "default"),
+        annotation_set_id=str(params.get("annotation_set_id") or "default"),
         engine=requested_engine,
     )
     task = meta["task"]
     model = meta["model"]
-    branch = meta["branch_id"]
+    ann_set = meta["annotation_set_id"]
     requested = meta["requested_engine"]
     image_source = str(params.get("image_source") or "original")
     sample_ids = [int(x) for x in (params.get("sample_ids") or [])]
@@ -372,7 +372,7 @@ def _run_infer_job(
         "model": model,
         "tool_id": meta["tool_id"],
         "node_id": meta["node_id"],
-        "branch_id": branch,
+        "annotation_set_id": ann_set,
         "image_source": image_source,
         "total": total,
         "processed": 0,
@@ -384,7 +384,7 @@ def _run_infer_job(
     on_progress(
         0.0,
         f"{start_tag} 推理中 0/{total} · 结果 0 · 失败 0",
-        f"{start_tag} 开始推理：{total} 张样本 · 任务={task} · 模型={model} · 分支={branch}",
+        f"{start_tag} 开始推理：{total} 张样本 · 任务={task} · 模型={model} · 标注集={ann_set}",
         result=dict(result),
     )
     engine_logged = False
@@ -426,7 +426,7 @@ def _run_infer_job(
                 model=model,
                 conf=float(params.get("conf") or 0.45),
                 iou=float(params.get("iou") or 0.5),
-                branch_id=branch,
+                annotation_set_id=ann_set,
                 image_source=image_source,
                 engine=requested,
                 delete_existing=True,
@@ -503,9 +503,12 @@ def _run_export_job(
     on_progress: Callable[..., None],
     cancel_event: threading.Event,
 ) -> tuple:
-    branch = str(params.get("branch_id") or "default")
+    node_id = str(params.get("node_id") or "")
+    source_set_ids = [
+        str(x) for x in (params.get("source_set_ids") or []) if str(x).strip()
+    ]
+    merge_sources = bool(params.get("merge_sources", False))
     image_source = str(params.get("image_source") or "original")
-    merge_branches = bool(params.get("merge_branches", False))
     mock_interval = max(0.0, float(params.get("mock_interval") or 0.0))
 
     def _progress(pct: float, message: str, log_line: str = "") -> None:
@@ -521,9 +524,10 @@ def _run_export_job(
             output_dir=str(params.get("output_dir") or ""),
             include_auto=bool(params.get("include_auto", False)),
             copy_images=bool(params.get("copy_images", True)),
-            branch_id=branch,
+            node_id=node_id,
+            source_set_ids=source_set_ids,
+            merge_sources=merge_sources,
             image_source=image_source,
-            merge_branches=merge_branches,
             on_progress=_progress,
             cancel_event=cancel_event,
         )
@@ -540,8 +544,9 @@ def _run_export_job(
             test_ratio=float(params.get("test_ratio", 0.0) or 0.0),
             seed=int(params.get("seed", 42) or 0),
             generate_configs=bool(params.get("generate_configs", False)),
-            branch_id=branch,
-            merge_branches=merge_branches,
+            node_id=node_id,
+            source_set_ids=source_set_ids,
+            merge_sources=merge_sources,
             on_progress=_progress,
             cancel_event=cancel_event,
         )
@@ -588,7 +593,7 @@ def _run_preprocess_job(
     on_progress: Callable[..., None],
     cancel_event: threading.Event,
 ) -> tuple:
-    branch = str(params.get("branch_id") or "default").strip() or "default"
+    node_id = str(params.get("node_id") or "").strip()
     raw_ids = params.get("sample_ids")
     sample_ids = [int(x) for x in raw_ids] if raw_ids else None
     use_cache = bool(params.get("use_cache", True))
@@ -600,7 +605,7 @@ def _run_preprocess_job(
             SampleModel.project_id == project.id
         ).count()
     state: Dict[str, Any] = {
-        "branch_id": branch,
+        "node_id": node_id,
         "chain_hash": "",
         "ops": [],
         "total": int(total),
@@ -610,8 +615,8 @@ def _run_preprocess_job(
     }
     on_progress(
         0.0,
-        f"预处理中（分支 {branch}）：0/{total}",
-        f"开始生成分支预处理链（分支 {branch}，共 {total} 张，缓存复用={use_cache}）",
+        f"预处理中：0/{total}",
+        f"开始生成节点上游预处理链（节点 {node_id or '-'}，共 {total} 张，缓存复用={use_cache}）",
         result=dict(state),
     )
     if mock_interval > 0:
@@ -624,11 +629,11 @@ def _run_preprocess_job(
             if info.get("cached"):
                 state["cached"] = int(state.get("cached") or 0) + 1
             detail = "缓存命中" if info.get("cached") else "已生成"
-            msg = f"预处理中（分支 {branch}）：{done}/{all_count} · {detail}"
+            msg = f"预处理中：{done}/{all_count} · {detail}"
             log = f"样本 #{sample.id} 预处理完成（{detail}）"
         else:
             state["failed"] = int(state.get("failed") or 0) + 1
-            msg = f"预处理中（分支 {branch}）：{done}/{all_count} · 跳过（{error}）"
+            msg = f"预处理中：{done}/{all_count} · 跳过（{error}）"
             log = f"样本 #{sample.id} 跳过：{error or '未知原因'}"
         on_progress(
             done / max(1, all_count), msg, log, result=dict(state)
@@ -640,11 +645,12 @@ def _run_preprocess_job(
         if cancel_event.is_set():
             raise TaskCancelled()
 
-    report = run_branch_preprocess(
+    report = run_node_preprocess(
         db,
         project.id,
-        branch_id=branch,
+        node_id=node_id,
         sample_ids=sample_ids,
+        include_self=True,
         use_cache=use_cache,
         on_progress=_progress,
         cancel_check=_cancel_check,
@@ -774,8 +780,8 @@ def _process_job(job_id: int, cancel_event: Optional[threading.Event] = None) ->
             elif job.job_type == PREPROCESS_JOB_TYPE:
                 res = result_payload or _load_result(job)
                 summary = (
-                    f"分支预处理完成：{res.get('processed', 0)}/{res.get('total', 0)}"
-                    f" · 分支 {res.get('branch_id', '')}"
+                    f"预处理完成：{res.get('processed', 0)}/{res.get('total', 0)}"
+                    f" · 节点 {res.get('node_id', '')}"
                     f"（缓存命中 {res.get('cached', 0)}）"
                 )
                 _write_state(

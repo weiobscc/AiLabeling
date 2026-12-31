@@ -67,16 +67,16 @@ class ApiClient:
             delete_files="true" if delete_files else "false",
         )
 
-    def get_project_labels(self, project_id: int, branch_id: Optional[str] = None) -> list:
+    def get_project_labels(self, project_id: int, annotation_set_id: Optional[str] = None) -> list:
         params: Dict[str, Any] = {}
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._get(f"/api/projects/{project_id}/labels", **params)
 
-    def get_label_stats(self, project_id: int, branch_id: Optional[str] = None) -> dict:
+    def get_label_stats(self, project_id: int, annotation_set_id: Optional[str] = None) -> dict:
         params: Dict[str, Any] = {}
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._get(f"/api/projects/{project_id}/label-stats", **params)
 
     def add_project_label(self, project_id: int, name: str) -> dict:
@@ -84,34 +84,32 @@ class ApiClient:
 
     def delete_project_label(
         self, project_id: int, name: str, purge: bool = True,
-        branch_id: Optional[str] = None,
+        annotation_set_id: Optional[str] = None,
     ) -> dict:
         params: Dict[str, Any] = {"purge": purge}
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._delete(f"/api/projects/{project_id}/labels/{name}", **params)
 
     def update_pipeline(self, project_id: int, pipeline: dict) -> dict:
         return self._put(f"/api/projects/{project_id}/pipeline", pipeline)
 
     # ================================================================== #
-    # 多分支
+    # 标注集
     # ================================================================== #
-    def list_branches(self, project_id: int) -> dict:
-        return self._get(f"/api/projects/{project_id}/branches")
+    def list_annotation_sets(self, project_id: int) -> list:
+        return self._get(f"/api/projects/{project_id}/annotation-sets")
 
-    def create_branch(
-        self, project_id: int, name: str, labels: Optional[List[str]] = None,
-        branch_id: str = "",
+    def create_annotation_set(
+        self, project_id: int, name: str = "", labels: Optional[List[str]] = None,
     ) -> dict:
-        return self._post(f"/api/projects/{project_id}/branches", {
-            "id": branch_id,
+        return self._post(f"/api/projects/{project_id}/annotation-sets", {
             "name": name,
             "labels": labels or [],
         })
 
-    def update_branch(
-        self, project_id: int, branch_id: str, name: Optional[str] = None,
+    def update_annotation_set(
+        self, project_id: int, set_id: str, name: Optional[str] = None,
         labels: Optional[List[str]] = None,
     ) -> dict:
         body: Dict[str, Any] = {}
@@ -119,27 +117,10 @@ class ApiClient:
             body["name"] = name
         if labels is not None:
             body["labels"] = labels
-        return self._put(f"/api/projects/{project_id}/branches/{branch_id}", body)
+        return self._put(f"/api/projects/{project_id}/annotation-sets/{set_id}", body)
 
-    def delete_branch(self, project_id: int, branch_id: str) -> dict:
-        return self._delete(f"/api/projects/{project_id}/branches/{branch_id}")
-
-    def copy_branch_annotations(
-        self,
-        project_id: int,
-        branch_id: str,
-        source_branch_id: str = "default",
-        include_auto: bool = False,
-        overwrite: bool = False,
-    ) -> dict:
-        return self._post(
-            f"/api/projects/{project_id}/branches/{branch_id}/copy-annotations",
-            {
-                "source_branch_id": source_branch_id,
-                "include_auto": include_auto,
-                "overwrite": overwrite,
-            },
-        )
+    def delete_annotation_set(self, project_id: int, set_id: str) -> dict:
+        return self._delete(f"/api/projects/{project_id}/annotation-sets/{set_id}")
 
     # ================================================================== #
     # 样本
@@ -149,7 +130,7 @@ class ApiClient:
         project_id: int,
         status: Optional[str] = None,
         label: Optional[str] = None,
-        branch_id: Optional[str] = None,
+        annotation_set_id: Optional[str] = None,
         offset: Optional[int] = None,
         limit: Optional[int] = None,
     ) -> list:
@@ -158,8 +139,8 @@ class ApiClient:
             params["status"] = status
         if label:
             params["label"] = label
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         if offset is not None:
             params["offset"] = int(offset)
         if limit is not None:
@@ -167,17 +148,17 @@ class ApiClient:
         return self._get(f"/api/projects/{project_id}/samples", **params)
 
     def get_samples_details(
-        self, ids: List[int], branch_id: Optional[str] = None
+        self, ids: List[int], annotation_set_id: Optional[str] = None
     ) -> list:
         body: Dict[str, Any] = {"ids": list(ids)}
-        if branch_id:
-            body["branch_id"] = branch_id
+        if annotation_set_id:
+            body["annotation_set_id"] = annotation_set_id
         return self._post("/api/samples/details", body)
 
-    def get_sample(self, sample_id: int, branch_id: Optional[str] = None) -> dict:
+    def get_sample(self, sample_id: int, annotation_set_id: Optional[str] = None) -> dict:
         params: Dict[str, Any] = {}
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._get(f"/api/samples/{sample_id}", **params)
 
     def update_sample(self, sample_id: int, **fields) -> dict:
@@ -196,11 +177,11 @@ class ApiClient:
     # 标注
     # ================================================================== #
     def list_annotations(
-        self, sample_id: int, branch_id: Optional[str] = None
+        self, sample_id: int, annotation_set_id: Optional[str] = None
     ) -> list:
         params: Dict[str, Any] = {}
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._get(f"/api/samples/{sample_id}/annotations", **params)
 
     def create_annotation(self, sample_id: int, **fields) -> dict:
@@ -211,24 +192,24 @@ class ApiClient:
 
     def clear_annotations(
         self, sample_id: int, producer: Optional[str] = None,
-        branch_id: Optional[str] = None,
+        annotation_set_id: Optional[str] = None,
     ) -> dict:
         params: Dict[str, Any] = {}
         if producer:
             params["producer"] = producer
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._delete(f"/api/samples/{sample_id}/annotations/clear", **params)
 
     def clear_project_annotations(
         self, project_id: int, producer: Optional[str] = None,
-        branch_id: Optional[str] = None,
+        annotation_set_id: Optional[str] = None,
     ) -> dict:
         params: Dict[str, Any] = {}
         if producer:
             params["producer"] = producer
-        if branch_id:
-            params["branch_id"] = branch_id
+        if annotation_set_id:
+            params["annotation_set_id"] = annotation_set_id
         return self._delete(
             f"/api/projects/{project_id}/annotations/clear", **params
         )
@@ -238,11 +219,11 @@ class ApiClient:
         sample_id: int,
         upsert: Optional[List[dict]] = None,
         delete: Optional[List[str]] = None,
-        branch_id: Optional[str] = None,
+        annotation_set_id: Optional[str] = None,
     ) -> list:
         body: Dict[str, Any] = {"upsert": upsert or [], "delete": delete or []}
-        if branch_id:
-            body["branch_id"] = branch_id
+        if annotation_set_id:
+            body["annotation_set_id"] = annotation_set_id
         return self._post(
             f"/api/samples/{sample_id}/annotations/batch",
             body,
@@ -260,7 +241,7 @@ class ApiClient:
         conf: float = 0.45,
         iou: float = 0.5,
         sample_ids: Optional[List[int]] = None,
-        branch_id: str = "default",
+        annotation_set_id: str = "default",
         image_source: str = "original",
         engine: str = "mock",
     ) -> list:
@@ -272,19 +253,19 @@ class ApiClient:
             "conf": conf,
             "iou": iou,
             "sample_ids": sample_ids or [],
-            "branch_id": branch_id,
+            "annotation_set_id": annotation_set_id,
             "image_source": image_source,
             "engine": engine,
         })
 
     def clear_detection(
         self, sample_id: int, producer: str = "auto:model_infer:default:",
-        branch_id: str = "default",
+        annotation_set_id: str = "default",
     ) -> dict:
         return self._post("/api/detection/clear", params={
             "sample_id": sample_id,
             "producer": producer,
-            "branch_id": branch_id,
+            "annotation_set_id": annotation_set_id,
         })
 
     # ================================================================== #
@@ -300,7 +281,7 @@ class ApiClient:
         conf: float = 0.45,
         iou: float = 0.5,
         sample_ids: Optional[List[int]] = None,
-        branch_id: str = "default",
+        annotation_set_id: str = "default",
         image_source: str = "original",
         name: str = "",
         mock_interval: float = 0.0,
@@ -315,7 +296,7 @@ class ApiClient:
             "conf": conf,
             "iou": iou,
             "sample_ids": sample_ids or [],
-            "branch_id": branch_id,
+            "annotation_set_id": annotation_set_id,
             "image_source": image_source,
             "name": name,
             "mock_interval": mock_interval,
@@ -391,26 +372,26 @@ class ApiClient:
         tool_id: str,
         params: dict,
         sample_ids: Optional[List[int]] = None,
-        branch_id: str = "default",
+        node_id: str = "",
     ) -> dict:
         return self._post("/api/preprocess/run", {
             "project_id": project_id,
             "tool_id": tool_id,
             "params": params or {},
             "sample_ids": sample_ids,
-            "branch_id": branch_id,
+            "node_id": node_id,
         })
 
-    def preprocess_branch(
+    def preprocess_node(
         self,
         project_id: int,
-        branch_id: str = "default",
+        node_id: str = "",
         sample_ids: Optional[List[int]] = None,
         use_cache: bool = True,
     ) -> dict:
-        return self._post("/api/preprocess/branch", {
+        return self._post("/api/preprocess/node", {
             "project_id": project_id,
-            "branch_id": branch_id,
+            "node_id": node_id,
             "sample_ids": sample_ids,
             "use_cache": use_cache,
         })
@@ -418,14 +399,14 @@ class ApiClient:
     def start_preprocess_task(
         self,
         project_id: int,
-        branch_id: str = "default",
+        node_id: str = "",
         sample_ids: Optional[List[int]] = None,
         use_cache: bool = True,
         mock_interval: float = 0.0,
     ) -> dict:
         return self._post("/api/preprocess/tasks", {
             "project_id": project_id,
-            "branch_id": branch_id,
+            "node_id": node_id,
             "sample_ids": sample_ids,
             "use_cache": use_cache,
             "mock_interval": mock_interval,
@@ -448,17 +429,19 @@ class ApiClient:
     # ================================================================== #
     def preview_export(
         self, project_id: int, include_auto: bool = False, format: str = "yolo_det",
-        branch_id: str = "default", image_source: str = "original",
-        merge_branches: bool = False,
+        image_source: str = "original", node_id: str = "",
+        source_set_ids: Optional[List[str]] = None, merge_sources: bool = False,
     ) -> dict:
-        return self._get(
-            f"/api/export/preview/{project_id}",
-            include_auto=include_auto,
-            format=format,
-            branch_id=branch_id,
-            image_source=image_source,
-            merge_branches=merge_branches,
-        )
+        params: Dict[str, Any] = {
+            "include_auto": include_auto,
+            "format": format,
+            "image_source": image_source,
+            "node_id": node_id,
+            "merge_sources": merge_sources,
+        }
+        if source_set_ids:
+            params["source_set_ids"] = list(source_set_ids)
+        return self._get(f"/api/export/preview/{project_id}", **params)
 
     def export_dataset(
         self,
@@ -472,8 +455,9 @@ class ApiClient:
         test_ratio: float = 0.0,
         seed: int = 42,
         generate_configs: bool = False,
-        branch_id: str = "default",
-        merge_branches: bool = False,
+        node_id: str = "",
+        source_set_ids: Optional[List[str]] = None,
+        merge_sources: bool = False,
     ) -> dict:
         return self._post("/api/export/dataset", {
             "project_id": project_id,
@@ -486,8 +470,9 @@ class ApiClient:
             "test_ratio": test_ratio,
             "seed": seed,
             "generate_configs": generate_configs,
-            "branch_id": branch_id,
-            "merge_branches": merge_branches,
+            "node_id": node_id,
+            "source_set_ids": list(source_set_ids or []),
+            "merge_sources": merge_sources,
         })
 
     def export_yolo(
@@ -502,8 +487,9 @@ class ApiClient:
         test_ratio: float = 0.0,
         seed: int = 42,
         generate_configs: bool = False,
-        branch_id: str = "default",
-        merge_branches: bool = False,
+        node_id: str = "",
+        source_set_ids: Optional[List[str]] = None,
+        merge_sources: bool = False,
     ) -> dict:
         return self.export_dataset(
             project_id=project_id,
@@ -516,8 +502,9 @@ class ApiClient:
             test_ratio=test_ratio,
             seed=seed,
             generate_configs=generate_configs,
-            branch_id=branch_id,
-            merge_branches=merge_branches,
+            node_id=node_id,
+            source_set_ids=source_set_ids,
+            merge_sources=merge_sources,
         )
 
     def export_paddleocr(
@@ -527,9 +514,10 @@ class ApiClient:
         mode: str = "det",
         include_auto: bool = False,
         copy_images: bool = True,
-        branch_id: str = "default",
         image_source: str = "original",
-        merge_branches: bool = False,
+        node_id: str = "",
+        source_set_ids: Optional[List[str]] = None,
+        merge_sources: bool = False,
     ) -> dict:
         return self._post("/api/export/paddleocr", {
             "project_id": project_id,
@@ -537,9 +525,10 @@ class ApiClient:
             "mode": mode,
             "include_auto": include_auto,
             "copy_images": copy_images,
-            "branch_id": branch_id,
             "image_source": image_source,
-            "merge_branches": merge_branches,
+            "node_id": node_id,
+            "source_set_ids": list(source_set_ids or []),
+            "merge_sources": merge_sources,
         })
 
     def list_datasets(self, project_id: int) -> list:
@@ -560,8 +549,9 @@ class ApiClient:
         test_ratio: float = 0.0,
         seed: int = 42,
         generate_configs: bool = False,
-        branch_id: str = "default",
-        merge_branches: bool = False,
+        node_id: str = "",
+        source_set_ids: Optional[List[str]] = None,
+        merge_sources: bool = False,
     ) -> dict:
         return self._post("/api/export/dataset/tasks", {
             "project_id": project_id,
@@ -574,8 +564,9 @@ class ApiClient:
             "test_ratio": test_ratio,
             "seed": seed,
             "generate_configs": generate_configs,
-            "branch_id": branch_id,
-            "merge_branches": merge_branches,
+            "node_id": node_id,
+            "source_set_ids": list(source_set_ids or []),
+            "merge_sources": merge_sources,
         })
 
     def start_export_paddleocr_task(
@@ -585,9 +576,10 @@ class ApiClient:
         mode: str = "det",
         include_auto: bool = False,
         copy_images: bool = True,
-        branch_id: str = "default",
         image_source: str = "original",
-        merge_branches: bool = False,
+        node_id: str = "",
+        source_set_ids: Optional[List[str]] = None,
+        merge_sources: bool = False,
     ) -> dict:
         return self._post("/api/export/paddleocr/tasks", {
             "project_id": project_id,
@@ -595,9 +587,10 @@ class ApiClient:
             "mode": mode,
             "include_auto": include_auto,
             "copy_images": copy_images,
-            "branch_id": branch_id,
             "image_source": image_source,
-            "merge_branches": merge_branches,
+            "node_id": node_id,
+            "source_set_ids": list(source_set_ids or []),
+            "merge_sources": merge_sources,
         })
 
     def get_export_task(self, job_id: int) -> dict:
@@ -660,7 +653,7 @@ class ApiClient:
         format: str = "auto",
         label_map: Optional[dict] = None,
         replace_existing: bool = False,
-        branch_id: str = "default",
+        annotation_set_id: str = "default",
     ) -> dict:
         return self._post("/api/import/dataset", {
             "project_id": project_id,
@@ -668,7 +661,7 @@ class ApiClient:
             "format": format,
             "label_map": label_map or {},
             "replace_existing": replace_existing,
-            "branch_id": branch_id,
+            "annotation_set_id": annotation_set_id,
         })
 
     # ================================================================== #

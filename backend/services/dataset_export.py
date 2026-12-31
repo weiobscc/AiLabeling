@@ -21,16 +21,15 @@ from sqlalchemy.orm import Session
 
 from backend.models import AnnotationModel, ProjectModel, SampleModel
 from backend.services.pipeline_service import (
-    DEFAULT_BRANCH_ID,
-    branch_config,
-    pipeline_branches,
+    resolve_export_sources,
+    safe_set_folder,
 )
 from backend.services.preprocess_service import (
     PREPROCESS_TOOLS,
     Affine,
     apply_affine_point,
-    branch_preprocess_ops,
-    ensure_branch_derived,
+    chain_hash,
+    ensure_derived,
 )
 from backend.services.project_service import resolve_project_root
 from backend.services.task_status import TaskCancelled
@@ -65,35 +64,18 @@ def _clear_contents(path: str) -> None:
             pass
 
 
-def _safe_branch_folder(branch_id: str) -> str:
-    safe = "".join(
-        ch if ch.isalnum() or ch in ("-", "_", ".") else "_"
-        for ch in str(branch_id or DEFAULT_BRANCH_ID)
-    )
-    return safe or DEFAULT_BRANCH_ID
-
-
 def _resolve_output_dir(
     project: ProjectModel,
     output_dir: str,
     folder_name: str,
-    branch_id: str = DEFAULT_BRANCH_ID,
-    multi_branch: bool = False,
 ) -> str:
-    """输出根目录后统一追加一级格式文件夹（如 yolo_det / coco_seg）。
-
-    多分支项目在格式目录下追加分支目录：`<输出目录>/<格式>/<branch_id>/`；
-    单分支项目保持 `<输出目录>/<格式>/` 兼容现有结构。
-    """
+    """输出根目录后追加格式文件夹（folder_name 可包含来源子目录）。"""
     if output_dir:
         base = os.path.abspath(output_dir)
     else:
         root = resolve_project_root(project)
         base = os.path.join(root, "datasets")
-    fmt_dir = os.path.join(base, folder_name)
-    if multi_branch:
-        return os.path.join(fmt_dir, _safe_branch_folder(branch_id))
-    return fmt_dir
+    return os.path.join(base, folder_name)
 
 
 def _sample_size(sm: SampleModel) -> Tuple[int, int]:
@@ -115,13 +97,6 @@ def _load_json(text: str, default):
         return json.loads(text)
     except (ValueError, TypeError):
         return default
-
-
-def preprocess_ops_for_project(
-    project: ProjectModel, branch_id: str = DEFAULT_BRANCH_ID
-) -> List[Tuple[str, Dict[str, Any]]]:
-    """按流程顺序提取指定分支中的预处理节点（tool_id, params）。"""
-    return branch_preprocess_ops(project, branch_id)
 
 
 def _coords_to_points(coords) -> Optional[List[Tuple[float, float]]]:
@@ -177,10 +152,10 @@ def _build_records(
     fmt: str,
     include_auto: bool,
     image_source: str,
-    branch_id: str = DEFAULT_BRANCH_ID,
+    source_set_ids: List[str],
+    ops: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
     on_step: Optional[Callable[[int, int, SampleModel], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
-    merge_branches: bool = False,
 ) -> Dict[str, Any]:
     seg = fmt.endswith("_seg")
     cls_task = fmt == "yolo_cls"
@@ -188,30 +163,17 @@ def _build_records(
     obb_task = fmt == "yolo_obb"
     allowed_types = _ALLOWED_TYPES.get(fmt, ("rect",))
     use_preprocessed = image_source == "preprocessed"
-    branch_id = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
-    ops = preprocess_ops_for_project(project, branch_id) if use_preprocessed else []
+    ops = list(ops or []) if use_preprocessed else []
     effective_source = "preprocessed" if (use_preprocessed and ops) else "original"
     fallback_note = (
-        f"分支「{branch_id}」未配置预处理节点，已回退为原图导出"
+        "流程未配置预处理节点，已回退为原图导出"
         if use_preprocessed and not ops else ""
     )
-    pipeline = _load_json(project.pipeline_json, {}) or {}
-    branch_cfg = branch_config(pipeline, branch_id)
-    branch_labels = {str(lb) for lb in (branch_cfg.get("labels") or []) if lb}
-    if merge_branches:
-        merged_labels = set()
-        for cfg in pipeline_branches(pipeline):
-            merged_labels.update(
-                str(lb) for lb in (cfg.get("labels") or []) if lb
-            )
-        project_labels = merged_labels or {
-            lb.name for lb in project.labels if lb.name
-        }
-    else:
-        project_labels = (
-            branch_labels if branch_labels
-            else {lb.name for lb in project.labels if lb.name}
-        )
+    set_ids = {
+        str(s or "default").strip() or "default"
+        for s in (source_set_ids or [])
+    } or {"default"}
+    project_labels = {lb.name for lb in project.labels if lb.name}
 
     records: List[Dict[str, Any]] = []
     labels: set = set()
@@ -239,8 +201,8 @@ def _build_records(
             on_step(sample_idx + 1, total_samples, sm)
         raw: List[AnnotationModel] = []
         for ann in sm.annotations:
-            ann_branch = str(ann.branch_id or DEFAULT_BRANCH_ID)
-            if not merge_branches and ann_branch != branch_id:
+            ann_set = str(ann.annotation_set_id or "default")
+            if ann_set not in set_ids:
                 continue
             if not include_auto and ann.producer != "manual":
                 continue
@@ -249,10 +211,9 @@ def _build_records(
             raw.append(ann)
         if not raw:
             skipped_empty += 1
-            scope = "全部分支" if merge_branches else f"分支「{branch_id}」"
             add_issue(
                 "empty_annotation", sm,
-                f"样本在{scope}没有适用于 {fmt} 的有效标注",
+                f"样本在所选标注集 {sorted(set_ids)} 中没有适用于 {fmt} 的有效标注",
             )
             continue
 
@@ -264,8 +225,8 @@ def _build_records(
                 skipped_no_size += 1
                 continue
             try:
-                derived = ensure_branch_derived(
-                    project, sm, branch_id, ops, use_cache=True, save_file=True
+                derived = ensure_derived(
+                    project, sm, ops, use_cache=True, save_file=True
                 )
                 processed_img = derived["image"]
                 affine = derived["affine"]
@@ -780,7 +741,7 @@ def _write_coco_configs(out_dir: str, classes: List[str], has_test: bool) -> Lis
     ]
 
 
-def export_dataset(
+def _export_single_dataset(
     db: Session,
     project: ProjectModel,
     *,
@@ -793,14 +754,15 @@ def export_dataset(
     test_ratio: float = 0.0,
     seed: int = 42,
     generate_configs: bool = False,
-    branch_id: str = DEFAULT_BRANCH_ID,
-    merge_branches: bool = False,
+    source_set_ids: List[str],
+    ops: List[Tuple[str, Dict[str, Any]]],
+    output_folder: str,
+    merge_sources: bool = False,
+    scope_label: str = "",
     on_progress: Optional[Callable[[float, str, str], None]] = None,
     cancel_event=None,
 ) -> Dict[str, Any]:
     fmt = fmt if fmt in EXPORT_FORMATS else "yolo_det"
-    branch_id = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
-    merge_branches = bool(merge_branches)
 
     def _emit(pct: float, message: str, log_line: str = "") -> None:
         if on_progress is not None:
@@ -816,15 +778,10 @@ def export_dataset(
             raise TaskCancelled()
 
     _check_cancel()
-    scope_label = "全部分支合并" if merge_branches else branch_id
-    _emit(0.01, "准备导出数据集", f"format={fmt} · branch={scope_label}")
+    label = scope_label or ",".join(source_set_ids)
+    _emit(0.01, "准备导出数据集", f"format={fmt} · source={label}")
 
-    pipeline = _load_json(project.pipeline_json, {}) or {}
-    branches = pipeline_branches(pipeline)
-    multi_branch = len(branches) > 1 and not merge_branches
-    out_dir = _resolve_output_dir(
-        project, output_dir, fmt, branch_id=branch_id, multi_branch=multi_branch
-    )
+    out_dir = _resolve_output_dir(project, output_dir, output_folder)
 
     if fmt == "yolo_cls":
         for split in ("train", "val", "test"):
@@ -845,8 +802,7 @@ def export_dataset(
     _check_cancel()
     _emit(0.03, "整理样本与标注", "开始读取样本并整理标注记录")
     built = _build_records(
-        project, fmt, include_auto, image_source, branch_id,
-        merge_branches=merge_branches,
+        project, fmt, include_auto, image_source, source_set_ids, ops,
         on_step=lambda done, total, sm: _emit(
             0.03 + 0.47 * done / max(1, total),
             f"整理样本 {done}/{total}",
@@ -967,6 +923,7 @@ def export_dataset(
     log_lines = [
         f"AiLabeling export log",
         f"format: {fmt}",
+        f"source_set_ids: {', '.join(source_set_ids)}",
         f"output: {out_dir}",
         f"images: {exported_images}, shapes: {total_shapes}",
         f"validation issues: {len(validation_issues)} ({validation_counts})",
@@ -983,9 +940,8 @@ def export_dataset(
         "name": os.path.basename(os.path.normpath(out_dir)),
         "task_type": fmt,
         "format": fmt,
-        "branch_id": "merged" if merge_branches else branch_id,
-        "multi_branch": multi_branch,
-        "merge_branches": merge_branches,
+        "source_set_ids": list(source_set_ids),
+        "merge_sources": bool(merge_sources),
         "classes": list(classes),
         "images": int(exported_images),
         "boxes": int(total_shapes),
@@ -1021,7 +977,7 @@ def export_dataset(
     skipped_no_size = built["skipped_no_size"]
     summary_parts = [
         f"输出目录：{out_dir}",
-        f"格式：{fmt} · 分支：{scope_label} · 图片源：{effective_source}",
+        f"格式：{fmt} · 来源：{label} · 图片源：{effective_source}",
         f"导出图片：{imported} 张 · 标注 {total_shapes} 条",
         f"划分：train {split_counts.get('train', 0)} / "
         f"val {split_counts.get('val', 0)} / test {split_counts.get('test', 0)}",
@@ -1051,8 +1007,8 @@ def export_dataset(
         "task_type": fmt,
         "format": fmt,
         "image_source": effective_source,
-        "branch_id": "merged" if merge_branches else branch_id,
-        "merge_branches": merge_branches,
+        "source_set_ids": list(source_set_ids),
+        "merge_sources": bool(merge_sources),
         "classes": classes,
         "exported_images": imported,
         "total_boxes": total_shapes,
@@ -1067,6 +1023,153 @@ def export_dataset(
             "log_path": log_path,
         },
         "summary": "\n".join(summary_parts),
+    }
+
+
+def _source_descriptors(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for src in sources or []:
+        out.append({
+            "annotation_set_id": str(src.get("annotation_set_id") or "default"),
+            "node_id": str(src.get("node_id") or ""),
+            "tool_id": str(src.get("tool_id") or ""),
+            "name": str(src.get("name") or src.get("annotation_set_id") or "default"),
+            "preprocess_chain": [
+                tool_id for tool_id, _params in (src.get("preprocess_ops") or [])
+            ],
+        })
+    return out
+
+
+def export_dataset(
+    db: Session,
+    project: ProjectModel,
+    *,
+    fmt: str,
+    output_dir: str = "",
+    include_auto: bool = False,
+    copy_images: bool = True,
+    image_source: str = "original",
+    val_ratio: float = 0.2,
+    test_ratio: float = 0.0,
+    seed: int = 42,
+    generate_configs: bool = False,
+    node_id: str = "",
+    source_set_ids: Optional[List[str]] = None,
+    merge_sources: bool = False,
+    on_progress: Optional[Callable[[float, str, str], None]] = None,
+    cancel_event=None,
+) -> Dict[str, Any]:
+    """导出数据集：沿节点上游/显式标注集导出；多来源支持分别导出或合并导出。"""
+    fmt = fmt if fmt in EXPORT_FORMATS else "yolo_det"
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    sources = resolve_export_sources(
+        pipeline, str(node_id or ""), list(source_set_ids or [])
+    )
+    if not sources:
+        sources = [{
+            "node_id": "", "tool_id": "", "annotation_set_id": "default",
+            "name": "default", "preprocess_ops": [],
+        }]
+    set_ids = [str(s.get("annotation_set_id") or "default") for s in sources]
+    ops_list = [list(s.get("preprocess_ops") or []) for s in sources]
+    do_merge = bool(merge_sources) or len(sources) == 1
+    if do_merge:
+        ops = ops_list[0] if ops_list else []
+        if len(sources) > 1 and str(image_source or "original") == "preprocessed":
+            hashes = {chain_hash(ops_i) for ops_i in ops_list}
+            if len(hashes) > 1:
+                raise ValueError(
+                    "合并导出要求各上游来源使用相同预处理链，请改用分别导出或统一预处理链"
+                )
+        label = "合并上游来源" if (merge_sources and len(sources) > 1) else set_ids[0]
+        report = _export_single_dataset(
+            db, project, fmt=fmt, output_dir=output_dir,
+            include_auto=include_auto, copy_images=copy_images,
+            image_source=image_source, val_ratio=val_ratio,
+            test_ratio=test_ratio, seed=seed,
+            generate_configs=generate_configs,
+            source_set_ids=set_ids, ops=ops,
+            output_folder=fmt,
+            merge_sources=bool(merge_sources),
+            scope_label=label,
+            on_progress=on_progress, cancel_event=cancel_event,
+        )
+        report["sources"] = _source_descriptors(sources)
+        return report
+
+    # 多来源分别导出
+    reports: List[Dict[str, Any]] = []
+    total = max(1, len(sources))
+    for idx, src in enumerate(sources):
+        sid = str(src.get("annotation_set_id") or "default")
+        sub_progress = None
+        if on_progress is not None:
+            def _sub(pct, msg, log, _idx=idx, _sid=sid):
+                on_progress(
+                    (_idx + max(0.0, min(1.0, float(pct)))) / total,
+                    f"[{_sid}] {msg}", log,
+                )
+            sub_progress = _sub
+        rep = _export_single_dataset(
+            db, project, fmt=fmt, output_dir=output_dir,
+            include_auto=include_auto, copy_images=copy_images,
+            image_source=image_source, val_ratio=val_ratio,
+            test_ratio=test_ratio, seed=seed,
+            generate_configs=generate_configs,
+            source_set_ids=[sid], ops=list(src.get("preprocess_ops") or []),
+            output_folder=f"{fmt}/{safe_set_folder(sid)}",
+            merge_sources=False, scope_label=sid,
+            on_progress=sub_progress, cancel_event=cancel_event,
+        )
+        reports.append(rep)
+    classes: List[str] = []
+    for rep in reports:
+        for lb in rep.get("classes") or []:
+            if lb not in classes:
+                classes.append(lb)
+    splits_total = {"train": 0, "val": 0, "test": 0}
+    for rep in reports:
+        for k, v in (rep.get("splits") or {}).items():
+            splits_total[k] = splits_total.get(k, 0) + int(v or 0)
+    out_dirs = [r["output_dir"] for r in reports]
+    common_dir = os.path.commonpath(out_dirs) if out_dirs else os.path.abspath(output_dir or ".")
+    sources_info = []
+    for src, rep in zip(sources, reports):
+        desc = _source_descriptors([src])[0]
+        desc.update({
+            "output_dir": rep["output_dir"],
+            "images": rep.get("exported_images", 0),
+            "boxes": rep.get("total_boxes", 0),
+            "classes": rep.get("classes", []),
+        })
+        sources_info.append(desc)
+    summary = [
+        f"来源分别导出（{len(reports)} 个）：",
+    ]
+    for rep in reports:
+        summary.append(
+            f"  - {rep['output_dir']}：{rep.get('exported_images', 0)} 图 / "
+            f"{rep.get('total_boxes', 0)} 标注"
+        )
+    return {
+        "output_dir": common_dir,
+        "task_type": fmt,
+        "format": fmt,
+        "image_source": image_source,
+        "source_set_ids": set_ids,
+        "merge_sources": False,
+        "classes": classes,
+        "exported_images": sum(int(r.get("exported_images", 0) or 0) for r in reports),
+        "total_boxes": sum(int(r.get("total_boxes", 0) or 0) for r in reports),
+        "copied_images": sum(int(r.get("copied_images", 0) or 0) for r in reports),
+        "skipped_empty": sum(int(r.get("skipped_empty", 0) or 0) for r in reports),
+        "skipped_no_size": sum(int(r.get("skipped_no_size", 0) or 0) for r in reports),
+        "splits": splits_total,
+        "validation": {},
+        "exports": reports,
+        "sources": sources_info,
+        "summary": "\n".join(summary),
     }
 
 
@@ -1190,7 +1293,7 @@ def _write_paddle_manifest(
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
 
-def export_paddleocr_dataset(
+def _export_paddle_single(
     db: Session,
     project: ProjectModel,
     *,
@@ -1198,16 +1301,22 @@ def export_paddleocr_dataset(
     output_dir: str = "",
     include_auto: bool = False,
     copy_images: bool = True,
-    branch_id: str = DEFAULT_BRANCH_ID,
     image_source: str = "original",
-    merge_branches: bool = False,
+    source_set_ids: List[str],
+    ops: List[Tuple[str, Dict[str, Any]]],
+    output_folder: str,
+    merge_sources: bool = False,
+    scope_label: str = "",
     on_progress: Optional[Callable[[float, str, str], None]] = None,
     cancel_event=None,
 ) -> Dict[str, Any]:
     mode = mode if mode in ("det", "rec") else "det"
     task_type = f"paddleocr_{mode}"
-    branch = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
-    merge_branches = bool(merge_branches)
+    set_ids = {
+        str(s or "default").strip() or "default"
+        for s in (source_set_ids or [])
+    } or {"default"}
+    label_scope = scope_label or ",".join(source_set_ids)
 
     def _emit(pct: float, message: str, log_line: str = "") -> None:
         if on_progress is not None:
@@ -1223,17 +1332,10 @@ def export_paddleocr_dataset(
             raise TaskCancelled()
 
     _check_cancel()
-    scope_label = "全部分支合并" if merge_branches else branch
-    _emit(0.01, "准备导出 PaddleOCR 数据集", f"mode={mode} · branch={scope_label}")
-    pipeline = _load_json(project.pipeline_json, {}) or {}
-    branches = pipeline_branches(pipeline)
-    multi_branch = len(branches) > 1 and not merge_branches
-    output_dir = _resolve_output_dir(
-        project, output_dir, task_type,
-        branch_id=branch, multi_branch=multi_branch,
-    )
+    _emit(0.01, "准备导出 PaddleOCR 数据集", f"mode={mode} · source={label_scope}")
+    output_dir = _resolve_output_dir(project, output_dir, output_folder)
     use_preprocessed = str(image_source or "original") == "preprocessed"
-    ops = branch_preprocess_ops(project, branch) if use_preprocessed else []
+    ops = list(ops or []) if use_preprocessed else []
     effective_source = "preprocessed" if (use_preprocessed and ops) else "original"
 
     images_dir = os.path.join(output_dir, "images")
@@ -1265,8 +1367,7 @@ def export_paddleocr_dataset(
         _check_cancel()
         anns = []
         for ann in sm.annotations:
-            if (not merge_branches
-                    and str(ann.branch_id or DEFAULT_BRANCH_ID) != branch):
+            if str(ann.annotation_set_id or "default") not in set_ids:
                 continue
             if ann.type not in ("ocr_quad", "poly", "rect"):
                 continue
@@ -1289,8 +1390,8 @@ def export_paddleocr_dataset(
         affine = None
         if effective_source == "preprocessed":
             try:
-                derived = ensure_branch_derived(
-                    project, sm, branch, ops, use_cache=True, save_file=True
+                derived = ensure_derived(
+                    project, sm, ops, use_cache=True, save_file=True
                 )
                 processed_img = derived["image"]
                 affine = derived["affine"]
@@ -1383,8 +1484,7 @@ def export_paddleocr_dataset(
     classes = sorted({
         (json.loads(ann.coords_json) and ann.label) or "text"
         for sm in project.samples for ann in sm.annotations
-        if (merge_branches
-            or str(ann.branch_id or DEFAULT_BRANCH_ID) == branch)
+        if str(ann.annotation_set_id or "default") in set_ids
         and ann.type in ("ocr_quad", "poly", "rect")
         and (include_auto or ann.producer == "manual")
     })
@@ -1393,15 +1493,15 @@ def export_paddleocr_dataset(
         extra={
             "label_file": label_file,
             "mode": mode,
-            "branch_id": "merged" if merge_branches else branch,
-            "merge_branches": merge_branches,
+            "source_set_ids": list(source_set_ids),
+            "merge_sources": bool(merge_sources),
             "image_source": effective_source,
         },
     )
 
     summary_parts = [
         f"输出目录：{output_dir}",
-        f"模式：{mode} · 分支：{scope_label} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
+        f"模式：{mode} · 来源：{label_scope} · 导出 {exported_images} 条 · 文本 {total_texts} 条",
         f"标注文件：{label_file}",
     ]
     if skipped_empty:
@@ -1416,8 +1516,8 @@ def export_paddleocr_dataset(
         "task_type": task_type,
         "format": task_type,
         "image_source": effective_source,
-        "branch_id": "merged" if merge_branches else branch,
-        "merge_branches": merge_branches,
+        "source_set_ids": list(source_set_ids),
+        "merge_sources": bool(merge_sources),
         "classes": classes,
         "exported_images": exported_images,
         "total_boxes": total_texts,
@@ -1427,4 +1527,120 @@ def export_paddleocr_dataset(
         "splits": {},
         "validation": {},
         "summary": "\n".join(summary_parts),
+    }
+
+
+def export_paddleocr_dataset(
+    db: Session,
+    project: ProjectModel,
+    *,
+    mode: str = "det",
+    output_dir: str = "",
+    include_auto: bool = False,
+    copy_images: bool = True,
+    image_source: str = "original",
+    node_id: str = "",
+    source_set_ids: Optional[List[str]] = None,
+    merge_sources: bool = False,
+    on_progress: Optional[Callable[[float, str, str], None]] = None,
+    cancel_event=None,
+) -> Dict[str, Any]:
+    mode = mode if mode in ("det", "rec") else "det"
+    task_type = f"paddleocr_{mode}"
+    pipeline = _load_json(project.pipeline_json, {}) or {}
+    sources = resolve_export_sources(
+        pipeline, str(node_id or ""), list(source_set_ids or [])
+    )
+    if not sources:
+        sources = [{
+            "node_id": "", "tool_id": "", "annotation_set_id": "default",
+            "name": "default", "preprocess_ops": [],
+        }]
+    set_ids = [str(s.get("annotation_set_id") or "default") for s in sources]
+    ops_list = [list(s.get("preprocess_ops") or []) for s in sources]
+    do_merge = bool(merge_sources) or len(sources) == 1
+    if do_merge:
+        ops = ops_list[0] if ops_list else []
+        if len(sources) > 1 and str(image_source or "original") == "preprocessed":
+            hashes = {chain_hash(ops_i) for ops_i in ops_list}
+            if len(hashes) > 1:
+                raise ValueError(
+                    "合并导出要求各上游来源使用相同预处理链，请改用分别导出或统一预处理链"
+                )
+        label = "合并上游来源" if (merge_sources and len(sources) > 1) else set_ids[0]
+        rep = _export_paddle_single(
+            db, project, mode=mode, output_dir=output_dir,
+            include_auto=include_auto, copy_images=copy_images,
+            image_source=image_source, source_set_ids=set_ids, ops=ops,
+            output_folder=task_type, merge_sources=bool(merge_sources),
+            scope_label=label, on_progress=on_progress, cancel_event=cancel_event,
+        )
+        rep["sources"] = _source_descriptors(sources)
+        return rep
+
+    reports: List[Dict[str, Any]] = []
+    total = max(1, len(sources))
+    for idx, src in enumerate(sources):
+        sid = str(src.get("annotation_set_id") or "default")
+        sub_progress = None
+        if on_progress is not None:
+            def _sub(pct, msg, log, _idx=idx, _sid=sid):
+                on_progress(
+                    (_idx + max(0.0, min(1.0, float(pct)))) / total,
+                    f"[{_sid}] {msg}", log,
+                )
+            sub_progress = _sub
+        rep = _export_paddle_single(
+            db, project, mode=mode, output_dir=output_dir,
+            include_auto=include_auto, copy_images=copy_images,
+            image_source=image_source, source_set_ids=[sid],
+            ops=list(src.get("preprocess_ops") or []),
+            output_folder=f"{task_type}/{safe_set_folder(sid)}",
+            merge_sources=False, scope_label=sid,
+            on_progress=sub_progress, cancel_event=cancel_event,
+        )
+        reports.append(rep)
+    classes: List[str] = []
+    for rep in reports:
+        for lb in rep.get("classes") or []:
+            if lb not in classes:
+                classes.append(lb)
+    out_dirs = [r["output_dir"] for r in reports]
+    common_dir = os.path.commonpath(out_dirs) if out_dirs else os.path.abspath(output_dir or ".")
+    sources_info = []
+    for src, rep in zip(sources, reports):
+        desc = _source_descriptors([src])[0]
+        desc.update({
+            "output_dir": rep["output_dir"],
+            "images": rep.get("exported_images", 0),
+            "boxes": rep.get("total_boxes", 0),
+            "classes": rep.get("classes", []),
+        })
+        sources_info.append(desc)
+    summary = [
+        f"OCR 来源分别导出（{len(reports)} 个）：",
+        *[
+            f"  - {rep['output_dir']}：{rep.get('exported_images', 0)} 图 / "
+            f"{rep.get('total_boxes', 0)} 标注"
+            for rep in reports
+        ],
+    ]
+    return {
+        "output_dir": common_dir,
+        "task_type": task_type,
+        "format": task_type,
+        "image_source": image_source,
+        "source_set_ids": set_ids,
+        "merge_sources": False,
+        "classes": classes,
+        "exported_images": sum(int(r.get("exported_images", 0) or 0) for r in reports),
+        "total_boxes": sum(int(r.get("total_boxes", 0) or 0) for r in reports),
+        "copied_images": sum(int(r.get("copied_images", 0) or 0) for r in reports),
+        "skipped_empty": sum(int(r.get("skipped_empty", 0) or 0) for r in reports),
+        "skipped_no_size": 0,
+        "splits": {},
+        "validation": {},
+        "exports": reports,
+        "sources": sources_info,
+        "summary": "\n".join(summary),
     }

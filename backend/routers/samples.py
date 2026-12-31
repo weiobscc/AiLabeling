@@ -1,4 +1,4 @@
-"""样本与标注管理 API 路由。"""
+"""样本与标注管理 API 路由（标注按 annotation_set_id 隔离）。"""
 from __future__ import annotations
 
 import json
@@ -27,23 +27,30 @@ from backend.schemas import (
 router = APIRouter(prefix="/api", tags=["samples"])
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif")
-_ALL_BRANCHES = ("", "*", "all")
 
 
-def _norm_branch(value: Optional[str]) -> str:
+def _norm_set(value: Optional[str]) -> str:
     return str(value or "default").strip() or "default"
 
 
-def _filter_branch(annotations: List[AnnotationModel], branch_id: Optional[str]) -> List[AnnotationModel]:
-    raw = str(branch_id).strip() if branch_id is not None else ""
-    if raw in ("*", "all"):
+def _is_all_sets(value: Optional[str]) -> bool:
+    return str(value or "").strip() in ("*", "all")
+
+
+def _filter_set(
+    annotations: List[AnnotationModel], annotation_set_id: Optional[str]
+) -> List[AnnotationModel]:
+    raw = str(annotation_set_id).strip() if annotation_set_id is not None else ""
+    if _is_all_sets(raw):
         return list(annotations)
     target = raw or "default"
-    return [a for a in annotations if _norm_branch(a.branch_id) == target]
+    return [
+        a for a in annotations
+        if _norm_set(a.annotation_set_id) == target
+    ]
 
 
 def _ann_to_data(a: AnnotationModel) -> AnnotationData:
-    branch = _norm_branch(a.branch_id)
     return AnnotationData(
         ann_id=a.ann_id,
         type=a.type,
@@ -54,12 +61,22 @@ def _ann_to_data(a: AnnotationModel) -> AnnotationData:
         confidence=a.confidence,
         locked=bool(a.locked),
         meta=json.loads(a.meta_json) if a.meta_json else {},
-        branch_id=branch,
-        annotation_set_id=_norm_branch(a.annotation_set_id) if a.annotation_set_id else branch,
+        annotation_set_id=_norm_set(a.annotation_set_id),
+        source_node_id=a.source_node_id or "",
     )
 
 
-def _sample_to_response(s: SampleModel, branch_id: Optional[str] = "default") -> SampleResponse:
+def _status_for_sample(sample: SampleModel, annotation_set_id: Optional[str]) -> str:
+    if sample.status == "skipped":
+        return "skipped"
+    anns = _filter_set(list(sample.annotations or []), annotation_set_id)
+    return "labeled" if any(a.producer == "manual" for a in anns) else "pending"
+
+
+def _sample_to_response(
+    s: SampleModel, annotation_set_id: Optional[str] = "default"
+) -> SampleResponse:
+    anns = _filter_set(list(s.annotations or []), annotation_set_id)
     return SampleResponse(
         id=s.id,
         sample_id=s.sample_id,
@@ -67,14 +84,16 @@ def _sample_to_response(s: SampleModel, branch_id: Optional[str] = "default") ->
         width=s.width,
         height=s.height,
         parent_id=s.parent_id,
-        status=s.status,
+        status=_status_for_sample(s, annotation_set_id),
         meta=json.loads(s.meta_json) if s.meta_json else {},
         project_id=s.project_id,
-        annotations=[_ann_to_data(a) for a in _filter_branch(s.annotations, branch_id)],
+        annotations=[_ann_to_data(a) for a in anns],
     )
 
 
-def _light_item(s: SampleModel, annotation_count: int = 0) -> SampleListItem:
+def _light_item(
+    s: SampleModel, annotation_count: int = 0, status: str = ""
+) -> SampleListItem:
     return SampleListItem(
         id=s.id,
         sample_id=s.sample_id,
@@ -82,7 +101,7 @@ def _light_item(s: SampleModel, annotation_count: int = 0) -> SampleListItem:
         name=os.path.basename(s.path),
         width=int(s.width or 0),
         height=int(s.height or 0),
-        status=s.status or "pending",
+        status=status or s.status or "pending",
         annotation_count=int(annotation_count or 0),
     )
 
@@ -103,6 +122,7 @@ def _scan_folder(folder: str, recursive: bool = True) -> List[str]:
 
 
 def _refresh_sample_status(sample: SampleModel) -> None:
+    """兼容旧字段：按全部标注刷新 samples.status（界面按集合实时计算）。"""
     has_manual = any(a.producer == "manual" for a in sample.annotations)
     if has_manual:
         if sample.status == "pending":
@@ -116,33 +136,57 @@ def list_samples(
     project_id: int,
     status: Optional[str] = Query(None),
     label: Optional[str] = Query(None),
-    branch_id: Optional[str] = Query("default"),
+    annotation_set_id: Optional[str] = Query("default"),
     offset: int = Query(0, ge=0),
     limit: Optional[int] = Query(None, ge=1),
     db: Session = Depends(get_db),
 ):
-    """轻量样本索引：只返回基础字段与标注数量，不携带标注正文。"""
+    """轻量样本索引：状态/标注数按 annotation_set_id 计算。"""
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    raw_branch = str(branch_id).strip() if branch_id is not None else "default"
-    all_branches = raw_branch in ("*", "all")
-    branch = raw_branch if all_branches else (raw_branch or "default")
+    raw_set = str(annotation_set_id).strip() if annotation_set_id is not None else "default"
+    all_sets = _is_all_sets(raw_set)
+    target_set = raw_set if all_sets else (raw_set or "default")
 
     count_q = db.query(
         AnnotationModel.sample_id.label("sample_id"),
         func.count(AnnotationModel.id).label("cnt"),
     )
-    if not all_branches:
-        count_q = count_q.filter(AnnotationModel.branch_id == branch)
+    manual_q = db.query(
+        AnnotationModel.sample_id.label("sample_id"),
+        func.count(AnnotationModel.id).label("manual_cnt"),
+    ).filter(AnnotationModel.producer == "manual")
+    if not all_sets:
+        count_q = count_q.filter(AnnotationModel.annotation_set_id == target_set)
+        manual_q = manual_q.filter(AnnotationModel.annotation_set_id == target_set)
     count_sub = count_q.group_by(AnnotationModel.sample_id).subquery()
+    manual_sub = manual_q.group_by(AnnotationModel.sample_id).subquery()
     q = (
-        db.query(SampleModel, func.coalesce(count_sub.c.cnt, 0).label("ann_cnt"))
+        db.query(
+            SampleModel,
+            func.coalesce(count_sub.c.cnt, 0),
+            func.coalesce(manual_sub.c.manual_cnt, 0),
+        )
         .outerjoin(count_sub, count_sub.c.sample_id == SampleModel.id)
+        .outerjoin(manual_sub, manual_sub.c.sample_id == SampleModel.id)
         .filter(SampleModel.project_id == project_id)
     )
     if status:
-        q = q.filter(SampleModel.status == status)
+        if status == "skipped":
+            q = q.filter(SampleModel.status == "skipped")
+        elif status == "labeled":
+            q = q.filter(
+                SampleModel.status != "skipped",
+                func.coalesce(manual_sub.c.manual_cnt, 0) > 0,
+            )
+        elif status == "pending":
+            q = q.filter(
+                SampleModel.status != "skipped",
+                func.coalesce(manual_sub.c.manual_cnt, 0) == 0,
+            )
+        else:
+            q = q.filter(SampleModel.status == status)
     if label:
         label_q = (
             select(AnnotationModel.sample_id)
@@ -153,23 +197,30 @@ def list_samples(
                 AnnotationModel.type != "ocr_quad",
             )
         )
-        if not all_branches:
-            label_q = label_q.where(AnnotationModel.branch_id == branch)
+        if not all_sets:
+            label_q = label_q.where(AnnotationModel.annotation_set_id == target_set)
         q = q.filter(SampleModel.id.in_(label_q))
     q = q.order_by(SampleModel.path)
     if offset:
         q = q.offset(offset)
     if limit is not None:
         q = q.limit(limit)
-    return [_light_item(s, cnt) for s, cnt in q.all()]
+    out = []
+    for s, cnt, manual_cnt in q.all():
+        if s.status == "skipped":
+            st = "skipped"
+        else:
+            st = "labeled" if int(manual_cnt or 0) > 0 else "pending"
+        out.append(_light_item(s, int(cnt or 0), st))
+    return out
 
 
 @router.post("/samples/details", response_model=List[SampleResponse])
 def get_samples_details(body: SampleDetailRequest, db: Session = Depends(get_db)):
-    """按 ID 批量加载样本详情（含当前分支标注），供前端当前页详情缓存使用。"""
+    """按 ID 批量加载样本详情（含指定标注集标注）。"""
     if not body.ids:
         return []
-    branch = body.branch_id if body.branch_id is not None else "default"
+    set_id = body.annotation_set_id if body.annotation_set_id is not None else "default"
     rows = (
         db.query(SampleModel)
         .options(selectinload(SampleModel.annotations))
@@ -177,13 +228,13 @@ def get_samples_details(body: SampleDetailRequest, db: Session = Depends(get_db)
         .all()
     )
     by_id = {s.id: s for s in rows}
-    return [_sample_to_response(by_id[i], branch) for i in body.ids if i in by_id]
+    return [_sample_to_response(by_id[i], set_id) for i in body.ids if i in by_id]
 
 
 @router.get("/samples/{sample_id}", response_model=SampleResponse)
 def get_sample(
     sample_id: int,
-    branch_id: Optional[str] = Query("default"),
+    annotation_set_id: Optional[str] = Query("default"),
     db: Session = Depends(get_db),
 ):
     sample = (
@@ -194,7 +245,10 @@ def get_sample(
     )
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
-    return _sample_to_response(sample, branch_id if branch_id is not None else "default")
+    return _sample_to_response(
+        sample,
+        annotation_set_id if annotation_set_id is not None else "default",
+    )
 
 
 @router.put("/samples/{sample_id}", response_model=SampleResponse)
@@ -257,7 +311,7 @@ def scan_folder_samples(
 
     project.source_folder = folder
     db.flush()
-    result = [_light_item(s, 0) for s in added]
+    result = [_light_item(s, 0, "pending") for s in added]
     db.commit()
     return result
 
@@ -295,7 +349,7 @@ def create_samples_batch(
         existing.add(path)
 
     db.flush()
-    result = [_light_item(s, 0) for s in added]
+    result = [_light_item(s, 0, "pending") for s in added]
     db.commit()
     return result
 
@@ -304,7 +358,7 @@ def create_samples_batch(
 def list_annotations(
     sample_id: int,
     producer: Optional[str] = Query(None),
-    branch_id: Optional[str] = Query("default"),
+    annotation_set_id: Optional[str] = Query("default"),
     offset: int = Query(0, ge=0),
     limit: Optional[int] = Query(None, ge=1),
     db: Session = Depends(get_db),
@@ -313,9 +367,9 @@ def list_annotations(
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
     q = db.query(AnnotationModel).filter(AnnotationModel.sample_id == sample_id)
-    raw = str(branch_id).strip() if branch_id is not None else "default"
-    if raw not in ("*", "all"):
-        q = q.filter(AnnotationModel.branch_id == (raw or "default"))
+    raw = str(annotation_set_id).strip() if annotation_set_id is not None else "default"
+    if not _is_all_sets(raw):
+        q = q.filter(AnnotationModel.annotation_set_id == (raw or "default"))
     if producer:
         q = q.filter(
             (AnnotationModel.producer == producer)
@@ -338,7 +392,6 @@ def create_annotation(
     sample = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
-    branch = _norm_branch(body.branch_id)
     ann = AnnotationModel(
         ann_id=new_ann_id(),
         type=body.ann_type,
@@ -349,8 +402,8 @@ def create_annotation(
         confidence=body.confidence,
         locked=body.locked,
         meta_json=json.dumps(body.meta, ensure_ascii=False),
-        branch_id=branch,
-        annotation_set_id=_norm_branch(body.annotation_set_id or branch),
+        annotation_set_id=_norm_set(body.annotation_set_id),
+        source_node_id=str(body.source_node_id or "").strip(),
         sample_id=sample.id,
     )
     db.add(ann)
@@ -368,10 +421,7 @@ def sync_annotations_batch(
     body: AnnotationBatchSync,
     db: Session = Depends(get_db),
 ):
-    """增量同步：删除指定 ann_id，upsert 新增/更新标注，返回样本当前分支最新标注。
-
-    客户端可携带幂等 ann_id，重复提交同一批增量结果一致。
-    """
+    """增量同步：删除指定 ann_id，upsert 新增/更新标注，返回指定标注集最新标注。"""
     sample = (
         db.query(SampleModel)
         .options(selectinload(SampleModel.annotations))
@@ -380,17 +430,17 @@ def sync_annotations_batch(
     )
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
-    raw_branch = str(body.branch_id).strip() if body.branch_id is not None else "default"
-    all_branches = raw_branch in ("*", "all")
-    branch = raw_branch if all_branches else (raw_branch or "default")
+    raw = str(body.annotation_set_id).strip() if body.annotation_set_id is not None else "default"
+    all_sets = _is_all_sets(raw)
+    target_set = raw if all_sets else (raw or "default")
 
     if body.delete:
         del_q = db.query(AnnotationModel).filter(
             AnnotationModel.sample_id == sample.id,
             AnnotationModel.ann_id.in_(body.delete),
         )
-        if not all_branches:
-            del_q = del_q.filter(AnnotationModel.branch_id == branch)
+        if not all_sets:
+            del_q = del_q.filter(AnnotationModel.annotation_set_id == target_set)
         del_q.delete(synchronize_session=False)
         db.flush()
         db.expire(sample, ["annotations"])
@@ -399,7 +449,7 @@ def sync_annotations_batch(
     by_ann_id = {a.ann_id: a for a in sample.annotations}
     for item in body.upsert:
         ann = by_ann_id.get(item.ann_id) if item.ann_id else None
-        item_branch = _norm_branch(item.branch_id or branch)
+        item_set = _norm_set(item.annotation_set_id or target_set)
         if ann is None:
             new_id = item.ann_id
             if new_id:
@@ -422,15 +472,15 @@ def sync_annotations_batch(
         ann.confidence = item.confidence
         ann.locked = item.locked
         ann.meta_json = json.dumps(item.meta, ensure_ascii=False)
-        ann.branch_id = item_branch
-        ann.annotation_set_id = _norm_branch(item.annotation_set_id or item_branch)
+        ann.annotation_set_id = item_set
+        ann.source_node_id = str(item.source_node_id or "").strip()
 
     db.flush()
     db.refresh(sample)
     _refresh_sample_status(sample)
     db.commit()
     db.refresh(sample)
-    return [_ann_to_data(a) for a in _filter_branch(sample.annotations, branch)]
+    return [_ann_to_data(a) for a in _filter_set(list(sample.annotations), raw)]
 
 
 @router.delete("/annotations/{ann_id}", response_model=MessageResponse)
@@ -453,16 +503,16 @@ def delete_annotation(ann_id: str, db: Session = Depends(get_db)):
 def clear_annotations(
     sample_id: int,
     producer: Optional[str] = Query(None),
-    branch_id: Optional[str] = Query("default"),
+    annotation_set_id: Optional[str] = Query("default"),
     db: Session = Depends(get_db),
 ):
     sample = db.query(SampleModel).filter(SampleModel.id == sample_id).first()
     if not sample:
         raise HTTPException(status_code=404, detail="样本不存在")
     q = db.query(AnnotationModel).filter(AnnotationModel.sample_id == sample.id)
-    raw = str(branch_id).strip() if branch_id is not None else "default"
-    if raw not in ("*", "all"):
-        q = q.filter(AnnotationModel.branch_id == (raw or "default"))
+    raw = str(annotation_set_id).strip() if annotation_set_id is not None else "default"
+    if not _is_all_sets(raw):
+        q = q.filter(AnnotationModel.annotation_set_id == (raw or "default"))
     if producer:
         q = q.filter(
             (AnnotationModel.producer == producer)
@@ -480,7 +530,7 @@ def clear_annotations(
 def clear_project_annotations(
     project_id: int,
     producer: Optional[str] = Query(None),
-    branch_id: Optional[str] = Query("default"),
+    annotation_set_id: Optional[str] = Query("default"),
     db: Session = Depends(get_db),
 ):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
@@ -488,9 +538,9 @@ def clear_project_annotations(
         raise HTTPException(status_code=404, detail="项目不存在")
     sample_ids = select(SampleModel.id).where(SampleModel.project_id == project_id)
     q = db.query(AnnotationModel).filter(AnnotationModel.sample_id.in_(sample_ids))
-    raw = str(branch_id).strip() if branch_id is not None else "default"
-    if raw not in ("*", "all"):
-        q = q.filter(AnnotationModel.branch_id == (raw or "default"))
+    raw = str(annotation_set_id).strip() if annotation_set_id is not None else "default"
+    if not _is_all_sets(raw):
+        q = q.filter(AnnotationModel.annotation_set_id == (raw or "default"))
     if producer:
         q = q.filter(
             (AnnotationModel.producer == producer)

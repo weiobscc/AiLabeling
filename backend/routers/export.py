@@ -1,9 +1,9 @@
-"""数据集导出 API 路由（YOLO / COCO / PaddleOCR）、后台导出任务与项目数据集扫描。"""
+"""数据集导出 API 路由（按上游标注集导出，支持分别/合并导出）、后台导出任务与项目数据集扫描。"""
 from __future__ import annotations
 
 import json
 import os
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from PIL import Image
@@ -24,13 +24,11 @@ from backend.services.dataset_export import (
     export_dataset as run_export_dataset,
     export_paddleocr_dataset,
 )
-from backend.services.pipeline_service import DEFAULT_BRANCH_ID
+from backend.services.pipeline_service import resolve_export_sources
 from backend.services.preprocess_service import (
-    branch_chain_hash,
-    branch_derived_meta,
-    branch_preprocess_ops,
+    chain_hash,
+    derived_meta,
 )
-from backend.services.project_service import resolve_project_root
 
 router = APIRouter(prefix="/api/export", tags=["export"])
 
@@ -48,66 +46,55 @@ def _sample_size(sm: SampleModel):
     return w, h
 
 
-@router.get("/preview/{project_id}", response_model=ExportStats)
-def preview_export(
-    project_id: int,
-    include_auto: bool = False,
-    format: str = "yolo_det",
-    branch_id: str = "default",
-    image_source: str = "original",
-    merge_branches: bool = False,
-    db: Session = Depends(get_db),
-):
-    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
+def _allowed_types(fmt: str) -> tuple:
+    if fmt.startswith("paddleocr"):
+        return ("ocr_quad", "poly", "rect")
+    if fmt == "yolo_cls":
+        return ("cls",)
+    if fmt == "yolo_pose":
+        return ("keypoint",)
+    if fmt == "yolo_obb":
+        return ("obb",)
+    if fmt.endswith("_seg"):
+        return ("rect", "poly", "ocr_quad", "obb")
+    return ("rect",)
 
-    fmt = str(format)
-    branch = str(branch_id or DEFAULT_BRANCH_ID).strip() or DEFAULT_BRANCH_ID
-    requested_source = "preprocessed" if str(image_source or "original") == "preprocessed" else "original"
-    ops = branch_preprocess_ops(project, branch) if requested_source == "preprocessed" else []
+
+def _preview_source(
+    project: ProjectModel,
+    fmt: str,
+    include_auto: bool,
+    requested_source: str,
+    src: Dict[str, Any],
+) -> Dict[str, Any]:
+    sid = str(src.get("annotation_set_id") or "default")
+    name = str(src.get("name") or sid)
+    ops = list(src.get("preprocess_ops") or []) if requested_source == "preprocessed" else []
     effective_source = "preprocessed" if (requested_source == "preprocessed" and ops) else "original"
     chain = [tool_id for tool_id, _ in ops]
-    chain_hash = branch_chain_hash(ops) if ops else ""
+    ch = chain_hash(ops) if ops else ""
     fallback_note = (
-        f"分支「{branch}」未配置预处理节点，导出将回退为原图"
+        f"来源「{name}」未配置预处理节点，导出将回退为原图"
         if requested_source == "preprocessed" and not ops else ""
     )
     cached_derived = 0
     if effective_source == "preprocessed":
         for sm in project.samples:
-            info = branch_derived_meta(sm, branch)
+            info = derived_meta(sm, ch)
             if (
-                info.get("chain_hash") == chain_hash
+                info.get("chain_hash") == ch
                 and info.get("path")
                 and os.path.isfile(str(info["path"]))
             ):
                 cached_derived += 1
-
+    allowed_types = _allowed_types(fmt)
     is_paddle = fmt.startswith("paddleocr")
-    if is_paddle:
-        allowed_types = ("ocr_quad", "poly", "rect")
-    elif fmt == "yolo_cls":
-        allowed_types = ("cls",)
-    elif fmt == "yolo_pose":
-        allowed_types = ("keypoint",)
-    elif fmt == "yolo_obb":
-        allowed_types = ("obb",)
-    elif fmt.endswith("_seg"):
-        allowed_types = ("rect", "poly", "ocr_quad", "obb")
-    else:
-        allowed_types = ("rect",)
-    images = 0
-    boxes = 0
-    texts = 0
-    no_size = 0
-    empty = 0
+    images = boxes = texts = no_size = empty = 0
     labels: set = set()
-
     for sm in project.samples:
         shape_count = 0
         for ann in sm.annotations:
-            if not merge_branches and str(ann.branch_id or DEFAULT_BRANCH_ID) != branch:
+            if str(ann.annotation_set_id or "default") != sid:
                 continue
             if ann.type not in allowed_types:
                 continue
@@ -133,9 +120,9 @@ def preview_export(
             no_size += 1
             continue
         if (w <= 0 or h <= 0) and effective_source == "preprocessed":
-            info = branch_derived_meta(sm, branch)
+            info = derived_meta(sm, ch)
             if not (
-                info.get("chain_hash") == chain_hash
+                info.get("chain_hash") == ch
                 and info.get("path")
                 and os.path.isfile(str(info["path"]))
             ):
@@ -145,21 +132,91 @@ def preview_export(
         boxes += shape_count
         if is_paddle:
             texts += shape_count
+    return {
+        "annotation_set_id": sid,
+        "node_id": str(src.get("node_id") or ""),
+        "tool_id": str(src.get("tool_id") or ""),
+        "name": name,
+        "images": images,
+        "boxes": boxes,
+        "texts": texts,
+        "classes": len(labels),
+        "no_size": no_size,
+        "empty": empty,
+        "requested_image_source": requested_source,
+        "image_source": effective_source,
+        "preprocess_chain": chain,
+        "fallback_note": fallback_note,
+        "cached_derived": cached_derived,
+    }
 
+
+@router.get("/preview/{project_id}", response_model=ExportStats)
+def preview_export(
+    project_id: int,
+    include_auto: bool = False,
+    format: str = "yolo_det",
+    image_source: str = "original",
+    node_id: str = "",
+    source_set_ids: Optional[List[str]] = Query(None),
+    merge_sources: bool = False,
+    db: Session = Depends(get_db),
+):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    fmt = str(format)
+    requested_source = "preprocessed" if str(image_source or "original") == "preprocessed" else "original"
+    pipeline = {}
+    try:
+        pipeline = json.loads(project.pipeline_json or "{}") or {}
+    except (ValueError, TypeError):
+        pipeline = {}
+    sources = resolve_export_sources(
+        pipeline, str(node_id or ""), list(source_set_ids or [])
+    )
+    if not sources:
+        sources = [{
+            "node_id": "", "tool_id": "", "annotation_set_id": "default",
+            "name": "default", "preprocess_ops": [],
+        }]
+    if merge_sources and len(sources) > 1 and requested_source == "preprocessed":
+        hashes = {
+            chain_hash(list(s.get("preprocess_ops") or []))
+            for s in sources
+        }
+        if len(hashes) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="合并导出要求各上游来源使用相同预处理链，请改用分别导出或统一预处理链",
+            )
+    src_stats = [
+        _preview_source(project, fmt, include_auto, requested_source, s)
+        for s in sources
+    ]
+    aggregate = len(src_stats) == 1 or bool(merge_sources)
+    first = src_stats[0] if src_stats else {}
+    images = sum(int(s["images"]) for s in src_stats)
+    boxes = sum(int(s["boxes"]) for s in src_stats)
+    texts = sum(int(s["texts"]) for s in src_stats)
+    no_size = sum(int(s["no_size"]) for s in src_stats)
+    empty = sum(int(s["empty"]) for s in src_stats)
     return ExportStats(
         images=images,
         boxes=boxes,
         texts=texts,
-        classes=len(labels),
+        classes=sum(int(s["classes"]) for s in src_stats) if not aggregate else int(first.get("classes", 0)),
         no_size=no_size,
         empty=empty,
         requested_image_source=requested_source,
-        image_source=effective_source,
-        branch_id="merged" if merge_branches else branch,
-        merge_branches=bool(merge_branches),
-        preprocess_chain=chain,
-        fallback_note=fallback_note,
-        cached_derived=cached_derived,
+        image_source=str(first.get("image_source") or "original"),
+        source_set_ids=[str(s["annotation_set_id"]) for s in src_stats],
+        merge_sources=bool(merge_sources),
+        sources=src_stats,
+        preprocess_chain=list(first.get("preprocess_chain") or []),
+        fallback_note=str(first.get("fallback_note") or ""),
+        cached_derived=int(first.get("cached_derived") or 0),
     )
 
 
@@ -167,27 +224,31 @@ def _export_dataset(body: ExportRequest, db: Session):
     project = db.query(ProjectModel).filter(ProjectModel.id == body.project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    return run_export_dataset(
-        db,
-        project,
-        fmt=body.format,
-        output_dir=body.output_dir,
-        include_auto=body.include_auto,
-        copy_images=body.copy_images,
-        image_source=body.image_source,
-        val_ratio=body.val_ratio,
-        test_ratio=body.test_ratio,
-        seed=body.seed,
-        generate_configs=body.generate_configs,
-        branch_id=body.branch_id,
-        merge_branches=body.merge_branches,
-    )
+    try:
+        return run_export_dataset(
+            db,
+            project,
+            fmt=body.format,
+            output_dir=body.output_dir,
+            include_auto=body.include_auto,
+            copy_images=body.copy_images,
+            image_source=body.image_source,
+            val_ratio=body.val_ratio,
+            test_ratio=body.test_ratio,
+            seed=body.seed,
+            generate_configs=body.generate_configs,
+            node_id=body.node_id,
+            source_set_ids=list(body.source_set_ids or []),
+            merge_sources=body.merge_sources,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/dataset", response_model=ExportResponse)
 @router.post("/yolo", response_model=ExportResponse)
 def export_dataset(body: ExportRequest, db: Session = Depends(get_db)):
-    return _export_dataset(body, db)
+    return ExportResponse(**_export_dataset(body, db))
 
 
 @router.post("/paddleocr", response_model=ExportResponse)
@@ -195,17 +256,21 @@ def export_paddleocr(body: ExportPaddleOCRRequest, db: Session = Depends(get_db)
     project = db.query(ProjectModel).filter(ProjectModel.id == body.project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
-    report = export_paddleocr_dataset(
-        db,
-        project,
-        mode=body.mode,
-        output_dir=body.output_dir,
-        include_auto=body.include_auto,
-        copy_images=body.copy_images,
-        branch_id=body.branch_id,
-        merge_branches=body.merge_branches,
-        image_source=body.image_source,
-    )
+    try:
+        report = export_paddleocr_dataset(
+            db,
+            project,
+            mode=body.mode,
+            output_dir=body.output_dir,
+            include_auto=body.include_auto,
+            copy_images=body.copy_images,
+            node_id=body.node_id,
+            source_set_ids=list(body.source_set_ids or []),
+            merge_sources=body.merge_sources,
+            image_source=body.image_source,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ExportResponse(**report)
 
 
@@ -228,13 +293,14 @@ def create_export_dataset_task(body: ExportRequest, db: Session = Depends(get_db
         "test_ratio": body.test_ratio,
         "seed": body.seed,
         "generate_configs": body.generate_configs,
-        "branch_id": body.branch_id,
-        "merge_branches": body.merge_branches,
+        "node_id": body.node_id,
+        "source_set_ids": list(body.source_set_ids or []),
+        "merge_sources": body.merge_sources,
         "mock_interval": body.mock_interval,
     }
     return job_service.create_export_job(
         db, body.project_id, "export_dataset", params,
-        name=f"导出-{body.format}-{body.branch_id}",
+        name=f"导出-{body.format}-{len(params['source_set_ids'])}源",
     )
 
 
@@ -250,14 +316,15 @@ def create_export_paddleocr_task(body: ExportPaddleOCRRequest, db: Session = Dep
         "mode": mode,
         "include_auto": body.include_auto,
         "copy_images": body.copy_images,
-        "branch_id": body.branch_id,
-        "merge_branches": body.merge_branches,
+        "node_id": body.node_id,
+        "source_set_ids": list(body.source_set_ids or []),
+        "merge_sources": body.merge_sources,
         "image_source": body.image_source,
         "mock_interval": body.mock_interval,
     }
     return job_service.create_export_job(
         db, body.project_id, "export_paddleocr", params,
-        name=f"导出-paddleocr_{mode}-{body.branch_id}",
+        name=f"导出-paddleocr_{mode}-{len(params['source_set_ids'])}源",
     )
 
 
@@ -304,6 +371,8 @@ def list_datasets(project_id: int, db: Session = Depends(get_db)):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
+    from backend.services.project_service import resolve_project_root
+
     root = resolve_project_root(project, create=False)
     ds_root = os.path.join(root, "datasets")
     result: List[DatasetInfo] = []
